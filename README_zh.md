@@ -24,9 +24,9 @@
 <p align="center">
   <img src="docs/preview-dark-zh.png" width="260" alt="StayLid 暗色控制中心面板">
   &nbsp;&nbsp;
-  <img src="docs/preview-light.png" width="260" alt="StayLid 浅色自定义定时抽屉">
+  <img src="docs/preview-light-zh.png" width="260" alt="StayLid 浅色自定义定时抽屉">
   &nbsp;&nbsp;
-  <img src="docs/preview-settings.png" width="260" alt="StayLid 设置页">
+  <img src="docs/preview-settings-zh.png" width="260" alt="StayLid 中文设置页">
 </p>
 
 ---
@@ -55,24 +55,24 @@
 
 ---
 
-## 性能与响应优化
+## 性能与响应表现
 
 <p align="center">
-  <img src="docs/perf-zh.svg" width="840" alt="StayLid v1.0.1 与 v1.0.2 性能对比">
+  <img src="docs/perf-zh.svg" width="840" alt="StayLid 性能与响应表现">
 </p>
 
-StayLid v1.0.2 在 Apple Silicon 真机上针对菜单打开路径、状态读取与每秒重绘逐项做了测量与优化：
+StayLid 采用纯原生 Swift 与 AppKit 构建，保持即点即开、轻盈省电且不打断当前工作：
 
-| 指标 | 优化前（v1.0.1 / 子进程方式） | 优化后（v1.0.2） | 优化手段 |
-|---|---|---|---|
-| **点击菜单栏主线程耗时** | `~300–520 ms` | **`~3–5 ms`**（**快 ~60–170×**） | 将阻塞主线程的 `SMAppService.mainApp.status`（单次 `~241 ms`，最多调用 2 次）迁出至串行后台队列并缓存；以预热非激活 `StatusPanel` 取代冷建 `NSPopover`，改为鼠标按下即开 |
-| **合盖与休眠状态读取** | `~82 ms`（拉起 `pmset -g` 子进程；StayLid 仅作兜底） | **`~0.005 ms`**（自 v1.0.0 起即为进程内读取） | 进程内直读 IOKit（`IOPMrootDomain` 的 `SleepDisabled` 与 `AppleClamshellState`），在测试机上比子进程快约 16,000 倍；v1.0.2 把周期同步中极少触发的 `pmset -g` 兜底移出主线程。每次运行 `./scripts/test.sh` 都会本地复测（校验要求 >100×） |
-| **图标渲染磁盘读取** | `~4.0 ms` / 次 | 首次加载后 **`~0 ms`** | 将每次 SwiftUI 渲染重复 `NSImage(contentsOfFile:)` 读盘改为静态内存缓存 |
-| **主界面默认高度** | `540–704 pt` | **`~227 pt`**（**瘦身 ~60%**） | 聚焦高频操作的主面板 + 固定高度定时条（启停定时零高度跳动），设置（`⌘,`）与关于拆分为完整展开的子页 |
-| **打开时是否激活应用** | 强制激活 StayLid（`NSApp.activate`） | **不激活应用** | 无边框 `.nonactivatingPanel` 悬浮在全屏应用上方，打开时不激活 StayLid，你的编辑器或终端仍是前台应用；面板仅在打开期间接收键盘输入，确认对话框仍会切到前台 |
-| **每秒倒计时重绘范围** | 每秒触发整棵视图树刷新 | **仅 1 Hz 叶子视图刷新** | 独立 `TickClock` 只驱动五个小叶子视图（圆环进度、剩余时间、「至…」时刻、已运行时长、自定义定时预览），且仅在面板打开时运行；其余界面不随每秒时钟重绘 |
+| 维度 | 表现 / 实测数据 | 实现方式 |
+|---|---|---|
+| **点击菜单栏主线程耗时** | **`~3–5 ms`** | 启动后预热常驻单例 `StatusPanel`，鼠标按下即开；`SMAppService.mainApp.status` 在后台串行队列异步查询并缓存 |
+| **合盖与休眠状态读取** | **`~0.005 ms`** | 进程内直读 IOKit（`IOPMrootDomain` 的 `SleepDisabled` 与 `AppleClamshellState`），不依赖拉起 `pmset -g` 子进程（约 `82 ms`，仅作后台兜底）；每次运行 `./scripts/test.sh` 都会本地复测（校验要求 >100×） |
+| **图标与矢量渲染** | 首次加载后 **`~0 ms`** | `AppIcon.icns` 与 24 pt 猫头鹰矢量静态常驻内存缓存，渲染期零重复读盘 |
+| **紧凑主面板高度** | **`~227 pt`** | 聚焦高频操作的控制中心主面板 + 固定 50 pt 定时条（启停定时零高度跳动），设置（`⌘,`）与关于采用完整展开子页 |
+| **打开时是否激活应用** | **不激活应用** | 无边框 `.nonactivatingPanel` 悬浮在全屏应用上方，打开时不激活 StayLid，你的编辑器或终端始终保持前台；面板仅在打开期间接收键盘输入，确认对话框仍会切到前台 |
+| **每秒倒计时重绘范围** | **仅 1 Hz 叶子视图刷新** | 独立 `TickClock` 只驱动五个小叶子视图（圆环进度、剩余时间、「至…」时刻、已运行时长、自定义定时预览），且仅在面板打开时运行 |
 
-> 上述主线程弹窗耗时、图标读盘与 `SMAppService` XPC 耗时均在 Apple Silicon MacBook 真机上实测获得，不同机型与系统负载下会有波动；IOKit 与 `pmset -g` 的对比基准会随 `./scripts/test.sh` 在你本机实时复测。
+> 上述主线程点击处理耗时与图标缓存均在 Apple Silicon MacBook 真机上实测获得，不同机型与系统负载下会有波动；IOKit 对比 `pmset -g` 基准会随 `./scripts/test.sh` 在你本机实时复测。
 
 ---
 
@@ -188,14 +188,16 @@ StayLid/
 │       └── shell_checks.swift         # sudoers 脚本、猫头鹰图标、SF 符号、双语与 IOKit 基准
 ├── docs/
 │   ├── VERIFICATION.md                # 不变量、测试覆盖范围与缺陷修复记录
-│   ├── perf-en.svg                    # 性能对比可视化图（英文）
-│   ├── perf-zh.svg                    # 性能对比可视化图（中文）
+│   ├── perf-en.svg                    # 性能与响应表现图（英文）
+│   ├── perf-zh.svg                    # 性能与响应表现图（中文）
 │   ├── use-cases-en.svg               # 适用场景与原理图（英文）
 │   ├── use-cases-zh.svg               # 适用场景与原理图（中文）
 │   ├── preview-dark.png
 │   ├── preview-dark-zh.png
 │   ├── preview-light.png
-│   └── preview-settings.png
+│   ├── preview-light-zh.png
+│   ├── preview-settings.png
+│   └── preview-settings-zh.png
 ├── README.md
 ├── README_zh.md
 └── LICENSE

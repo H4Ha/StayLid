@@ -58,21 +58,21 @@ When the lid closes, StayLid dims the built-in backlight to zero using macOS's `
 ## Performance & Responsiveness
 
 <p align="center">
-  <img src="docs/perf-en.svg" width="840" alt="StayLid v1.0.1 vs v1.0.2 Performance Comparison">
+  <img src="docs/perf-en.svg" width="840" alt="StayLid Performance and Responsiveness">
 </p>
 
-StayLid v1.0.2 profiled the menu-open path, status reads, and per-second redraws on Apple Silicon hardware:
+StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and unobtrusive:
 
-| Metric | Before (v1.0.1 / Subprocess) | Now (v1.0.2) | What Changed |
-|---|---|---|---|
-| **Menu-bar click (main thread)** | `~300–520 ms` | **`~3–5 ms`** (**~60–170× faster**) | Moved `SMAppService.mainApp.status` (`~241 ms` × up to 2 XPC calls) off the main thread onto a serial queue with cached state; switched from cold `NSPopover` rebuild to a pre-warmed `StatusPanel` opened on mouse-down |
-| **Lid & sleep status read** | `~82 ms` (a `pmset -g` subprocess; StayLid uses it only as a fallback) | **`~0.005 ms`** (in-process since v1.0.0) | Direct IOKit reads (`IOPMrootDomain` `SleepDisabled` & `AppleClamshellState`), about 16,000× faster than the subprocess on the test Mac; v1.0.2 moves the periodic sync's rare `pmset -g` fallback off the main thread. Benchmarked on every `./scripts/test.sh` run (the check requires >100×) |
-| **App icon decode per render** | `~4.0 ms` / render | **`~0 ms`** after the first load | Replaced repeated `NSImage(contentsOfFile:)` disk reads of `AppIcon.icns` with a static in-memory cache |
-| **Default Home height** | `540–704 pt` | **`~227 pt`** (**~60% more compact**) | Focused Home panel with fixed-height timer strip (zero height jump when starting/canceling timers) and dedicated full-height Settings (`⌘,`) & About views |
-| **App activation on open** | Activates StayLid (`NSApp.activate`) | **No app activation** | Borderless `.nonactivatingPanel` floats above full-screen apps and opens without activating StayLid, so your editor or terminal stays the frontmost app. The panel takes keyboard input only while it is open; confirmation dialogs still come to the front |
-| **1 Hz timer redraw scope** | Full view tree every second | **Isolated leaf views** | Dedicated `TickClock` re-renders only five small leaf views (countdown ring, remaining time, "Until" label, elapsed badge, custom-timer preview), and only while the panel is open; the tick does not re-render the rest of the panel |
+| Area | Behavior / Measured | How StayLid Does It |
+|---|---|---|
+| **Menu-bar click (main thread)** | **`~3–5 ms`** | A single pre-warmed `StatusPanel` opens immediately on mouse-down; `SMAppService.mainApp.status` runs asynchronously on a dedicated serial queue with cached state |
+| **Lid & sleep status read** | **`~0.005 ms`** | Reads `IOPMrootDomain` (`SleepDisabled` and `AppleClamshellState`) directly in-process via IOKit instead of spawning a `pmset -g` subprocess (`~82 ms`; kept only as an off-main-thread fallback). Benchmarked locally on every `./scripts/test.sh` run (check requires >100×) |
+| **Icon & glyph rendering** | **`~0 ms`** after first load | Static in-memory cache for `AppIcon.icns` and 24 pt vector owl glyphs — zero repeated disk decoding during renders |
+| **Compact Home footprint** | **`~227 pt`** | Focused Control-Center panel with a fixed-height 50 pt timer strip (zero height jump when starting/canceling timers) and dedicated full-height Settings (`⌘,`) & About views |
+| **App activation on open** | **No app activation** | Borderless `.nonactivatingPanel` floats above full-screen apps and opens without activating StayLid, so your editor or terminal stays the frontmost app. The panel takes keyboard input only while open; confirmation dialogs still come to the front |
+| **1 Hz timer redraw scope** | **Isolated leaf views** | Dedicated `TickClock` re-renders only five small leaf views (countdown ring, remaining time, "Until" label, elapsed badge, custom-timer preview), and only while the panel is open |
 
-> Hardware figures (`menu-bar click`, `AppIcon.icns` decode, and `SMAppService` XPC latency) were measured on an Apple Silicon MacBook running macOS; actual timings vary by machine and OS load. The IOKit vs `pmset -g` benchmark runs locally every time you execute `./scripts/test.sh`.
+> Hardware timings (`~3–5 ms` click handler and cached icon load) were measured on an Apple Silicon MacBook running macOS; actual timings vary by machine and OS load. The IOKit vs `pmset -g` benchmark runs locally every time you execute `./scripts/test.sh`.
 
 ---
 
@@ -188,14 +188,16 @@ StayLid/
 │       └── shell_checks.swift         # Sudoers scripts, owl icon, SF Symbols, localization & IOKit benchmark
 ├── docs/
 │   ├── VERIFICATION.md                # Invariants, test coverage & defect log
-│   ├── perf-en.svg                    # Performance comparison visual (EN)
-│   ├── perf-zh.svg                    # Performance comparison visual (ZH)
+│   ├── perf-en.svg                    # Performance & responsiveness visual (EN)
+│   ├── perf-zh.svg                    # Performance & responsiveness visual (ZH)
 │   ├── use-cases-en.svg               # Use cases & workflow visual (EN)
 │   ├── use-cases-zh.svg               # Use cases & workflow visual (ZH)
 │   ├── preview-dark.png
 │   ├── preview-dark-zh.png
 │   ├── preview-light.png
-│   └── preview-settings.png
+│   ├── preview-light-zh.png
+│   ├── preview-settings.png
+│   └── preview-settings-zh.png
 ├── README.md
 ├── README_zh.md
 └── LICENSE
