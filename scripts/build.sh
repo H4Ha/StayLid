@@ -15,8 +15,16 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$PROJECT_DIR/build"
 APP_NAME="StayLid"
 APP_DIR="$BUILD_DIR/$APP_NAME.app"
-MIN_MACOS="11.0"
-VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PROJECT_DIR/Resources/Info.plist")
+INFO_PLIST="$PROJECT_DIR/Resources/Info.plist"
+/usr/bin/plutil -lint "$INFO_PLIST" >/dev/null
+MIN_MACOS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO_PLIST")
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST")
+EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO_PLIST")
+ICON=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$INFO_PLIST")
+if [ "$MIN_MACOS" != "11.0" ] || [ "$EXECUTABLE" != "$APP_NAME" ] || [ "$ICON" != "AppIcon.icns" ]; then
+    echo "Info.plist must declare macOS 11.0, the StayLid executable, and AppIcon.icns" >&2
+    exit 1
+fi
 
 echo "🔧 Building $APP_NAME v$VERSION..."
 
@@ -32,8 +40,9 @@ for ARCH in arm64 x86_64; do
     swiftc -O -swift-version 5 \
         -target "$ARCH-apple-macos$MIN_MACOS" \
         -o "$TMP_DIR/${APP_NAME}_${ARCH}" \
+        "$PROJECT_DIR/Sources/StayLidCore.swift" \
         "$PROJECT_DIR/Sources/StayLid.swift" \
-        -framework Cocoa -framework IOKit -framework ServiceManagement -framework UserNotifications
+        -framework Cocoa -framework SwiftUI -framework Carbon -framework IOKit -framework ServiceManagement -framework UserNotifications
 done
 lipo -create "$TMP_DIR/${APP_NAME}_arm64" "$TMP_DIR/${APP_NAME}_x86_64" -output "$APP_DIR/Contents/MacOS/$APP_NAME"
 lipo "$APP_DIR/Contents/MacOS/$APP_NAME" -verify_arch arm64 x86_64
@@ -95,5 +104,6 @@ if [ "${1:-}" = "dmg" ]; then
     cp "$PROJECT_DIR/Resources/QuickStart.txt" "$STAGING/"
     cp "$PROJECT_DIR/LICENSE" "$STAGING/LICENSE.txt"
     hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
+    hdiutil verify "$DMG_PATH" >/dev/null
     echo "✅ DMG created: ${DMG_PATH} ($(du -sh "$DMG_PATH" | cut -f1))"
 fi

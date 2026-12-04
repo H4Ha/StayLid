@@ -1,0 +1,94 @@
+// Shell & Packaging Integration Checks (Zero host mutations)
+import Cocoa
+
+@main
+enum ShellChecks {
+    static func main() {
+        var shellPass = 0, shellFail: [String] = []
+        func sCheck(_ name: String, _ ok: Bool) { if ok { shellPass += 1 } else { shellFail.append(name) } }
+
+        // 1. Scoped sudoers path, rule, installScript, uninstallScript, and AppleScript escaping
+        let uid = getuid()
+        let expectedPath = "/etc/sudoers.d/staylid-\(uid)"
+        let expectedTemp = "/etc/sudoers.d/.staylid-\(uid).tmp"
+        let expectedRule = "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        let legacyCleanup = "if [ \"$(/bin/cat /etc/sudoers.d/nosleep 2>/dev/null)\" = 'ALL ALL=NOPASSWD: /usr/bin/pmset' ]; then /bin/rm -f /etc/sudoers.d/nosleep; fi"
+        let expectedInstall = """
+        set -e
+        T=\(expectedTemp)
+        /bin/rm -f "$T"
+        /usr/bin/printf '%s\\n' '\(expectedRule)' > "$T"
+        /usr/sbin/chown root:wheel "$T"
+        /bin/chmod 0444 "$T"
+        if /usr/sbin/visudo -cf "$T" >/dev/null 2>&1; then /bin/mv -f "$T" \(expectedPath); else /bin/rm -f "$T"; exit 1; fi
+        \(legacyCleanup)
+        """
+        let timers = "/usr/bin/pmset -b sleep 1 displaysleep 2 disksleep 10 || true\n/usr/bin/pmset -c sleep 1 displaysleep 10 disksleep 10 || true"
+        let expectedUninstall = "set -e\n/usr/bin/pmset -a disablesleep 0\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)"
+        let expectedUninstallTimers = "set -e\n/usr/bin/pmset -a disablesleep 0\n\(timers)\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)"
+
+        sCheck("Privileged.rulePath scoped to /etc/sudoers.d/staylid-<uid>", Privileged.rulePath == expectedPath)
+        sCheck("Privileged.expectedRule allows only UID disablesleep 0/1", Privileged.expectedRule == expectedRule)
+        sCheck("Privileged.installScript validates via visudo before atomic mv",
+               Privileged.installScript(restoreTimers: false) == expectedInstall
+               && Privileged.installScript(restoreTimers: true) == expectedInstall + "\n" + timers)
+        sCheck("Privileged.uninstallScript sets -e, restores sleep first, checks exact legacy rule",
+               Privileged.uninstallScript(restoreTimers: false) == expectedUninstall
+               && Privileged.uninstallScript(restoreTimers: true) == expectedUninstallTimers)
+
+        let shellIn = #"printf "%s\n" "ok""# + "\nexit 0"
+        let promptIn = #"Prompt "StayLid" \ path"#
+        let expectedAS = #"do shell script "printf \"%s\\n\" \"ok\"; exit 0" with prompt "Prompt \"StayLid\" \\ path" with administrator privileges"#
+        sCheck("Privileged.appleScriptSource escapes quotes & backslashes", Privileged.appleScriptSource(shellIn, prompt: promptIn) == expectedAS)
+
+        // 2. 3-State Vector Owl Menu Bar Icon distinctness & template flag
+        func iconData(_ state: OwlIcon.State) -> Data? {
+            let img = OwlIcon.menuBarImage(state: state, desc: "test")
+            guard img.isTemplate, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            return NSBitmapImageRep(cgImage: cg).tiffRepresentation
+        }
+        let dOn = iconData(.on), dOff = iconData(.off), dPaused = iconData(.paused)
+        sCheck("OwlIcon renders 3 pixel-distinct template menu bar icons (on/off/paused)",
+               dOn != nil && dOff != nil && dPaused != nil && dOn != dOff && dOn != dPaused && dOff != dPaused)
+
+        // 3. Bilingual L() switching (in-memory) & Releases URL
+        AppLanguage.current = .en
+        let enStr = L("Enable StayLid", "开启 StayLid")
+        AppLanguage.current = .zh
+        let zhStr = L("Enable StayLid", "开启 StayLid")
+        AppLanguage.current = .system
+        sCheck("AppLanguage live switches EN <-> ZH", enStr == "Enable StayLid" && zhStr == "开启 StayLid")
+        sCheck("AppStore.releasesURL points to H4Ha/StayLid", AppStore.releasesURL == "https://github.com/H4Ha/StayLid/releases")
+
+        // 4. ManualEnableGate reentry guard (S50)
+        for phase in ["busy", "on", "off"] {
+            let gate = ManualEnableGate()
+            var canEnable = true, requests = 0, reopened = false
+            gate.run(canEnable: { canEnable }, prepare: {
+                gate.run(canEnable: { true }, prepare: { reopened = true; return true }, submit: { _ in requests += 1 })
+                canEnable = phase == "off"
+                return true
+            }, submit: { _ in requests += 1 })
+            sCheck("S50 consent reentry (\(phase))", !reopened && !gate.isOpen && requests == (phase == "off" ? 1 : 0))
+        }
+
+        // 5. Read-only IOKit vs pmset -g micro-benchmark (demonstrates in-process IOKit speedup)
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<200 { _ = Power.lidClosed }
+        let ioPerCallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 200_000_000
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        var pmsetSucceeded = true
+        for _ in 0..<5 {
+            let result = run("/usr/bin/pmset", ["-g"])
+            pmsetSucceeded = pmsetSucceeded && result.status == 0 && !result.output.isEmpty
+        }
+        let pmPerCallMs = Double(DispatchTime.now().uptimeNanoseconds - t1) / 5_000_000
+        sCheck("pmset -g succeeds and the IOKit read is >100x faster",
+               pmsetSucceeded && Power.rootDomain != 0 && pmPerCallMs / max(0.0001, ioPerCallMs) > 100)
+
+        print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster)",
+                     shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs)))
+        for f in shellFail { print("   ❌ FAIL: \(f)") }
+        exit(shellFail.isEmpty ? 0 : 1)
+    }
+}

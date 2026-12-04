@@ -9,38 +9,46 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · 简体中文
+  <a href="README.md">English</a> · 简体中文 · <a href="docs/VERIFICATION.md">验证说明（英文）</a>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.0.0-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.0.1-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
+  <img src="https://img.shields.io/badge/model--checked-295%2C986%20abstract%20states-blueviolet" alt="模型检验">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
+</p>
+
+<p align="center">
+  <img src="docs/preview-dark.png" width="280" alt="StayLid 暗色控制中心面板与自定义定时">
+  &nbsp;&nbsp;
+  <img src="docs/preview-light.png" width="280" alt="StayLid 浅色模式与指定时刻定时">
 </p>
 
 ---
 
 ## 简介
 
-**StayLid** 是一款轻量、纯 Swift 原生开发的 macOS 菜单栏工具，让你合上 MacBook 屏幕盖子后电脑仍能继续运行——适合后台下载、本地服务、AI Agent、SSH 会话、编译渲染与自动化任务。
+**StayLid** 是一款轻量、纯 Swift 原生开发的 macOS 控制中心风格菜单栏工具，让你合上 MacBook 屏幕盖子后电脑仍能继续运行——适合后台下载、本地服务、AI Agent、SSH 会话、编译渲染与自动化任务。
 
-合盖时，StayLid 直接在进程内通过 `DisplayServices` 关闭内建屏幕背光（无需 Python，也不轮询子进程），开盖瞬间恢复原亮度。
+合盖时，StayLid 直接在进程内通过 `DisplayServices` 关闭内建屏幕背光，开盖瞬间恢复原亮度。休眠、定时、电量与背光的判断逻辑已抽离为零 IO 的纯函数核心（`Sources/StayLidCore.swift`），经 BFS 模型检验（**295,986 个抽象状态**）和 **10,000 组随机序列**测试。这些是自动化测试，不是数学证明，覆盖的是核心逻辑而非与系统交互的外壳；已覆盖与未覆盖的范围见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
-> **致谢上游**：StayLid 受开源项目 [1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac)（MIT 协议，© 2026 龙皇）启发，并在其代码基础上发展而来，已完成纯 Swift 全面重构并作为独立中英双语项目持续维护——包括按账户隔离的最小权限免密规则、事件驱动 IOKit 合盖监听、低电量自动暂停与恢复、系统重启自动接续、三态猫头鹰矢量菜单栏图标，以及 62 场景离线沙箱测试套件。
+> **致谢上游**：StayLid 受开源项目 [1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac)（MIT 协议，© 2026 龙皇）启发，并在其代码基础上发展而来，已完成纯 Swift 全面重构并作为独立中英双语项目持续维护。
 
 ---
 
 ## 功能特性
 
-- **合盖保持运行** — 仅切换 `pmset -a disablesleep` 并持有 `PreventUserIdleSystemSleep` 断言，不覆盖你自己设置的显示器/硬盘睡眠时间。
-- **事件驱动合盖熄屏 & 开盖秒亮** — 通过 IOKit 订阅 `IOPMrootDomain` 合盖事件（空闲 CPU 占用接近 0），进程内直接控制内建屏背光；定时到期或低电量合盖睡眠前自动先恢复亮度，避免开盖黑屏。
-- **定时关闭** — 支持 `30 分钟 / 1 小时 / 2 小时 / 4 小时 / 8 小时` 倒计时（精确到秒）；关闭状态下直接选定时会自动开启，未到期的定时在重启后继续计时。
-- **低电量保护（自动暂停 & 自动恢复）** — 用电池时电量降到 `10% / 20% / 30%`（默认 `20%`）自动暂停并保留原开启状态与定时的原定结束时间（暂停期间定时照常走，若先到期则不再恢复）；接通电源或电量回升（高出阈值 `+5%` 滞回防抖）后自动重新开启。
-- **系统重启 / 注销 / 升级自动恢复** — 遇到系统重启、注销或升级替换时，退出前先安全恢复正常休眠，下次 StayLid 启动时自动恢复开启（自动跳过已过期定时并遵守低电量保护）。请开启「开机自动启动」（macOS 13+），登录后才会自动完成；macOS 11–12 需自行把 StayLid 加入登录项或手动打开。手动关闭或手动退出则彻底关闭。
-- **完整中英双语界面** — 默认自动跟随 macOS 系统语言，同时支持在菜单栏随时切换「跟随系统 / English / 简体中文」。
-- **开机自动启动** — 菜单一键开关（macOS 13+，`SMAppService`）。
-- **一键干净卸载** — 自动恢复系统正常休眠、经系统授权删除免密配置、清理偏好设置与日志，并将 App 移到废纸篓。
+- **原生控制中心磨砂浮窗 & 三态猫头鹰图标** — 实时展示电量、电源、合盖状态与本次运行计时，内置关于页，菜单栏提供三态矢量猫头鹰图标（开启睁大眼 / 关闭闭眼 / 低电量暂停半睁）；右键（或 Option+左键）点击菜单栏猫头鹰即可一键快速开关。
+- **自定义定时工作台** — 支持快捷预设（`30m / 1h / 2h / 4h / 8h`）、**自定义任意时长**（`1 分钟 – 24 小时`）以及**指定关闭时刻**（`到指定时刻`，跨零点自动顺延至明天），实时预览预计关闭时间、线性进度条，以及运行中一键 `+15m` / `+30m` 续时。
+- **菜单栏实时倒计时角标** — 可选在菜单栏猫头鹰旁直接显示紧凑剩余时间（如 `1h30m` / `42m`）。
+- **全局快捷键（`⌃⌥⌘L`）** — 基于 Carbon `RegisterEventHotKey`（无需辅助功能权限），任意应用内一键切换 StayLid，支持在面板内随时开关。
+- **低电量保护（自动暂停 & 自动恢复）** — 除 `关 / 10% / 20% / 30%` 预设外支持 **自定义电量阈值（`5% – 80%`）**；用电池时电量降到阈值及以下自动暂停并保留原开启状态与定时的原定结束时间（暂停期间定时照常走，若先到期则不再恢复），接通电源或电量回升（`+5%` 滞回防抖）后自动重新开启。
+- **事件驱动合盖熄屏 & 开盖秒亮** — 通过 IOKit 订阅 `IOPMrootDomain` 合盖事件，进程内直接控制内建屏背光；定时到期或低电量合盖睡眠前自动先恢复亮度，避免开盖黑屏。
+- **系统重启 / 注销 / 升级自动恢复** — 遇到系统重启、注销或升级替换时，退出前先安全恢复正常休眠，下次 StayLid 启动时自动恢复开启（自动跳过已过期定时并遵守低电量保护）。请开启「开机自动启动」（macOS 13+），登录后才会自动完成；macOS 11–12 需自行把 StayLid 加入登录项或手动打开。手动关闭或手动退出会清除恢复标记，下次不会自动开启。
+- **完整中英双语界面** — 默认自动跟随 macOS 系统语言，支持面板内一键切换 `自动 / EN / 中文`。
+- **一键干净卸载** — 确认恢复正常休眠、经系统授权删除免密配置、清理偏好设置与日志，并将 App 移到废纸篓。
 
 ---
 
@@ -48,7 +56,7 @@
 
 ### 方式一：下载预编译 DMG 安装包（推荐）
 
-1. 前往 **[Releases](https://github.com/H4Ha/StayLid/releases)** 下载最新版 `StayLid_v1.0.0.dmg`（Apple Silicon + Intel 通用版）。
+1. 前往 **[Releases](https://github.com/H4Ha/StayLid/releases)** 下载最新版 `StayLid_v1.0.1.dmg`（Apple Silicon + Intel 通用版）。
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」文件夹（或聚焦搜索）打开 **StayLid**。
 
@@ -63,9 +71,9 @@ StayLid 为开源软件，使用 ad-hoc 本地签名（无付费苹果开发者�
   xattr -cr /Applications/StayLid.app
   ```
 
-首次点击「开启 StayLid」时会请求输入一次管理员密码以写入最小权限免密配置，之后开关不再需要密码。
+首次开启 StayLid 时会请求输入一次管理员密码以写入最小权限免密配置，之后开关不再需要密码。
 
-### 方式二：从源码构建
+### 方式二：从源码构建与验证
 
 构建仅需 Xcode 命令行工具（`xcode-select --install`），无任何第三方依赖；测试脚本另外会用到命令行工具自带的 `python3`：
 
@@ -79,27 +87,9 @@ cd StayLid
 # 构建 DMG 安装包
 ./scripts/build.sh dmg
 
-# 运行离线沙箱场景测试（不改动本机任何设置）
+# 运行离线验证套件（回归场景 + 10,000 组随机序列 + 295,986 个抽象状态的 BFS 模型检验 + Shell 集成校验）
 ./scripts/test.sh
 ```
-
----
-
-## 使用说明
-
-打开 StayLid 后，菜单栏会出现三态猫头鹰图标（开启时睁大眼、关闭时闭眼、低电量暂停时半睁）：
-
-| 菜单项 | 说明 |
-|---|---|
-| **开启 / 关闭 StayLid** | 一键开启或关闭合盖保持运行 |
-| **定时关闭** | 选择 `30 分钟 / 1 小时 / 2 小时 / 4 小时 / 8 小时` 到点自动关闭（关闭状态下选择会自动开启） |
-| **取消自动恢复（保持关闭）** | 仅在低电量暂停时显示；取消后保持关闭，不再自动恢复 |
-| **低电量保护** | 选择用电池时电量降到 `10% / 20% / 30%` 自动暂停（插电或电量回升后自动恢复），或不启用 |
-| **开机自动启动** | 登录后自动启动（macOS 13+，配合重启自动恢复效果最佳） |
-| **语言 / Language** | 切换「跟随系统 / English / 简体中文」 |
-| **关于 StayLid → 查看日志** | 在 Finder 中定位 `~/Library/Logs/StayLid.log` |
-| **退出（恢复正常休眠）** | 退出并恢复正常休眠 |
-| **卸载并退出** | 恢复正常休眠、删除免密配置/日志/偏好，并将 App 移到废纸篓 |
 
 ---
 
@@ -110,17 +100,11 @@ cd StayLid
   #<uid> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
   ```
 - **写入前强制校验**：先写临时文件并通过 `visudo -cf` 校验通过后才替换，避免破坏系统 sudo 配置。
-- **旧版 `nosleep-mac` 安全升级兼容**：若本机存在旧版 `nosleep-mac`（≤ v1.6）遗留的宽泛免密规则（`/etc/sudoers.d/nosleep`，内容为 `ALL ALL=NOPASSWD: /usr/bin/pmset`，允许任何账户免密执行 pmset 的所有功能），StayLid 会在启动时提示把它换成上面的最小权限规则（需要管理员密码）。只有内容完全一致时才会删除旧文件；本机其他仍在用旧版的账户需要重新授权。「卸载并退出」也会删除这个内容完全一致的旧文件。
+- **旧版 `nosleep-mac` 安全升级兼容**：若本机存在旧版 `nosleep-mac`（≤ v1.6）遗留的宽泛免密规则（`/etc/sudoers.d/nosleep`，内容为 `ALL ALL=NOPASSWD: /usr/bin/pmset`，允许任何账户免密执行 pmset 的所有功能），StayLid 会在启动时提示把它换成上面的最小权限规则（需要管理员密码）。只有内容完全一致时才会删除旧文件；本机其他仍在用旧版的账户需要重新授权。「卸载」也会删除这个内容完全一致的旧文件。
 - **零联网 / 零上报**：全程纯本地运行，无任何网络请求。
 - **不在 `/tmp` 写脚本**：合盖、电量、背光处理均在原生 Swift 进程内完成。只会按绝对路径调用固定的系统工具：`/usr/bin/sudo /usr/bin/pmset -a disablesleep 0|1`、`/usr/bin/pmset -g` 与 `sleepnow`、（如存在）一次性用 `/usr/bin/pkill` 停掉旧版 nosleep-mac 脚本，以及通过 macOS 管理员密码框运行的脚本：安装/删除免密规则的脚本，以及仅在退出时免密命令失败才会运行的 `/usr/bin/pmset -a disablesleep 0`。
 
-| 模块 | 技术实现 | 说明 |
-|---|---|---|
-| 菜单栏界面 | Swift + AppKit | `NSStatusItem`，`LSUIElement` 后台常驻 |
-| 合盖监听 | IOKit（`IOPMrootDomain`） | 系统事件回调 + 1 秒进程内兜底检查，不启动子进程 |
-| 背光控制 | `DisplayServices` | 进程内直接读写内建屏幕亮度并做读回确认 |
-| 休眠控制 | `pmset` + `IOPMAssertion` | 仅切换 `disablesleep` 与防空闲断言，不改系统显示器/硬盘睡眠时间 |
-| 低电量监听 | `IOKit.ps` | `IOPSNotificationCreateRunLoopSource` 事件回调 |
+17 条不变量及各自的检验方式、测试未覆盖的范围、已发现并修复的缺陷，以及 16 个历史 Bug 与检验项的对应关系，详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
 
 ---
 
@@ -148,7 +132,8 @@ cd StayLid
 ```text
 StayLid/
 ├── Sources/
-│   └── StayLid.swift                  # 纯 Swift 单文件原生菜单栏应用
+│   ├── StayLidCore.swift              # 零 IO 纯函数状态机核心（模型检验与随机测试覆盖）
+│   └── StayLid.swift                  # 控制中心风格 SwiftUI 浮窗、IOKit/DisplayServices/快捷键壳层
 ├── Resources/
 │   ├── AppIcon.png                    # 1024x1024 macOS 应用图标源文件
 │   ├── Info.plist                     # App Bundle 配置
@@ -157,9 +142,15 @@ StayLid/
 │   └── zh-Hans.lproj/InfoPlist.strings
 ├── scripts/
 │   ├── build.sh                       # Universal Binary 构建与 DMG 打包脚本
-│   └── test.sh                        # 离线沙箱场景测试入口
+│   └── test.sh                        # 高速离线验证套件入口
 ├── tests/
-│   └── sim/                           # 系统层内存假实现与 62 场景测试套件
+│   └── verify/
+│       ├── main.swift                 # 回归场景、10,000 组随机序列测试与 BFS 模型检验
+│       └── shell_checks.swift         # sudoers 脚本、猫头鹰图标、双语切换与 IOKit 性能基准
+├── docs/
+│   ├── VERIFICATION.md                # 不变量、测试覆盖范围与缺陷修复记录
+│   ├── preview-dark.png
+│   └── preview-light.png
 ├── README.md
 ├── README_zh.md
 └── LICENSE
