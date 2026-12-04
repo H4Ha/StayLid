@@ -32,7 +32,14 @@ echo "🔧 Building $APP_NAME v$VERSION..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+MOUNT_DEV=""
+cleanup_build() {
+    if [ -n "$MOUNT_DEV" ]; then
+        hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
+    fi
+    rm -rf "$TMP_DIR"
+}
+trap cleanup_build EXIT
 
 # 2. Compile Universal Binary (arm64 + x86_64, minOS 11.0)
 for ARCH in arm64 x86_64; do
@@ -95,7 +102,7 @@ echo "   Size: $(du -sh "$APP_DIR" | cut -f1)"
 # 6. Optional: Create DMG
 if [ "${1:-}" = "dmg" ]; then
     echo ""
-    echo "📦 Creating DMG installer..."
+    echo "📦 Creating styled DMG installer..."
     DMG_PATH="$BUILD_DIR/${APP_NAME}_v${VERSION}.dmg"
     STAGING="$TMP_DIR/dmg"
     mkdir -p "$STAGING"
@@ -103,7 +110,70 @@ if [ "${1:-}" = "dmg" ]; then
     ln -s /Applications "$STAGING/Applications"
     cp "$PROJECT_DIR/Resources/QuickStart.txt" "$STAGING/"
     cp "$PROJECT_DIR/LICENSE" "$STAGING/LICENSE.txt"
-    hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
-    hdiutil verify "$DMG_PATH" >/dev/null
+
+    BG_SRC="$PROJECT_DIR/Resources/dmg-background.tiff"
+    if [ -f "$BG_SRC" ]; then
+        mkdir -p "$STAGING/.background"
+        cp "$BG_SRC" "$STAGING/.background/background.tiff"
+    fi
+
+    RW_DMG="$TMP_DIR/${APP_NAME}_rw.dmg"
+    DMG_TMP="$TMP_DIR/${APP_NAME}_v${VERSION}.dmg"
+    hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -fs HFS+ -ov -format UDRW "$RW_DMG" >/dev/null
+
+    ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
+    MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '/Apple_HFS/ {print $1; exit}')"
+    MOUNT_DIR="$(echo "$ATTACH_OUT" | awk -F'\t' '/Apple_HFS/ {print $NF; exit}')"
+    VOL_NAME="$(basename "$MOUNT_DIR")"
+
+    if [ -f "$APP_DIR/Contents/Resources/AppIcon.icns" ]; then
+        cp "$APP_DIR/Contents/Resources/AppIcon.icns" "$MOUNT_DIR/.VolumeIcon.icns"
+        if command -v SetFile >/dev/null 2>&1; then
+            SetFile -a C "$MOUNT_DIR" 2>/dev/null || true
+        fi
+    fi
+
+    if [ -f "$MOUNT_DIR/.background/background.tiff" ]; then
+        chflags hidden "$MOUNT_DIR/.background" 2>/dev/null || true
+        if osascript <<APPLESCRIPT >/dev/null 2>&1
+tell application "Finder"
+    tell disk "$VOL_NAME"
+        open
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        set the bounds of container window to {200, 140, 800, 584}
+        set opts to the icon view options of container window
+        set arrangement of opts to not arranged
+        set icon size of opts to 84
+        set text size of opts to 12
+        set background picture of opts to file ".background:background.tiff"
+        set position of item "${APP_NAME}.app" of container window to {165, 168}
+        set position of item "Applications" of container window to {435, 168}
+        set position of item "QuickStart.txt" of container window to {225, 336}
+        set position of item "LICENSE.txt" of container window to {375, 336}
+        close
+        open
+        update without registering applications
+        delay 1
+        close
+    end tell
+end tell
+APPLESCRIPT
+        then
+            echo "🎨 Styled Finder layout applied"
+        else
+            echo "⚠️ Finder styling skipped (headless environment); DMG remains functional"
+        fi
+    fi
+
+    sync
+    sleep 1
+    hdiutil detach "$MOUNT_DEV" -quiet || hdiutil detach "$MOUNT_DEV" -force -quiet
+    MOUNT_DEV=""
+
+    hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_TMP" >/dev/null
+    hdiutil verify "$DMG_TMP" >/dev/null
+    mv -f "$DMG_TMP" "$DMG_PATH"
     echo "✅ DMG created: ${DMG_PATH} ($(du -sh "$DMG_PATH" | cut -f1))"
 fi

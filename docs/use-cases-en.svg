@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="332" viewBox="0 0 840 332" role="img" aria-label="How StayLid Works and When to Use It">
+  <rect x="0.5" y="0.5" width="839" height="331" rx="16" fill="#FAFAFB" stroke="#E4E6EB" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="17.5" font-weight="600" letter-spacing="-0.2">How it works &amp; everyday scenarios</text>
+
+  <!-- 3-step calm workflow strip -->
+  <g transform="translate(32, 56)">
+    <rect x="0" y="0" width="776" height="52" rx="11" fill="#FFFFFF" stroke="#E8EAEE"/>
+
+    <!-- Step 1 -->
+    <circle cx="28" cy="26" r="11" fill="#F4F4F5" stroke="#E4E6EB"/>
+    <text x="28" y="30" text-anchor="middle" fill="#52525B" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">1</text>
+    <text x="48" y="23" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Close the lid</text>
+    <text x="48" y="38" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">No external monitor needed</text>
+
+    <!-- Arrow -->
+    <path d="M236 26 H254 M249 21 L255 26 L249 31" fill="none" stroke="#A1A1AA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Step 2 -->
+    <circle cx="284" cy="26" r="11" fill="#ECFDF5" stroke="#A7F3D0"/>
+    <text x="284" y="30" text-anchor="middle" fill="#0E9A63" font-family="-apple-system, sans-serif" font-size="11" font-weight="700">2</text>
+    <text x="304" y="23" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Mac stays awake · display off</text>
+    <text x="304" y="38" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Backlight dimmed to 0% to save power</text>
+
+    <!-- Arrow -->
+    <path d="M524 26 H542 M537 21 L543 26 L537 31" fill="none" stroke="#A1A1AA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Step 3 -->
+    <circle cx="572" cy="26" r="11" fill="#F4F4F5" stroke="#E4E6EB"/>
+    <text x="572" y="30" text-anchor="middle" fill="#52525B" font-family="-apple-system, sans-serif" font-size="11" font-weight="600">3</text>
+    <text x="592" y="23" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Open the lid</text>
+    <text x="592" y="38" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Original brightness restores instantly</text>
+  </g>
+
+  <!-- 2x2 Spacious Scenario Cards -->
+  <g transform="translate(32, 124)">
+    <!-- Card 1 -->
+    <rect x="0" y="0" width="380" height="74" rx="11" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <rect x="14" y="16" width="34" height="34" rx="9" fill="#F4F4F5"/>
+    <path d="M25 29 L29 33 L25 37 M32 37 H38" fill="none" stroke="#18181B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="60" y="28" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">AI Agents &amp; Long Builds</text>
+    <text x="60" y="46" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Keep coding agents, Xcode compiles, Docker &amp; ML runs</text>
+    <text x="60" y="61" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">going uninterrupted with a 2h or 4h auto-off timer.</text>
+
+    <!-- Card 2 -->
+    <rect x="396" y="0" width="380" height="74" rx="11" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <rect x="410" y="16" width="34" height="34" rx="9" fill="#F4F4F5"/>
+    <path d="M427 25 V36 M422.5 32.5 L427 37 L431.5 32.5 M421 41 H433" fill="none" stroke="#18181B" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="456" y="28" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">Overnight Downloads &amp; Backups</text>
+    <text x="456" y="46" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Finish large downloads, cloud syncs &amp; Time Machine</text>
+    <text x="456" y="61" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">using "Until Time" without an open glowing screen.</text>
+
+    <!-- Card 3 -->
+    <rect x="0" y="88" width="380" height="74" rx="11" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <rect x="14" y="104" width="34" height="34" rx="9" fill="#F4F4F5"/>
+    <rect x="23" y="113" width="16" height="6" rx="2" fill="none" stroke="#18181B" stroke-width="1.6"/>
+    <rect x="23" y="123" width="16" height="6" rx="2" fill="none" stroke="#18181B" stroke-width="1.6"/>
+    <text x="60" y="116" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">Local Servers &amp; SSH Tunnels</text>
+    <text x="60" y="134" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Keep local dev servers, webhooks &amp; SSH alive when you</text>
+    <text x="60" y="149" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">step away — protected by automatic ≤20% battery pause.</text>
+
+    <!-- Card 4 -->
+    <rect x="396" y="88" width="380" height="74" rx="11" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <rect x="410" y="104" width="34" height="34" rx="9" fill="#F4F4F5"/>
+    <path d="M423 128 V116 L433 114 V126 M421 128 A2 2 0 1 1 423 128 M431 126 A2 2 0 1 1 433 126" fill="none" stroke="#18181B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="456" y="116" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">Music, AirPlay &amp; Moving Rooms</text>
+    <text x="456" y="134" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Stream audio with the lid closed, or carry your MacBook</text>
+    <text x="456" y="149" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">to another room without dropping network sessions.</text>
+  </g>
+
+  <!-- Quiet safety line -->
+  <text x="32" y="312" fill="#9A5B13" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="600">Note:</text>
+  <text x="68" y="312" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">A MacBook running with its lid closed still generates heat — keep it on an open desk, never sealed in a bag or sleeve.</text>
+</svg>

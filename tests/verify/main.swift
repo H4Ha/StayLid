@@ -431,6 +431,63 @@ func runRegressionScenarios() {
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true))
         check("S68 protection re-arms after plugging in and unplugging", !h.s.isOn && h.s.pausedForLowBattery)
     }
+
+    // S-UI1: stepCustomMinutes adaptive & fine stepping
+    check("S-UI1 stepCustomMinutes adaptive & fine",
+          StayLidCore.stepCustomMinutes(7, up: true) == 10
+          && StayLidCore.stepCustomMinutes(55, up: true) == 60
+          && StayLidCore.stepCustomMinutes(60, up: true) == 75
+          && StayLidCore.stepCustomMinutes(235, up: true) == 240
+          && StayLidCore.stepCustomMinutes(240, up: true) == 270
+          && StayLidCore.stepCustomMinutes(1440, up: true) == 1440
+          && StayLidCore.stepCustomMinutes(60, up: false) == 55
+          && StayLidCore.stepCustomMinutes(62, up: false) == 60
+          && StayLidCore.stepCustomMinutes(75, up: false) == 60
+          && StayLidCore.stepCustomMinutes(240, up: false) == 225
+          && StayLidCore.stepCustomMinutes(245, up: false) == 240
+          && StayLidCore.stepCustomMinutes(5, up: false) == 5
+          && StayLidCore.stepCustomMinutes(3, up: false) == 3
+          && StayLidCore.stepCustomMinutes(1, up: false, fine: true) == 1
+          && StayLidCore.stepCustomMinutes(1440, up: true, fine: true) == 1440
+          && StayLidCore.stepCustomMinutes(90, up: true, fine: true) == 91)
+
+    // S-UI2: stepClockMinute quarter-hour snap, midnight wrap & fine
+    check("S-UI2 stepClockMinute quarter-hour & wrap",
+          StayLidCore.stepClockMinute(242, up: true) == 255
+          && StayLidCore.stepClockMinute(242, up: false) == 240
+          && StayLidCore.stepClockMinute(1425, up: true) == 0
+          && StayLidCore.stepClockMinute(0, up: false) == 1425
+          && StayLidCore.stepClockMinute(240, up: false) == 225
+          && StayLidCore.stepClockMinute(0, up: false, fine: true) == 1439)
+
+    // S-UI3: displayPhase
+    do {
+        var s = StayLidState()
+        let pOff = s.displayPhase == .off
+        s.pausedForLowBattery = true; let pPaused = s.displayPhase == .paused
+        s.op = .enabling(lowBatteryConsent: false, fromBatteryPause: true, attempt: 1, allowImmediateResume: false)
+        let pTurnOnFromPause = s.displayPhase == .turningOn
+        s.op = nil; s.pausedForLowBattery = false; s.isOn = true; let pOn = s.displayPhase == .on
+        s.op = .disabling(reason: .user, thresholdAtStart: 20); let pTurnOff = s.displayPhase == .turningOff
+        check("S-UI3 displayPhase covers all 5 phases", pOff && pPaused && pTurnOnFromPause && pOn && pTurnOff)
+    }
+
+    // S-UI4: timerFractionRemaining
+    do {
+        var s = StayLidState()
+        let nilCheck = s.timerFractionRemaining(now: 100) == nil
+        s.deadline = 200; s.timerTotalDuration = 100
+        let f1 = s.timerFractionRemaining(now: 100) == 1.0
+        let fHalf = s.timerFractionRemaining(now: 150) == 0.5
+        let f0 = s.timerFractionRemaining(now: 250) == 0.0
+        s.timerTotalDuration = 0
+        let fZeroTotal = s.timerFractionRemaining(now: 150) == 1.0
+        s.deadline = 100.25; s.timerTotalDuration = 0.25
+        let fSub1 = s.timerFractionRemaining(now: 100) == 1.0
+        let fSubHalf = s.timerFractionRemaining(now: 100.125) == 0.5
+        check("S-UI4 timerFractionRemaining handles nil/start/half/expired/zeroTotal/subsecond",
+              nilCheck && f1 && fHalf && f0 && fZeroTotal && fSub1 && fSubHalf)
+    }
 }
 
 // MARK: - Part 2: 16 Historical-Bug Property-Based Tests (10,000 randomized traces)

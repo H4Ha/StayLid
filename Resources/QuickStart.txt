@@ -1,5 +1,5 @@
 ============================================================
-  StayLid v1.0.1 — Quick Start / 快速使用说明
+  StayLid v1.0.2 — Quick Start / 快速使用说明
   https://github.com/H4Ha/StayLid
 ============================================================
 
@@ -33,10 +33,10 @@
    - Auto-restore the next time StayLid starts after a restart, logout, or app upgrade
      (turn on Launch at Login to make it automatic)
    - Launch at Login (macOS 13+) & Bilingual UI (Auto / EN / 中文)
-   - Clean one-click Uninstall (popover -> Uninstall)
+   - Clean one-click Uninstall (panel -> Settings -> Uninstall)
 
 5. Logs & Issues
-   Log file: ~/Library/Logs/StayLid.log (popover -> About -> View Log)
+   Log file: ~/Library/Logs/StayLid.log (panel -> Settings -> About -> View Log)
    GitHub:   https://github.com/H4Ha/StayLid/issues
 
 
@@ -55,7 +55,7 @@
        xattr -cr /Applications/StayLid.app
 
 3. 一次性授权
-   首次开启 StayLid（打开面板右上角的开关）时会提示输入一次管理员密码，写入按账户隔离的最小权限免密配置
+   首次开启 StayLid（点击面板左上角的猫头鹰圆形开关）时会提示输入一次管理员密码，写入按账户隔离的最小权限免密配置
    （/etc/sudoers.d/staylid-<uid>），仅允许当前账户执行
    `pmset -a disablesleep 0` 与 `1` 两条固定命令；之后切换不再需要密码。
 
@@ -66,10 +66,10 @@
    - 低电量保护（预设或自定义 5%–80% 阈值，自动暂停与恢复）
    - 系统重启 / 注销 / 升级替换后，下次启动 StayLid 时自动恢复开启（建议打开「开机自动启动」）
    - 开机自动启动（macOS 13+）& 中英文切换（自动 / EN / 中文）
-   - 一键干净卸载（浮窗 → 卸载）
+   - 一键干净卸载（面板 → 设置 → 卸载）
 
 5. 日志与反馈
-   日志路径：~/Library/Logs/StayLid.log（浮窗 → 关于 → 查看日志）
+   日志路径：~/Library/Logs/StayLid.log（面板 → 设置 → 关于 → 查看日志）
    GitHub：  https://github.com/H4Ha/StayLid/issues
 
 ============================================================

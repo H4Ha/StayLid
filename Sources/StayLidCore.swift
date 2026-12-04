@@ -61,10 +61,8 @@ enum StayLidEvent: Equatable {
 
 enum StayLidCore {
     static func deadlineForClockTime(hour: Int, minute: Int, now: Date, calendar: Calendar = .current) -> Date {
-        var c = calendar.dateComponents([.year, .month, .day], from: now)
-        c.hour = max(0, min(23, hour)); c.minute = max(0, min(59, minute)); c.second = 0
-        let today = calendar.date(from: c) ?? now.addingTimeInterval(3600)
-        return today > now ? today : (calendar.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86400))
+        let time = DateComponents(hour: max(0, min(23, hour)), minute: max(0, min(59, minute)), second: 0)
+        return calendar.nextDate(after: now, matching: time, matchingPolicy: .nextTimePreservingSmallerComponents, repeatedTimePolicy: .first, direction: .forward) ?? now.addingTimeInterval(3600)
     }
     static func clampedCustomDuration(hours: Int, minutes: Int) -> TimeInterval {
         TimeInterval(max(1, min(1440, max(0, hours) * 60 + max(0, minutes))) * 60)
@@ -288,5 +286,41 @@ enum StayLidCore {
             resetIntent(); stopProtection(restoreWhileClosed: true, keepPowerWatcher: false); s.lidWatcherActive = false
         }
         return fx
+    }
+}
+
+enum DisplayPhase: Equatable { case off, turningOn, on, turningOff, paused }
+
+extension StayLidState {
+    var displayPhase: DisplayPhase {
+        switch op {
+        case .enabling?: return .turningOn
+        case .disabling?: return .turningOff
+        case nil: return isOn ? .on : (isPaused ? .paused : .off)
+        }
+    }
+    func timerFractionRemaining(now: TimeInterval) -> Double? {
+        guard let dl = deadline else { return nil }
+        let remaining = max(0, dl - now)
+        guard timerTotalDuration > 0 else { return remaining > 0 ? 1 : 0 }
+        return min(1, remaining / timerTotalDuration)
+    }
+}
+
+extension StayLidCore {
+    /// Adaptive custom-duration step: 5 min below 1 h, 15 min to 4 h, 30 min to 24 h (range 5...1440);
+    /// fine = ±1 min (range 1...1440).
+    static func stepCustomMinutes(_ m: Int, up: Bool, fine: Bool = false) -> Int {
+        if fine { return max(1, min(1440, m + (up ? 1 : -1))) }
+        let v = max(1, min(1440, m)); if !up && v <= 5 { return v }
+        let probe = up ? v : v - 1, step = probe < 60 ? 5 : (probe < 240 ? 15 : 30)
+        let next = up ? (v / step + 1) * step : ((v - 1) / step) * step
+        return max(5, min(1440, next))
+    }
+    /// Clock-time step for "Until Time": snaps to quarter hours, wraps at midnight; fine = ±1 min.
+    static func stepClockMinute(_ minuteOfDay: Int, up: Bool, fine: Bool = false) -> Int {
+        let m = ((minuteOfDay % 1440) + 1440) % 1440, step = fine ? 1 : 15
+        if up { return ((m / step + 1) * step) % 1440 }
+        return m % step == 0 ? (m - step + 1440) % 1440 : (m / step) * step
     }
 }

@@ -2,7 +2,7 @@
 
 StayLid keeps its sleep, backlight, timer, low-battery, power-off recovery and uninstall decisions in a pure, zero-IO reducer (`Sources/StayLidCore.swift`). The shipping Universal Binary and the test suite (`./scripts/test.sh`) compile the **same `StayLidCore.swift`**, so the reducer that is tested is the reducer that ships.
 
-**What this is, and what it is not.** Everything below is automated testing: deterministic scenarios, seeded random traces, and a breadth-first search (BFS) over a simplified model of the reducer's state. It is strong evidence, not a mathematical proof. It covers the reducer only. The shell in `Sources/StayLid.swift` (reading the lid, battery and `pmset` state, running `sudo`, timers, the popover, and the quit and uninstall flows) is not exercised, apart from the script, icon, localization, `ManualEnableGate`, and read-only IOKit checks in `tests/verify/shell_checks.swift`.
+**What this is, and what it is not.** Everything below is automated testing: 57 deterministic checks (53 across regression scenarios S1–S68, plus 4 pure UI-helper checks `S-UI1`–`S-UI4`), seeded random traces, and a breadth-first search (BFS) over a simplified model of the reducer's state. It is strong evidence, not a mathematical proof. It covers the reducer and pure UI helpers only. The shell in `Sources/StayLid.swift` (reading the lid, battery and `pmset` state, running `sudo`, timers, the non-activating panel, and the quit and uninstall flows) is not exercised, apart from the 13 script, icon, localization, `ManualEnableGate`, macOS 11.0 CoreGlyphs SF Symbol catalog, and read-only IOKit checks in `tests/verify/shell_checks.swift`.
 
 ---
 
@@ -64,7 +64,7 @@ Additional defects were found by independent review rather than by the automated
 
 ## 3. Historical Bug → Check Mapping
 
-Each historical bug below (from `nosleep-mac` v1.5–v1.7 and StayLid v1.0.0–v1.0.1) is covered by at least one automated check in `tests/verify/main.swift` or `tests/verify/shell_checks.swift`: a step invariant from section 1, a deterministic regression scenario (`S…`), or both.
+Each historical bug below (from `nosleep-mac` v1.5–v1.7 and StayLid v1.0.0–v1.0.2) is covered by at least one automated check in `tests/verify/main.swift` or `tests/verify/shell_checks.swift`: a step invariant from section 1, a deterministic regression scenario (`S…`), or both.
 
 - **B1** Busy/disabled menu lockout (`I12`)
 - **B2** Half-closed lid flicker (`I3` + Regression S4)
@@ -87,6 +87,6 @@ Each historical bug below (from `nosleep-mac` v1.5–v1.7 and StayLid v1.0.0–v
 
 ## 4. Not Covered
 
-- **Most of the shell (`Sources/StayLid.swift`)**: effect execution, reading live system state during transitions, the `sudo` and administrator dialogs, quit, uninstall, Carbon hotkey delivery during modals, and the SwiftUI popover have no behavioural tests (aside from `Privileged` script generation, `OwlIcon`, `AppLanguage`, `ManualEnableGate` S50, and read-only IOKit checks in `tests/verify/shell_checks.swift`). The v1.0.0 simulator suite, which ran the app controller against in-memory fakes, was replaced by the reducer tests above.
+- **Most of the shell (`Sources/StayLid.swift`)**: effect execution, reading live system state during transitions, the `sudo` and administrator dialogs, quit, uninstall, Carbon hotkey delivery during modals, and the SwiftUI panel have no behavioural tests (aside from `Privileged` script generation, `OwlIcon`, `AppLanguage`, `ManualEnableGate` S50, macOS 11.0 SF Symbol availability, and read-only IOKit checks in `tests/verify/shell_checks.swift`). The v1.0.0 simulator suite, which ran the app controller against in-memory fakes, was replaced by the reducer tests above.
 - **Launches that start from saved state** (restore intent, low-battery pause, saved timer): regressions S24, S25 and S65 only; BFS launches from clean saved state.
 - **Real hardware behaviour**: `DisplayServices`, IOKit lid notifications, and `pmset` mutations are not driven by the suite.

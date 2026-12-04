@@ -72,7 +72,35 @@ enum ShellChecks {
             sCheck("S50 consent reentry (\(phase))", !reopened && !gate.isOpen && requests == (phase == "off" ? 1 : 0))
         }
 
-        // 5. Read-only IOKit vs pmset -g micro-benchmark (demonstrates in-process IOKit speedup)
+        // 5. SF Symbols macOS 11.0 availability check (CoreGlyphs plist)
+        let plistPath = "/System/Library/CoreServices/CoreGlyphs.bundle/Contents/Resources/name_availability.plist"
+        if let srcPath = ProcessInfo.processInfo.environment["STAYLID_SRC"],
+           let src = try? String(contentsOfFile: srcPath, encoding: .utf8),
+           let plist = NSDictionary(contentsOfFile: plistPath),
+           let symbols = plist["symbols"] as? [String: String],
+           let releases = plist["year_to_release"] as? [String: [String: String]] {
+            let arguments = try! NSRegularExpression(pattern: #"\b(?:systemName|systemSymbolName|symbol):[ \t]*([^,\n;)]+)"#)
+            let literals = try! NSRegularExpression(pattern: #""([a-z0-9.-]+)""#)
+            let source = src as NSString
+            var names = Set<String>()
+            for match in arguments.matches(in: src, range: NSRange(location: 0, length: source.length)) {
+                let argument = source.substring(with: match.range(at: 1))
+                let nsArgument = argument as NSString
+                for literal in literals.matches(in: argument, range: NSRange(location: 0, length: nsArgument.length)) {
+                    names.insert(nsArgument.substring(with: literal.range(at: 1)))
+                }
+            }
+            let bad = names.sorted().compactMap { name -> String? in
+                guard let year = symbols[name], let version = releases[year]?["macOS"] else { return "\(name)(missing)" }
+                return version.compare("11.0", options: .numeric) == .orderedDescending ? "\(name)(macOS \(version))" : nil
+            }
+            sCheck("SF Symbols satisfy macOS 11.0 (\(names.count) checked, \(bad.isEmpty ? "ok" : bad.joined(separator: ", ")))",
+                   !names.isEmpty && bad.isEmpty)
+        } else {
+            sCheck("SF Symbols source and CoreGlyphs release catalog are readable", false)
+        }
+
+        // 6. Read-only IOKit vs pmset -g micro-benchmark (demonstrates in-process IOKit speedup)
         let t0 = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<200 { _ = Power.lidClosed }
         let ioPerCallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 200_000_000

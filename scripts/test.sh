@@ -60,7 +60,7 @@ else
     RESULT=1
 fi
 if [ "$SHELL_COMPILE" -eq 0 ]; then
-    "$WORK/verify-shell" || RESULT=1
+    STAYLID_SRC="$PROJECT_DIR/Sources/StayLid.swift" "$WORK/verify-shell" || RESULT=1
 else
     echo "Shell verifier compilation failed (status $SHELL_COMPILE)" >&2
     RESULT=1

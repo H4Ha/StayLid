@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="332" viewBox="0 0 840 332" role="img" aria-label="StayLid v1.0.2 Performance Comparison">
+  <rect x="0.5" y="0.5" width="839" height="331" rx="16" fill="#FAFAFB" stroke="#E4E6EB" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="18" font-weight="600" letter-spacing="-0.2">Faster where you feel it</text>
+  <text x="32" y="63" fill="#71717A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5">Measured on Apple Silicon · main-thread click path, layout footprint, and IOKit reads</text>
+
+  <!-- Hairline -->
+  <line x1="32" y1="80" x2="808" y2="80" stroke="#E8EAEE" stroke-width="1"/>
+
+  <!-- Row 1: Menu-bar click handler -->
+  <g transform="translate(32, 98)">
+    <text x="0" y="13" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">Menu-bar click handler (main thread)</text>
+    <text x="776" y="13" text-anchor="end" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">~60–170× faster</text>
+
+    <!-- v1.0.1 bar -->
+    <text x="0" y="36" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">v1.0.1</text>
+    <rect x="58" y="26" width="580" height="12" rx="6" fill="#E4E6EB"/>
+    <text x="650" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">~300–520 ms</text>
+
+    <!-- v1.0.2 bar -->
+    <text x="0" y="57" fill="#18181B" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="600">v1.0.2</text>
+    <rect x="58" y="47" width="12" height="12" rx="6" fill="#0E9A63"/>
+    <text x="80" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">~3–5 ms</text>
+    <text x="150" y="57" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Pre-warmed panel on mouse-down · async SMAppService</text>
+  </g>
+
+  <!-- Row 2: Default Home height -->
+  <g transform="translate(32, 174)">
+    <text x="0" y="13" fill="#18181B" font-family="-apple-system, sans-serif" font-size="13" font-weight="600">Default panel height</text>
+    <text x="776" y="13" text-anchor="end" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">~60% more compact</text>
+
+    <text x="0" y="36" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">v1.0.1</text>
+    <rect x="58" y="26" width="420" height="12" rx="6" fill="#E4E6EB"/>
+    <text x="490" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">540–704 pt</text>
+
+    <text x="0" y="57" fill="#18181B" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="600">v1.0.2</text>
+    <rect x="58" y="47" width="146" height="12" rx="6" fill="#0E9A63"/>
+    <text x="216" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">~227 pt</text>
+    <text x="284" y="57" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5">Fixed 50 pt timer strip · separate Settings (⌘,)</text>
+  </g>
+
+  <!-- Hairline -->
+  <line x1="32" y1="252" x2="808" y2="252" stroke="#E8EAEE" stroke-width="1"/>
+
+  <!-- Bottom 3 calm architectural notes (monochrome editorial) -->
+  <g transform="translate(32, 268)">
+    <rect x="0" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="14" y="19" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12" font-weight="600">IOKit in-process reads</text>
+    <text x="14" y="35" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">~0.005 ms vs ~82 ms pmset fallback</text>
+
+    <rect x="264" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="278" y="19" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12" font-weight="600">No app activation</text>
+    <text x="278" y="35" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Your editor stays the frontmost app</text>
+
+    <rect x="528" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="542" y="19" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12" font-weight="600">Isolated 1 Hz ticks &amp; cache</text>
+    <text x="542" y="35" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">5 leaf views only · icon ~0 ms cached</text>
+  </g>
+</svg>

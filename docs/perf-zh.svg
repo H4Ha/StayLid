@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="332" viewBox="0 0 840 332" role="img" aria-label="StayLid v1.0.2 性能与体验对比">
+  <rect x="0.5" y="0.5" width="839" height="331" rx="16" fill="#FAFAFB" stroke="#E4E6EB" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'SF Pro Display', sans-serif" font-size="18" font-weight="600">快在每一次抬手点击</text>
+  <text x="32" y="63" fill="#71717A" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5">Apple Silicon 真机实测 · 对比主线程点击耗时、面板体积与 IOKit 直读</text>
+
+  <!-- Hairline -->
+  <line x1="32" y1="80" x2="808" y2="80" stroke="#E8EAEE" stroke-width="1"/>
+
+  <!-- Row 1: Menu-bar click handler -->
+  <g transform="translate(32, 98)">
+    <text x="0" y="13" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="13" font-weight="600">点击菜单栏主线程处理耗时</text>
+    <text x="776" y="13" text-anchor="end" fill="#0E9A63" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12" font-weight="600">快约 60–170×</text>
+
+    <text x="0" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">v1.0.1</text>
+    <rect x="58" y="26" width="580" height="12" rx="6" fill="#E4E6EB"/>
+    <text x="650" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">~300–520 ms</text>
+
+    <text x="0" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">v1.0.2</text>
+    <rect x="58" y="47" width="12" height="12" rx="6" fill="#0E9A63"/>
+    <text x="80" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">~3–5 ms</text>
+    <text x="150" y="57" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11.5">预热面板按下即开 · SMAppService 异步迁出主线程</text>
+  </g>
+
+  <!-- Row 2: Default Home height -->
+  <g transform="translate(32, 174)">
+    <text x="0" y="13" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="13" font-weight="600">主界面默认高度</text>
+    <text x="776" y="13" text-anchor="end" fill="#0E9A63" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12" font-weight="600">瘦身约 60%</text>
+
+    <text x="0" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">v1.0.1</text>
+    <rect x="58" y="26" width="420" height="12" rx="6" fill="#E4E6EB"/>
+    <text x="490" y="36" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">540–704 pt</text>
+
+    <text x="0" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">v1.0.2</text>
+    <rect x="58" y="47" width="146" height="12" rx="6" fill="#0E9A63"/>
+    <text x="216" y="57" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">~227 pt</text>
+    <text x="284" y="57" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11.5">固定 50 pt 定时条 · 独立设置子页（⌘,）</text>
+  </g>
+
+  <!-- Hairline -->
+  <line x1="32" y1="252" x2="808" y2="252" stroke="#E8EAEE" stroke-width="1"/>
+
+  <!-- Bottom 3 calm architectural notes -->
+  <g transform="translate(32, 268)">
+    <rect x="0" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="14" y="19" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12" font-weight="600">IOKit 进程内直读</text>
+    <text x="14" y="35" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">~0.005 ms（对比 pmset 兜底 ~82 ms）</text>
+
+    <rect x="264" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="278" y="19" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12" font-weight="600">打开时不激活应用</text>
+    <text x="278" y="35" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">当前编辑器或终端始终保持前台</text>
+
+    <rect x="528" y="0" width="248" height="44" rx="10" fill="#FFFFFF" stroke="#E8EAEE"/>
+    <text x="542" y="19" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12" font-weight="600">独立 1 Hz 时钟与图标缓存</text>
+    <text x="542" y="35" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">仅重绘 5 个叶节点 · 图标首次后 ~0 ms</text>
+  </g>
+</svg>
