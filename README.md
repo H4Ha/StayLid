@@ -16,17 +16,11 @@
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
   <img src="https://img.shields.io/badge/version-v1.0.2-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
-  <img src="https://img.shields.io/badge/click%20handler-~3--5ms%20main%20thread-brightgreen" alt="menu-bar click handler time on the main thread">
-  <img src="https://img.shields.io/badge/model--checked-295%2C986%20abstract%20states-blueviolet" alt="model-checked">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
 
 <p align="center">
-  <img src="docs/preview-dark.png" width="260" alt="StayLid Dark Mode Control-Center Panel">
-  &nbsp;&nbsp;
-  <img src="docs/preview-light.png" width="260" alt="StayLid Light Mode Custom Timer Drawer">
-  &nbsp;&nbsp;
-  <img src="docs/preview-settings.png" width="260" alt="StayLid Settings Panel">
+  <img src="docs/showcase-en.png" width="840" alt="StayLid UI Showcase: Home Panel, Inline Custom Timer, Settings & 3-State Menu Bar Owl">
 </p>
 
 ---
@@ -192,6 +186,8 @@ StayLid/
 │   ├── highlights-zh.svg              # Performance & responsiveness visual (ZH)
 │   ├── use-cases-en.svg               # Use cases & workflow visual (EN)
 │   ├── use-cases-zh.svg               # Use cases & workflow visual (ZH)
+│   ├── showcase-en.png                # 3-column UI showcase (EN)
+│   ├── showcase-zh.png                # 3-column UI showcase (ZH)
 │   ├── preview-dark.png
 │   ├── preview-dark-zh.png
 │   ├── preview-light.png

@@ -16,17 +16,11 @@
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
   <img src="https://img.shields.io/badge/version-v1.0.2-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
-  <img src="https://img.shields.io/badge/点击处理-主线程~3--5ms-brightgreen" alt="点击菜单栏的主线程处理耗时">
-  <img src="https://img.shields.io/badge/model--checked-295%2C986%20abstract%20states-blueviolet" alt="模型检验">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
 
 <p align="center">
-  <img src="docs/preview-dark-zh.png" width="260" alt="StayLid 暗色控制中心面板">
-  &nbsp;&nbsp;
-  <img src="docs/preview-light-zh.png" width="260" alt="StayLid 浅色自定义定时抽屉">
-  &nbsp;&nbsp;
-  <img src="docs/preview-settings-zh.png" width="260" alt="StayLid 中文设置页">
+  <img src="docs/showcase-zh.png" width="840" alt="StayLid 界面总览：主面板与状态栏图标、内联自定义定时、低电量保护与设置">
 </p>
 
 ---
@@ -192,6 +186,8 @@ StayLid/
 │   ├── highlights-zh.svg              # 性能与响应表现图（中文）
 │   ├── use-cases-en.svg               # 适用场景与原理图（英文）
 │   ├── use-cases-zh.svg               # 适用场景与原理图（中文）
+│   ├── showcase-en.png                # 三栏界面总览图（英文）
+│   ├── showcase-zh.png                # 三栏界面总览图（中文）
 │   ├── preview-dark.png
 │   ├── preview-dark-zh.png
 │   ├── preview-light.png
