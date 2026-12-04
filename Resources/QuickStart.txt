@@ -1,0 +1,73 @@
+============================================================
+  StayLid v1.0.0 — Quick Start / 快速使用说明
+  https://github.com/H4Ha/StayLid
+============================================================
+
+[English]
+
+1. Install
+   Drag "StayLid.app" into the "Applications" folder, then open it
+   from the Applications folder (or Spotlight).
+
+2. First Launch (Ad-hoc Signed Open-Source App)
+   Because StayLid is not notarized with a paid Apple Developer ID,
+   macOS Gatekeeper may block the first launch:
+   - macOS 15+: Click "Done", open System Settings -> Privacy & Security,
+     scroll down and click "Open Anyway".
+   - macOS 14 and earlier: Right-click StayLid.app -> Open -> Open.
+   - Or run in Terminal:
+       xattr -cr /Applications/StayLid.app
+
+3. One-Time Authorization
+   The first time you enable StayLid, macOS will ask for your admin
+   password once to install a tightly scoped sudoers rule
+   (/etc/sudoers.d/staylid-<uid>) that permits ONLY your user account
+   to toggle `pmset -a disablesleep 0` and `1`.
+
+4. Key Features
+   - Keep MacBook awake with the lid closed, while dimming the built-in display
+   - Instant wake & brightness restore when opening the lid
+   - Auto-off timers (30m / 1h / 2h / 4h / 8h)
+   - Low-battery protection (auto-pause at or below threshold on battery, auto-resume when plugged in or charged)
+   - Auto-restore the next time StayLid starts after a restart, logout, or app upgrade
+     (turn on Launch at Login to make it automatic)
+   - Launch at Login (macOS 13+) & Bilingual UI (English / 简体中文)
+   - Clean one-click Uninstall (menu -> Uninstall & Quit)
+
+5. Logs & Issues
+   Log file: ~/Library/Logs/StayLid.log (Menu -> About StayLid -> View Log)
+   GitHub:   https://github.com/H4Ha/StayLid/issues
+
+
+------------------------------------------------------------
+
+[简体中文]
+
+1. 安装
+   将「StayLid.app」拖入「Applications（应用程序）」文件夹，再从「应用程序」文件夹（或聚焦搜索）打开。
+
+2. 首次打开（开源软件 ad-hoc 签名）
+   StayLid 未使用付费苹果开发者证书公证，首次打开可能被 macOS 拦截：
+   - macOS 15 及以后：点击「完成」，前往「系统设置 → 隐私与安全性」底部点「仍要打开」
+   - macOS 14 及以前：右键点击 StayLid.app →「打开」→ 确认「打开」
+   - 或在终端执行：
+       xattr -cr /Applications/StayLid.app
+
+3. 一次性授权
+   首次点击「开启 StayLid」时会提示输入一次管理员密码，写入按账户隔离的最小权限免密配置
+   （/etc/sudoers.d/staylid-<uid>），仅允许当前账户执行
+   `pmset -a disablesleep 0` 与 `1` 两条固定命令；之后切换不再需要密码。
+
+4. 主要功能
+   - 合盖后保持 MacBook 运行，自动关闭内建屏幕背光，开盖秒亮
+   - 定时关闭（30 分钟 / 1 小时 / 2 小时 / 4 小时 / 8 小时），精确到秒
+   - 低电量保护（用电池时电量降到阈值及以下自动暂停，接通电源或电量回升后自动重新开启）
+   - 系统重启 / 注销 / 升级替换后，下次启动 StayLid 时自动恢复开启（建议打开「开机自动启动」）
+   - 开机自动启动（macOS 13+）& 中英文切换（跟随系统 / English / 简体中文）
+   - 一键干净卸载（菜单 → 卸载并退出）
+
+5. 日志与反馈
+   日志路径：~/Library/Logs/StayLid.log（菜单 → 关于 StayLid → 查看日志）
+   GitHub：  https://github.com/H4Ha/StayLid/issues
+
+============================================================
