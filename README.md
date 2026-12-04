@@ -58,7 +58,7 @@ When the lid closes, StayLid dims the built-in backlight to zero using macOS's `
 ## Performance & Responsiveness
 
 <p align="center">
-  <img src="docs/perf-en.svg" width="840" alt="StayLid Performance and Responsiveness">
+  <img src="docs/highlights-en.svg" width="840" alt="StayLid Performance and Responsiveness">
 </p>
 
 StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and unobtrusive:
@@ -188,8 +188,8 @@ StayLid/
 │       └── shell_checks.swift         # Sudoers scripts, owl icon, SF Symbols, localization & IOKit benchmark
 ├── docs/
 │   ├── VERIFICATION.md                # Invariants, test coverage & defect log
-│   ├── perf-en.svg                    # Performance & responsiveness visual (EN)
-│   ├── perf-zh.svg                    # Performance & responsiveness visual (ZH)
+│   ├── highlights-en.svg              # Performance & responsiveness visual (EN)
+│   ├── highlights-zh.svg              # Performance & responsiveness visual (ZH)
 │   ├── use-cases-en.svg               # Use cases & workflow visual (EN)
 │   ├── use-cases-zh.svg               # Use cases & workflow visual (ZH)
 │   ├── preview-dark.png

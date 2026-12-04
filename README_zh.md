@@ -58,7 +58,7 @@
 ## 性能与响应表现
 
 <p align="center">
-  <img src="docs/perf-zh.svg" width="840" alt="StayLid 性能与响应表现">
+  <img src="docs/highlights-zh.svg" width="840" alt="StayLid 性能与响应表现">
 </p>
 
 StayLid 采用纯原生 Swift 与 AppKit 构建，保持即点即开、轻盈省电且不打断当前工作：
@@ -188,8 +188,8 @@ StayLid/
 │       └── shell_checks.swift         # sudoers 脚本、猫头鹰图标、SF 符号、双语与 IOKit 基准
 ├── docs/
 │   ├── VERIFICATION.md                # 不变量、测试覆盖范围与缺陷修复记录
-│   ├── perf-en.svg                    # 性能与响应表现图（英文）
-│   ├── perf-zh.svg                    # 性能与响应表现图（中文）
+│   ├── highlights-en.svg              # 性能与响应表现图（英文）
+│   ├── highlights-zh.svg              # 性能与响应表现图（中文）
 │   ├── use-cases-en.svg               # 适用场景与原理图（英文）
 │   ├── use-cases-zh.svg               # 适用场景与原理图（中文）
 │   ├── preview-dark.png
