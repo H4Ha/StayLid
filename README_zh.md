@@ -1,8 +1,14 @@
 <p align="center">
-  <img src="Resources/AppIcon.png" width="128" height="128" alt="StayLid 图标">
+  <img src="Resources/AppIcon.png" width="120" height="120" alt="StayLid 图标">
 </p>
 
-<h1 align="center">StayLid</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/wordmark-light.svg">
+    <img src="docs/wordmark-light.svg" width="156" alt="StayLid">
+  </picture>
+</p>
 
 <p align="center">
   <strong>MacBook 合盖后保持运行，自动关闭内建屏幕省电。</strong>
@@ -183,6 +189,8 @@ StayLid/
 │       └── shell_checks.swift         # 16 项校验：sudoers、vnode 缓存、猫头鹰缓存、SF 符号、双语与 IOKit 基准
 ├── docs/
 │   ├── VERIFICATION.md                # 不变量、测试覆盖范围与缺陷修复记录
+│   ├── wordmark-light.svg             # StayLid 官方矢量字标（浅色模式）
+│   ├── wordmark-dark.svg              # StayLid 官方矢量字标（深色模式）
 │   ├── highlights-en.svg              # 性能与响应表现图（英文）
 │   ├── highlights-zh.svg              # 性能与响应表现图（中文）
 │   ├── use-cases-en.svg               # 适用场景与原理图（英文）

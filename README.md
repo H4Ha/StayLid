@@ -1,8 +1,14 @@
 <p align="center">
-  <img src="Resources/AppIcon.png" width="128" height="128" alt="StayLid icon">
+  <img src="Resources/AppIcon.png" width="120" height="120" alt="StayLid icon">
 </p>
 
-<h1 align="center">StayLid</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/wordmark-light.svg">
+    <img src="docs/wordmark-light.svg" width="156" alt="StayLid">
+  </picture>
+</p>
 
 <p align="center">
   <strong>Keep your MacBook awake with the lid closed — while turning off the built-in display to save power.</strong>
@@ -183,6 +189,8 @@ StayLid/
 │       └── shell_checks.swift         # 16 checks: sudoers, vnode cache, owl cache, SF Symbols, i18n & IOKit benchmark
 ├── docs/
 │   ├── VERIFICATION.md                # Invariants, test coverage & defect log
+│   ├── wordmark-light.svg             # Official StayLid vector wordmark (Light)
+│   ├── wordmark-dark.svg              # Official StayLid vector wordmark (Dark)
 │   ├── highlights-en.svg              # Performance & responsiveness visual (EN)
 │   ├── highlights-zh.svg              # Performance & responsiveness visual (ZH)
 │   ├── use-cases-en.svg               # Use cases & workflow visual (EN)
