@@ -852,25 +852,25 @@ struct Card<C: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             if let t = title { Text(t).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary).padding(.horizontal, 4).accessibility(addTraits: .isHeader) }
             VStack(spacing: 0) { content() }.padding(pad).padding(.bottom, pad == 0 ? -1 : 0)
-                .background(ZStack { shape.fill(Pal.tile); if let t = tone { shape.fill(LinearGradient(gradient: Gradient(colors: [t.washTop, t.washBot]), startPoint: .topLeading, endPoint: .bottomTrailing)) } })
+                .background(ZStack { shape.fill(Pal.tile); if let t = tone { shape.fill(LinearGradient(gradient: Gradient(colors: [t.washTop, t.washBot]), startPoint: .topLeading, endPoint: .bottomTrailing)) }; if hover { shape.fill(Pal.controlHover.opacity(0.45)) } })
                 .overlay(Group { if !rimless { ZStack { shape.strokeBorder(LinearGradient(gradient: Gradient(stops: [.init(color: Pal.tileSheenTop, location: 0), .init(color: .clear, location: 0.4)]), startPoint: .top, endPoint: .bottom), lineWidth: 1); shape.strokeBorder(tone.map { hover ? $0.rimHover : $0.rim } ?? Pal.tileRim, lineWidth: 1) } } })
-                .clipShape(shape).shadow(color: Pal.tileLift, radius: 0.5, y: 0.5)
+                .clipShape(shape).shadow(color: Pal.tileLift, radius: 0.5, y: 0.5).animation(Motion.reduce ? nil : .easeOut(duration: 0.14), value: hover)
         }
     }
 }
 
 struct Press: ButtonStyle {
-    enum Kind { case chip, control, knob, primary, plain, circle, danger }
+    enum Kind { case chip, control, knob, primary, plain, bare, circle, danger }
     var kind: Kind = .control, radius: CGFloat = Pal.ctrlRadius, hoverBind: Binding<Bool>? = nil, pressBind: Binding<Bool>? = nil
     func makeBody(configuration: Configuration) -> some View { Inner(cfg: configuration, kind: kind, radius: radius, hoverBind: hoverBind, pressBind: pressBind) }
     private struct Inner: View {
         let cfg: Configuration; let kind: Kind; let radius: CGFloat; let hoverBind: Binding<Bool>?; let pressBind: Binding<Bool>?
         @State private var hover = false; @Environment(\.isEnabled) private var enabled
-        private var bg: Color { switch kind { case .chip: return hover ? Pal.chipHover : Pal.chip; case .control, .circle: return hover ? Pal.controlHover : Pal.control; case .knob: return Pal.knob; case .primary: return cfg.isPressed ? Pal.ctaPress : (hover ? Pal.ctaHover : Pal.cta); case .plain: return hover ? Pal.controlHover : .clear; case .danger: return hover ? Pal.danger.opacity(0.08) : .clear } }
+        private var bg: Color { switch kind { case .chip: return hover ? Pal.chipHover : Pal.chip; case .control, .circle: return hover ? Pal.controlHover : Pal.control; case .knob: return Pal.knob; case .primary: return cfg.isPressed ? Pal.ctaPress : (hover ? Pal.ctaHover : Pal.cta); case .plain: return hover ? Pal.controlHover : .clear; case .bare: return .clear; case .danger: return hover ? Pal.danger.opacity(0.08) : .clear } }
         var body: some View {
             cfg.label.contentShape(Rectangle()).foregroundColor(kind == .primary ? .white : (kind == .danger ? Pal.danger : Pal.primary))
-                .background(Group { if kind == .circle { Circle().fill(bg) } else { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) } })
-                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .danger ? 0.96 : 1).opacity(enabled ? 1 : 0.42)
+                .background(Group { if kind == .circle { Circle().fill(bg) } else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) } })
+                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.96 : 1).opacity(enabled ? 1 : 0.42)
                 .animation(Motion.reduce ? nil : .easeOut(duration: 0.08), value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover)
                 .onHover { hover = $0; hoverBind?.wrappedValue = $0 }.onChange(of: cfg.isPressed) { pressBind?.wrappedValue = $0 }
         }
@@ -916,7 +916,7 @@ struct RowSwitch: ToggleStyle {
                         Capsule().fill(cfg.isOn ? Pal.accent : Color.primary.opacity(0.18)).overlay(Capsule().strokeBorder(Color.primary.opacity(cfg.isOn ? 0 : (Pal.highContrast ? 0.45 : 0.08)), lineWidth: Pal.highContrast ? 1 : 0.5)).frame(width: 34, height: 20)
                         Capsule().fill(Color.white).shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.8).frame(width: (pressed && !busy && !Motion.reduce) ? 19 : 16, height: 16).padding(2)
                     }.opacity(busy ? 0.45 : 1).animation(Motion.reduce ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: cfg.isOn).animation(Motion.pressSpring, value: pressed)
-                }.background(hover && enabled ? Pal.controlHover : .clear)
+                }
             }.buttonStyle(Press(kind: .plain, radius: 0, hoverBind: $hover, pressBind: $pressed)).accessibility(value: Text(cfg.isOn ? L("On", "开") : L("Off", "关")))
         }
     }
@@ -1115,7 +1115,7 @@ struct StateDisc: View {
                     ZStack { Circle().fill(Color.black).frame(width: 22, height: 22).blendMode(.destinationOut); Circle().fill(model.tone.fill).frame(width: 18, height: 18); Image(systemName: sym).font(.system(size: 9, weight: .bold)).foregroundColor(model.tone.onFill) }
                         .offset(x: 16, y: 16).transition(Motion.reduce ? .opacity : AnyTransition.scale(scale: 0.6).combined(with: .opacity))
                 }
-            }.compositingGroup().brightness(hover && !pressed ? 0.025 : 0).scaleEffect(pressed && !Motion.reduce ? 0.92 : 1).animation(Motion.pressSpring, value: pressed).animation(Motion.badgeIn, value: model.symbol)
+            }.compositingGroup().brightness(hover && !pressed ? 0.04 : 0).scaleEffect(Motion.reduce ? 1 : (pressed ? 0.92 : (hover ? 1.03 : 1))).animation(Motion.pressSpring, value: pressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.14), value: hover).animation(Motion.badgeIn, value: model.symbol)
             if showBusy { ProgressView().scaleEffect(0.55).frame(width: 16, height: 16) }
         }.frame(width: 56, height: 56).accessibility(hidden: true)
     }
@@ -1159,7 +1159,7 @@ struct HomePage: View {
                                 Text(model.subtitle).id(model.subtitle).font(.system(size: 12)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).transition(.opacity)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(height: 56).contentShape(Rectangle())
-                    }.buttonStyle(Press(kind: .plain, radius: 0, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
+                    }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
                         .help(L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                         .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                         .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
