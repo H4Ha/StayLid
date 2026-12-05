@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    name: Verify & Build Universal App
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Info.plist & localizations
+        run: |
+          /usr/bin/plutil -lint Resources/Info.plist
+          /usr/bin/plutil -lint Resources/en.lproj/InfoPlist.strings
+          /usr/bin/plutil -lint Resources/zh-Hans.lproj/InfoPlist.strings
+
+      - name: Run offline verification suite
+        run: ./scripts/test.sh
+
+      - name: Build Universal Binary (.app)
+        run: ./scripts/build.sh
+
+      - name: Verify Universal architectures & code signature
+        run: |
+          lipo build/StayLid.app/Contents/MacOS/StayLid -verify_arch arm64 x86_64
+          codesign --verify --deep --strict build/StayLid.app

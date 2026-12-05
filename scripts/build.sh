@@ -174,5 +174,9 @@ APPLESCRIPT
     hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_TMP" >/dev/null
     hdiutil verify "$DMG_TMP" >/dev/null
     mv -f "$DMG_TMP" "$DMG_PATH"
+    SHA_PATH="${DMG_PATH}.sha256"
+    (cd "$BUILD_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$SHA_PATH")")
+    (cd "$BUILD_DIR" && shasum -a 256 -c "$(basename "$SHA_PATH")" >/dev/null)
     echo "✅ DMG created: ${DMG_PATH} ($(du -sh "$DMG_PATH" | cut -f1))"
+    echo "🔐 SHA-256:     $(cut -d' ' -f1 "$SHA_PATH") (${SHA_PATH})"
 fi

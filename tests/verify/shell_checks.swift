@@ -132,6 +132,69 @@ enum ShellChecks {
         sCheck("OwlIcon menuBarImage reuses static cached NSImage instance", m1 === m2)
         sCheck("Power.thermalLevel returns valid ThermalLevel", ThermalLevel.allCases.contains(Power.thermalLevel))
 
+        // 9. CrashWatchdog.classify, isPipeFD, production runLoop over real pipes, and WatchdogController clean disarm
+        sCheck("CrashWatchdog.classify distinguishes clean disarm, EOF crash recovery, keepWaiting, and error",
+               CrashWatchdog.classify(bytesRead: 1, byte: CrashWatchdog.cleanByte) == .disarmed
+               && CrashWatchdog.classify(bytesRead: 0, byte: 0) == .recover
+               && CrashWatchdog.classify(bytesRead: -1, byte: 0) == .error
+               && CrashWatchdog.classify(bytesRead: 1, byte: UInt8(ascii: "X")) == .keepWaiting)
+        sCheck("WatchdogController is disabled by default in offline tests", !WatchdogController.enabled)
+
+        // 9a. Production CrashWatchdog.runLoop: keepWaiting + clean 'C' disarm (no recovery)
+        do {
+            let p = Pipe()
+            let isPipe = CrashWatchdog.isPipeFD(p.fileHandleForReading.fileDescriptor)
+            let devNull = open("/dev/null", O_RDONLY); let nullIsPipe = devNull >= 0 ? CrashWatchdog.isPipeFD(devNull) : true; if devNull >= 0 { close(devNull) }
+            var recovered = false
+            var bytes: [UInt8] = [UInt8(ascii: "X"), CrashWatchdog.cleanByte]
+            _ = Darwin.write(p.fileHandleForWriting.fileDescriptor, &bytes, bytes.count)
+            try? p.fileHandleForWriting.close()
+            let outcome = CrashWatchdog.runLoop(readFD: p.fileHandleForReading.fileDescriptor) { recovered = true }
+            try? p.fileHandleForReading.close()
+            sCheck("CrashWatchdog.runLoop ignores non-'C', exits cleanly on 'C', and rejects /dev/null",
+                   isPipe && !nullIsPipe && outcome == .disarmed && !recovered)
+        }
+
+        // 9b. Production CrashWatchdog.runLoop: abrupt pipe EOF triggers recovery callback
+        do {
+            let p = Pipe()
+            var recovered = false
+            try? p.fileHandleForWriting.close()
+            let outcome = CrashWatchdog.runLoop(readFD: p.fileHandleForReading.fileDescriptor) { recovered = true }
+            try? p.fileHandleForReading.close()
+            sCheck("CrashWatchdog.runLoop invokes recovery callback on abrupt pipe EOF", outcome == .recover && recovered)
+        }
+
+        // 9c. WatchdogController clean disarm writes 'C' before closing pipe (bounded wait against /bin/sh stand-in)
+        let tmpDir = NSTemporaryDirectory() + "staylid-wd-\(UUID().uuidString)"
+        try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+        let probeScript = #"b=$(dd bs=1 count=1 2>/dev/null); if [ "$b" = "C" ]; then r=clean; else r=recover; fi; printf %s "$r" > "$1.tmp" && mv -f "$1.tmp" "$1""#
+        let cleanMarker = tmpDir + "/clean.txt"
+        let wc = WatchdogController()
+        wc.arm(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", probeScript, "wd", cleanMarker])
+        let wasArmed = wc.isArmed
+        wc.disarm()
+        let deadline1 = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: cleanMarker) && Date() < deadline1 { Thread.sleep(forTimeInterval: 0.01) }
+        let cleanResult = (try? String(contentsOfFile: cleanMarker, encoding: .utf8)) ?? ""
+        sCheck("WatchdogController clean disarm writes 'C' and exits without recovery", wasArmed && !wc.isArmed && cleanResult == "clean")
+
+        // 10. Privileged.waitForSleepDisabled monotonic polling & fail-closed nil behavior (injected clock/reader)
+        do {
+            var calls = 0, fakeNs: UInt64 = 1_000_000_000
+            let okImmediate = Privileged.waitForSleepDisabled(true, timeout: 1.0, reader: { calls += 1; return calls >= 3 ? true : false },
+                                                              nowNs: { fakeNs }, sleepFn: { fakeNs &+= UInt64($0 * 1_000_000_000) })
+            var nilCalls = 0; fakeNs = 1_000_000_000
+            let failOnNilOn = Privileged.waitForSleepDisabled(true, timeout: 0.1, reader: { nilCalls += 1; return nil },
+                                                              nowNs: { fakeNs }, sleepFn: { fakeNs &+= UInt64($0 * 1_000_000_000) })
+            fakeNs = 1_000_000_000
+            let failOnNilOff = Privileged.waitForSleepDisabled(false, timeout: 0.1, reader: { nil },
+                                                               nowNs: { fakeNs }, sleepFn: { fakeNs &+= UInt64($0 * 1_000_000_000) })
+            sCheck("Privileged.waitForSleepDisabled returns on first matching read and fails closed on nil",
+                   okImmediate && calls == 3 && !failOnNilOn && !failOnNilOff && nilCalls > 1)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

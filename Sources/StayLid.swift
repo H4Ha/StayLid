@@ -1,4 +1,4 @@
-// StayLid v1.1.0 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.1.1 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
@@ -136,12 +136,28 @@ enum Privileged {
     static var legacyRulePresent: Bool { ruleFlags().legacy }
     static var anyRuleAvailable: Bool { let f = ruleFlags(); return f.own || f.legacy }
 
+    static func waitForSleepDisabled(_ expected: Bool, timeout: TimeInterval,
+                                     reader: () -> Bool? = { Power.sleepDisabledFast ?? Power.sleepDisabledReading },
+                                     nowNs: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+                                     sleepFn: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) -> Bool {
+        let start = nowNs(), limit = UInt64(max(0, timeout) * 1_000_000_000)
+        var step = 0.002
+        while true {
+            if let cur = reader(), cur == expected { return true }
+            let elapsed = nowNs() &- start
+            guard elapsed < limit else { return false }
+            let rem = Double(limit - elapsed) / 1_000_000_000
+            sleepFn(min(step, rem))
+            step = min(0.04, step * 2)
+        }
+    }
     static func setSleepDisabled(_ on: Bool) -> Bool {
         let r = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"])
         guard r.status == 0 else { invalidateRuleCache(); Log.write("pmset \(on ? 1 : 0) failed (\(r.status)): \(r.output)"); return false }
-        let until = Date().addingTimeInterval(on ? 2.0 : 3.0); var step = 0.002
-        while (Power.sleepDisabledFast ?? Power.sleepDisabledReading) != on && Date() < until { Thread.sleep(forTimeInterval: step); step = min(0.04, step * 2) }
-        return Power.sleepDisabledReading.map { $0 == on } ?? on
+        if waitForSleepDisabled(on, timeout: on ? 2.0 : 3.0) { return true }
+        Log.write("pmset \(on ? 1 : 0) exited 0 but SleepDisabled was not confirmed")
+        if on { let rb = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"]); Log.write("↩️ Rolled back unconfirmed enable (status \(rb.status))") }
+        return false
     }
     static func appleScriptSource(_ script: String, prompt: String) -> String {
         let q: (String) -> String = { "\"" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
@@ -164,6 +180,72 @@ enum Privileged {
     static func install(restoreTimers: Bool, prompt: String) -> String? {
         if let err = runAsAdmin(installScript(restoreTimers: restoreTimers), prompt: prompt) { return err }
         invalidateRuleCache(); return readUncached(rulePath) == expectedRule ? nil : L("Failed to write sudoers configuration file", "配置文件没有写入成功")
+    }
+}
+
+enum CrashWatchdog {
+    static let flag = "--watchdog"
+    static let cleanByte: UInt8 = UInt8(ascii: "C")
+    enum Outcome: Equatable { case disarmed, recover, keepWaiting, error }
+    static func classify(bytesRead: Int, byte: UInt8) -> Outcome { bytesRead > 0 ? (byte == cleanByte ? .disarmed : .keepWaiting) : (bytesRead == 0 ? .recover : .error) }
+    static func isPipeFD(_ fd: Int32) -> Bool { var st = stat(); return fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFIFO }
+    @discardableResult
+    static func runLoop(readFD: Int32, onRecover: () -> Void) -> Outcome {
+        var b: UInt8 = 0
+        while true {
+            let n = Darwin.read(readFD, &b, 1)
+            if n < 0 && errno == EINTR { continue }
+            let outcome = classify(bytesRead: n, byte: b)
+            switch outcome {
+            case .keepWaiting: continue
+            case .disarmed, .error: return outcome
+            case .recover: onRecover(); return .recover
+            }
+        }
+    }
+    static func runChild() -> Never {
+        signal(SIGPIPE, SIG_IGN)
+        guard isPipeFD(STDIN_FILENO) else { _exit(0) }
+        runLoop(readFD: STDIN_FILENO) {
+            if Power.sleepDisabledFast == false { Thread.sleep(forTimeInterval: 0.25) }
+            if Power.sleepDisabledFast != false {
+                var ok = Privileged.setSleepDisabled(false)
+                if !ok && Power.sleepDisabledFast != false { Thread.sleep(forTimeInterval: 0.25); ok = Privileged.setSleepDisabled(false) }
+                Log.write(ok ? "🛡️ Watchdog restored normal sleep after unexpected exit" : "⚠️ Watchdog could not restore normal sleep after unexpected exit"); Log.flush()
+            }
+        }
+        _exit(0)
+    }
+}
+
+final class WatchdogController {
+    static var enabled = false
+    private var proc: Process?, writeHandle: FileHandle?, lastFailure = Date.distantPast
+    var isArmed: Bool { proc?.isRunning == true && writeHandle != nil }
+    var hasWriter: Bool { writeHandle != nil }
+    func arm(executableURL: URL? = Bundle.main.executableURL, arguments: [String] = [CrashWatchdog.flag]) {
+        guard Self.enabled || executableURL != Bundle.main.executableURL else { return }
+        if let p = proc, p.isRunning, writeHandle != nil { return }
+        if writeHandle != nil { disarm() }
+        guard Date().timeIntervalSince(lastFailure) > 60, let url = executableURL else { return }
+        let pipe = Pipe(), p = Process()
+        let wfd = pipe.fileHandleForWriting.fileDescriptor, flags = fcntl(wfd, F_GETFD)
+        guard flags != -1, fcntl(wfd, F_SETFD, flags | FD_CLOEXEC) != -1 else {
+            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close(); lastFailure = Date(); return
+        }
+        p.executableURL = url; p.arguments = arguments
+        p.standardInput = pipe.fileHandleForReading; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run(); try? pipe.fileHandleForReading.close(); proc = p; writeHandle = pipe.fileHandleForWriting }
+        catch { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close(); lastFailure = Date(); Log.write("⚠️ Watchdog launch failed: \(error.localizedDescription)") }
+    }
+    func disarm() {
+        let wh = writeHandle; writeHandle = nil; proc = nil
+        guard let wh = wh else { return }
+        var c = CrashWatchdog.cleanByte; while Darwin.write(wh.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
+        try? wh.close()
+    }
+    deinit {
+        if let wh = writeHandle { writeHandle = nil; proc = nil; try? wh.close() }
     }
 }
 
@@ -310,14 +392,14 @@ final class AppStore: NSObject, ObservableObject {
     @Published var state = StayLidState(); @Published var language = AppLanguage.current
     @Published var loginItemStatus = 0; @Published var loginItemBusy = false
     @Published private(set) var hotkeyRegistered = false; @Published var shortcut: ShortcutSpec? = nil
-    @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); refreshStatusBar() } }
+    @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
     @Published var urlAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "urlAutomationEnabled") as? Bool ?? false { didSet { defaults.set(urlAutomationEnabled, forKey: "urlAutomationEnabled") } }
 
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let clock = TickClock(), backlight = Backlight(), lidWatcher = LidWatcher(), powerWatcher = PowerSourceWatcher(), hotKey = GlobalHotKey(), defaults = UserDefaults.standard
     weak var surface: StatusPanelController?; private(set) var panelVisible = false; var now = Date()
-    private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), manualEnable = ManualEnableGate()
-    private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
+    private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), manualEnable = ManualEnableGate(), watchdog = WatchdogController()
+    private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
     private var canUpdateLoginItem: Bool { !uninstallInProgress && !state.terminating && !state.uninstalled }
@@ -328,7 +410,7 @@ final class AppStore: NSObject, ObservableObject {
         super.init()
         state.shouldRestoreOnLaunch = (defaults.object(forKey: "restoreOnLaunch") as? Bool) ?? false
         state.pauseReason = defaults.string(forKey: "pauseReason").flatMap(PauseReason.init) ?? ((defaults.object(forKey: "pausedForLowBattery") as? Bool) == true ? .battery : nil)
-        let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = dl > 0 ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
+        let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = (dl.isFinite && dl > 0 && dl < 1e11) ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
         state.batteryThreshold = StayLidCore.clampBatteryThreshold(defaults.object(forKey: "batteryThreshold") as? Int ?? 20)
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
         loginItemStatus = defaults.integer(forKey: "loginItemStatusCache")
@@ -354,6 +436,7 @@ final class AppStore: NSObject, ObservableObject {
             ws.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.workQueue.sync {}; self?.dispatch(.powerOffRequested(beforeCleanupSleepDisabled: Power.sleepDisabledReading)) },
             nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.thermalChanged(Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable)) },
+            nc.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.reconcileTimersAndWatchers(); if s.state.deadline != nil { s.dispatch(.timerTick) } },
         ]
         if Privileged.legacyRulePresent { let d = defaults.double(forKey: "upgradeDeclinedAt"); if d == 0 || Date().timeIntervalSince1970 - d > 7 * 86400 { DispatchQueue.main.async { [weak self] in self?.offerSecurityUpgrade() } } }
     }
@@ -417,6 +500,7 @@ final class AppStore: NSObject, ObservableObject {
         guard !state.terminating, !state.uninstalled else { return }
         let rule = Privileged.anyRuleAvailable
         dispatch(.batteryChanged(Power.battery(), ruleAvailable: rule))
+        if let dl = state.deadline, Date().timeIntervalSince1970 >= dl { dispatch(.timerTick) }
         if let fast = Power.sleepDisabledFast { dispatch(.systemSync(sleepDisabled: fast, ruleAvailable: rule), sampleHardware: false) }
         else if !sleepSyncInFlight {
             sleepSyncInFlight = true; let v = sleepSyncVer
@@ -448,13 +532,29 @@ final class AppStore: NSObject, ObservableObject {
         if let due = state.pendingDimAt { let w = DispatchWorkItem { [weak self] in self?.dispatch(.lidTick(lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep)) }; debounceWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, due - Date().timeIntervalSince1970), execute: w) }
         retryWork?.cancel(); retryWork = nil
         if let pr = state.pendingRestore { let w = DispatchWorkItem { [weak self] in self?.dispatch(.restoreRetryFired(ruleAvailable: Privileged.anyRuleAvailable)) }; retryWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, pr.at - Date().timeIntervalSince1970), execute: w) }
-        let needTick = running && (state.deadline != nil || panelVisible)
-        if needTick && uiTimer == nil {
-            let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-                guard let s = self else { return }; let d = Date(); s.now = d; if s.panelVisible { s.clock.now = d }
-                if s.state.deadline != nil { s.dispatch(.timerTick) } else { s.refreshStatusBar() }
-            }; t.tolerance = 0.1; RunLoop.main.add(t, forMode: .common); uiTimer = t
-        } else if !needTick { uiTimer?.invalidate(); uiTimer = nil }
+        if running && (state.isOn || state.isEnabling) { watchdog.arm() }
+        else if watchdog.hasWriter && (state.uninstalled || (!state.terminating && !state.isOn && !state.isEnabling && Power.sleepConfirmedEnabled)) { watchdog.disarm() }
+        deadlineTimer?.cancel(); deadlineTimer = nil
+        if running && panelVisible {
+            if uiTimer == nil {
+                let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                    guard let s = self else { return }; let d = Date(); s.now = d; s.clock.now = d
+                    if s.state.deadline != nil { s.dispatch(.timerTick) } else { s.refreshStatusBar() }
+                }; t.tolerance = 0.1; RunLoop.main.add(t, forMode: .common); uiTimer = t
+            }
+        } else {
+            uiTimer?.invalidate(); uiTimer = nil
+            if running, let dl = state.deadline {
+                let nowTs = Date().timeIntervalSince1970, rem = dl - nowTs
+                if !(rem <= 0 && state.isBusy) {
+                    let delay = StayLidCore.nextTimerWakeDelay(remaining: rem, retryRemaining: state.timerRetryAt.map { $0 - nowTs }, panelVisible: false, showBadgeInMenuBar: showBadgeInMenuBar)
+                    let t = DispatchSource.makeTimerSource(queue: .main)
+                    t.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(delay > 60 ? 500 : 100))
+                    t.setEventHandler { [weak self] in guard let s = self else { return }; s.now = Date(); s.dispatch(.timerTick) }
+                    deadlineTimer = t; t.resume()
+                }
+            }
+        }
     }
     private func execute(_ fx: StayLidEffect) {
         switch fx {
@@ -462,7 +562,12 @@ final class AppStore: NSObject, ObservableObject {
         case .setSleepDisabled(let on): workQueue.async { [weak self] in let ok = Privileged.setSleepDisabled(on), conf = !on && Power.sleepConfirmedEnabled; DispatchQueue.main.async { self?.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: conf)) } }
         case .syncDisableSleepOnExit(let interactive):
             persistState()
-            if !Privileged.setSleepDisabled(false) && !Power.sleepConfirmedEnabled, interactive, let err = Privileged.runAsAdmin("/usr/bin/pmset -a disablesleep 0", prompt: L("StayLid needs authorization to restore normal system sleep before quitting.", "StayLid 退出前需要恢复系统的正常休眠。")) { Log.write("⚠️ Admin fallback failed: \(err)"); showKindAlert(.sleepStillDisabled) }
+            if !Privileged.setSleepDisabled(false) && !Power.sleepConfirmedEnabled, interactive {
+                let err = Privileged.runAsAdmin("/usr/bin/pmset -a disablesleep 0", prompt: L("StayLid needs authorization to restore normal system sleep before quitting.", "StayLid 退出前需要恢复系统的正常休眠。"))
+                if let err = err { Log.write("⚠️ Admin fallback failed: \(err)"); showKindAlert(.sleepStillDisabled) }
+                else if !Privileged.waitForSleepDisabled(false, timeout: 2.0) { Log.write("⚠️ Admin fallback returned without confirming sleep enabled"); showKindAlert(.sleepStillDisabled) }
+            }
+            if Power.sleepConfirmedEnabled { watchdog.disarm() }
         case .sleepNow: workQueue.async { guard Power.lidClosed == true, Power.clamshellCausesSleep else { return }; run("/usr/bin/pmset", ["sleepnow"]) }
         case .acquireIdleAssertion:
             guard idleAssertion == 0 else { return }; var id: IOPMAssertionID = 0
@@ -491,7 +596,7 @@ final class AppStore: NSObject, ObservableObject {
     }
     func setLanguage(_ lang: AppLanguage) { AppLanguage.current = lang; language = lang; lastIconState = nil; lastTip = nil; refreshStatusBar() }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
-    func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); Log.flush() }
+    func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
 
     func refreshLoginStatusAsync() {
         guard #available(macOS 13.0, *), canUpdateLoginItem, !loginItemBusy else { return }
@@ -1296,7 +1401,7 @@ struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
     @State private var shortcutError: String? = nil; @State private var copiedURL = false
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         VStack(alignment: .leading, spacing: 14) {
@@ -1368,7 +1473,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
@@ -1393,7 +1498,12 @@ struct AboutPage: View {
 
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    static func main() { let app = NSApplication.shared; let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run() }
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == CrashWatchdog.flag { CrashWatchdog.runChild() }
+        WatchdogController.enabled = true
+        let app = NSApplication.shared; let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
+    }
     var store: AppStore?; var panel: StatusPanelController?; private var signals: [DispatchSourceSignal] = [], pendingURLs: [URL] = []
     func applicationWillFinishLaunching(_ n: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleGetURL(_:withReply:)), forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))

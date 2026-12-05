@@ -106,7 +106,7 @@ func check(_ name: String, _ ok: Bool) {
     if ok { passCount += 1 } else { failMessages.append(name) }
 }
 
-// MARK: - Part 1: Deterministic Regression Scenarios (S1–S81)
+// MARK: - Part 1: Deterministic Regression Scenarios (S1–S84)
 
 let tStart = CFAbsoluteTimeGetCurrent()
 
@@ -532,6 +532,35 @@ func runRegressionScenarios() {
         let f1 = ts.timerFractionRemaining(now: 100) == 1.0, fHalf = ts.timerFractionRemaining(now: 150) == 0.5, f0 = ts.timerFractionRemaining(now: 250) == 0.0
         ts.timerTotalDuration = 0; let fZero = ts.timerFractionRemaining(now: 150) == 1.0
         check("S-UI4 timerFractionRemaining handles all edge cases", nilC && f1 && fHalf && f0 && fZero)
+
+        // S82–S84: Adaptive background timer wake cadence
+        check("S82 nextTimerWakeDelay panel open / badge off / retry",
+              StayLidCore.nextTimerWakeDelay(remaining: 3600, panelVisible: true, showBadgeInMenuBar: true) == 1.0
+              && StayLidCore.nextTimerWakeDelay(remaining: 28800, panelVisible: false, showBadgeInMenuBar: false) == 28800.0
+              && StayLidCore.nextTimerWakeDelay(remaining: 0, retryRemaining: 24.5, panelVisible: false, showBadgeInMenuBar: true) == 24.5
+              && StayLidCore.nextTimerWakeDelay(remaining: -5, retryRemaining: nil, panelVisible: false, showBadgeInMenuBar: false) == 0.05)
+
+        check("S83 nextTimerWakeDelay minute & last-minute sub-second boundaries",
+              abs(StayLidCore.nextTimerWakeDelay(remaining: 3600.0, panelVisible: false, showBadgeInMenuBar: true) - 1.0) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 3599.0, panelVisible: false, showBadgeInMenuBar: true) - 60.0) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 125.4, panelVisible: false, showBadgeInMenuBar: true) - 6.4) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 60.5, panelVisible: false, showBadgeInMenuBar: true) - 1.5) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 60.0, panelVisible: false, showBadgeInMenuBar: true) - 1.0) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 13.1, panelVisible: false, showBadgeInMenuBar: true) - 0.1) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 13.0, panelVisible: false, showBadgeInMenuBar: true) - 1.0) < 1e-9
+              && abs(StayLidCore.nextTimerWakeDelay(remaining: 0.3, panelVisible: false, showBadgeInMenuBar: true) - 0.3) < 1e-9)
+
+        do {
+            var rem = 28800.0, wakes = 0, missedBadge = false
+            while rem > 0 {
+                let beforeBadge = StayLidCore.formatCompactBadge(rem)
+                let d = StayLidCore.nextTimerWakeDelay(remaining: rem, panelVisible: false, showBadgeInMenuBar: true)
+                if rem > 60 && d > 1.0 && StayLidCore.formatCompactBadge(rem - d + 0.05) != beforeBadge { missedBadge = true }
+                rem -= d; wakes += 1
+                if wakes > 1000 { break }
+            }
+            check("S84 8h background timer with badge wakes <=545 times without skipping badge", !missedBadge && wakes <= 545 && wakes >= 530)
+        }
     }
 }
 
@@ -632,7 +661,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
 
 func invariantMessage(_ code: UInt8) -> String { "I\(code) VIOLATED" }
 
-// MARK: - Part 2: Property-Based Tests (25,000 Traces + 40,000 Pure Helper Property Checks)
+// MARK: - Part 2: Property-Based Tests (25,000 Traces + 50,000 Pure Helper Property Checks)
 
 struct SplitMix64 {
     var state: UInt64
@@ -758,7 +787,20 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let dl = StayLidCore.deadlineForClockTime(hour: rng.int(24), minute: rng.int(60), now: nowD, calendar: cal)
         let delta = dl.timeIntervalSince(nowD)
         guard delta > 0 && delta <= 86400.5 else { propertyFailure = "deadlineForClockTime delta invalid: \(delta)"; return }
-        helperChecks += 4
+        let rem = Double(rng.int(30_000)) + Double(rng.int(1000)) / 1000.0 - 5.0
+        let pv = rng.bool(), badge = rng.bool()
+        let delay = StayLidCore.nextTimerWakeDelay(remaining: rem, retryRemaining: rem <= 0 ? 12.0 : nil, panelVisible: pv, showBadgeInMenuBar: badge)
+        guard delay.isFinite && delay >= 0.05 else { propertyFailure = "nextTimerWakeDelay invalid: \(delay)"; return }
+        if !pv && badge && rem > 60.5 {
+            let cur = StayLidCore.formatCompactBadge(rem)
+            if delay > 0.1 && StayLidCore.formatCompactBadge(rem - delay + 0.02) != cur {
+                propertyFailure = "nextTimerWakeDelay skipped badge for rem=\(rem) delay=\(delay)"; return
+            }
+            if StayLidCore.formatCompactBadge(max(0, rem - delay - 0.001)) == cur {
+                propertyFailure = "nextTimerWakeDelay did not advance badge for rem=\(rem) delay=\(delay)"; return
+            }
+        }
+        helperChecks += 5
     }
 }
 
@@ -1334,8 +1376,8 @@ let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.1 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S81): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print("=== StayLid v1.1.1 Verification Report ===")
+print(String(format: "1. Regression Scenarios (S1–S84): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
 print(String(format: "2. Property-Based Tests (B1–B22, I1–I28): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))

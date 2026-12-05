@@ -52,6 +52,7 @@ struct StayLidState: Equatable, Hashable {
     static let lidDebounceSeconds: TimeInterval = 0.5, timerRetrySeconds: TimeInterval = 30, restoreRetrySeconds: TimeInterval = 2
 
     @inline(__always) var isBusy: Bool { op != nil }
+    @inline(__always) var isEnabling: Bool { if case .enabling = op { return true }; return false }
     @inline(__always) var isPaused: Bool { !isOn && pauseReason != nil }
     @inline(__always) var pausedForLowBattery: Bool { !isOn && pauseReason == .battery }
     @inline(__always) var pausedForThermal: Bool { !isOn && pauseReason == .thermal }
@@ -231,6 +232,15 @@ enum StayLidCore {
         let t = max(0, Int(seconds.rounded(.up)))
         if t >= 3600 { let h = t / 3600, m = (t % 3600) / 60; return m > 0 ? "\(h)h\(m)m" : "\(h)h" }
         return t >= 60 ? "\(t / 60)m" : "\(t)s"
+    }
+    static func nextTimerWakeDelay(remaining: TimeInterval, retryRemaining: TimeInterval? = nil, panelVisible: Bool, showBadgeInMenuBar: Bool) -> TimeInterval {
+        if panelVisible { return 1.0 }
+        if remaining <= 0 { return retryRemaining.map { max(0.05, $0) } ?? 0.05 }
+        if !showBadgeInMenuBar { return max(0.05, remaining) }
+        if remaining <= 60 { return max(0.05, min(1.0, remaining - (remaining.rounded(.up) - 1))) }
+        let t = Int(min(remaining, 1e11).rounded(.up))
+        let curMin = t / 60, boundary = Double(curMin * 60 - 1)
+        return max(0.05, min(remaining, remaining - boundary))
     }
     static func stepCustomMinutes(_ m: Int, up: Bool, fine: Bool = false) -> Int {
         if fine { return max(1, min(1440, m + (up ? 1 : -1))) }

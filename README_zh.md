@@ -20,12 +20,21 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.1.0-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.1.1-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
 
-https://github.com/user-attachments/assets/c425b580-4acc-4645-b2c9-d5fc799ea8fb
+<p align="center">
+  <img src="docs/showcase-zh.png" width="840" alt="StayLid 界面总览：主面板与状态栏图标、内联自定义定时、保护与自定义设置">
+</p>
+
+<details>
+<summary><strong>▶ 观看 90 秒宣传片（1080p，含配乐）</strong></summary>
+
+https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
+
+</details>
 
 ---
 
@@ -33,7 +42,7 @@ https://github.com/user-attachments/assets/c425b580-4acc-4645-b2c9-d5fc799ea8fb
 
 **StayLid** 是一款轻量、纯 Swift 原生开发的 macOS 控制中心风格菜单栏工具，让你合上 MacBook 屏幕盖子后电脑仍能继续运行——适合后台下载、本地服务、AI Agent、SSH 会话、编译渲染与自动化任务。
 
-合盖时，StayLid 直接在进程内通过 `DisplayServices` 关闭内建屏幕背光，开盖瞬间恢复原亮度。休眠、定时、电量/仅插电、过热保护、URL 命令解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`），覆盖 **81 项确定性回归检查**、**25,000 组随机序列（950,622 次状态转移）+ 40,000 次辅助属性测试**，以及基于规范化有限抽象的 **3,038,498 个抽象状态（276,757,206 次转移）** 多核位压缩 BFS 模型检验。这些是自动化测试而非数学证明，主要覆盖纯函数核心而非系统交互壳层（壳层另由 **16 项离线集成校验** 覆盖）；详细覆盖与未覆盖边界见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
+合盖时，StayLid 直接在进程内通过 `DisplayServices` 关闭内建屏幕背光，开盖瞬间恢复原亮度。休眠、定时、电量/仅插电、过热保护、URL 命令解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`），覆盖 **84 项确定性回归检查**、**25,000 组随机序列（950,622 次状态转移）+ 50,000 次辅助属性测试**，以及基于规范化有限抽象的 **3,038,498 个抽象状态（276,757,206 次转移）** 多核位压缩 BFS 模型检验。这些是自动化测试而非数学证明，主要覆盖纯函数核心而非系统交互壳层（壳层另由 **22 项离线集成校验** 覆盖）；详细覆盖与未覆盖边界见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
 ---
 
@@ -67,17 +76,14 @@ StayLid 采用纯原生 Swift 与 AppKit 构建，保持即点即开、轻盈省
 | **图标与矢量渲染** | 首次加载后 **`~0 ms`** | `AppIcon.icns`、18 pt 菜单栏猫头鹰与 24 pt 主控猫头鹰矢量静态常驻内存缓存，渲染期零重复读盘与光栅化 |
 | **紧凑主面板布局** | **`316 pt` 宽** | 静谧精密仪表风格控制中心面板 + 固定 56 pt 主控行与定高定时卡片（启停定时零高度跳动）、按住 `⌘` 浮现键帽提示，以及独立设置（`⌘,`）与关于页 |
 | **打开时是否激活应用** | **不激活应用** | 无边框 `.nonactivatingPanel` 悬浮在全屏应用上方，打开时不激活 StayLid，你的编辑器或终端始终保持前台；面板仅在打开期间接收键盘输入，确认对话框仍会切到前台 |
-| **每秒倒计时重绘范围** | **仅 1 Hz 叶子视图刷新** | 独立 `TickClock` 只驱动五个小叶子视图（圆环进度、剩余时间、「至…」时刻、已运行时长、自定义定时预览），且仅在面板打开时运行 |
+| **后台自适应定时唤醒** | **8 小时 1–540 次定时唤醒** | 面板关闭时，定时器不再每秒唤醒：开启菜单栏角标时，仅在角标分钟数变化时唤醒，最后 60 秒每秒一次（8 小时定时约 540 次，而非 28,800 次；此为设计值，由回归检查 S84 校验）；关闭角标时只在到期时安排一次唤醒。其余情况下 1 Hz 刷新仅在面板打开时运行（隔离在 5 个小叶子视图）。另有每 15 秒一次的状态同步（8 小时约 1,920 次）保持不变 |
+| **真机内存、CPU 与功耗** | **`~34 MB` · `0.0%` CPU** | Apple M1 真机 `top` 实测（面板关闭）：主进程物理内存约 `34 MB`（RSS 随内存压力浮动，约 `9–18 MB`；实测于 v1.1.0）、`0.0%` CPU、`0.0` 能耗影响、每 15 秒约 `1` 次唤醒；仅开启时拉起的 `--watchdog` 辅助进程物理内存约 `1.7 MB`、`0.0%` CPU、`0` 次唤醒 |
 
-> 上述主线程点击处理耗时与图标缓存均在 Apple Silicon MacBook 真机上实测获得，不同机型与系统负载下会有波动；IOKit 对比 `pmset -g` 基准会随 `./scripts/test.sh` 在你本机实时复测。
+> 上述硬件耗时与资源占用均在 Apple M1 MacBook 真机上实测获得，不同机型与系统负载下会有波动；可在本机运行 `./scripts/test.sh` 复测 IOKit / vnode 速度，或运行 `./scripts/bench.sh` 实时采集 CPU、内存、唤醒次数与能耗影响。
 
 ---
 
 ## 功能特性
-
-<p align="center">
-  <img src="docs/showcase-zh.png" width="840" alt="StayLid 界面总览：主面板与状态栏图标、内联自定义定时、保护与自定义设置">
-</p>
 
 - **按下即开的非激活控制中心面板 & 四态主控** — 预热磨砂浮窗（`316 pt`）在鼠标按下瞬间响应且不激活 StayLid（当前应用仍在前台），支持完整键盘操作（`Space` 开关、`1–5` 定时预设、`T` 自定义定时、`⌘,` 设置、`Esc` 关闭，按住 `⌘` 显示键帽提示）；顶部圆形猫头鹰开关搭配动态真实电量电池图标（`0%–100%` 填充 + 充电闪电 + 剩余续航时间）、合盖状态与本次运行时长。右键（或 Option+左键）点击菜单栏猫头鹰可一键快速开关。
 - **紧凑定时条 & 内联自定义抽屉** — 支持快捷预设（`30m / 1h / 2h / 4h / 8h`），或展开抽屉设置任意时长（`1 分钟 – 24 小时`，自适应 `5m / 15m / 30m` 步进，按住 `⌥` 精确调 `1 分钟`）与指定关闭时刻（支持直接键盘输入、夏令时及跨零点自动顺延）。运行中在猫头鹰外圈显示圆环进度，并支持一键 `+15m` / `+30m` 续时。
@@ -97,7 +103,10 @@ StayLid 采用纯原生 Swift 与 AppKit 构建，保持即点即开、轻盈省
 
 ### 方式一：下载预编译 DMG 安装包（推荐）
 
-1. 前往 **[Releases](https://github.com/H4Ha/StayLid/releases)** 下载最新版 `StayLid_v1.1.0.dmg`（Apple Silicon + Intel 通用版）。
+1. 前往 **[Releases](https://github.com/H4Ha/StayLid/releases)** 下载最新版 `StayLid_v1.1.1.dmg`（Apple Silicon + Intel 通用版），可选一并下载 `StayLid_v1.1.1.dmg.sha256` 校验完整性：
+   ```bash
+   shasum -a 256 -c StayLid_v1.1.1.dmg.sha256
+   ```
 2. 双击打开 DMG，按窗口箭头指引将 **StayLid.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」文件夹（或聚焦搜索）打开 **StayLid**。
 
@@ -125,11 +134,14 @@ cd StayLid
 # 构建通用版 .app（arm64 + x86_64，最低支持 macOS 11.0）
 ./scripts/build.sh
 
-# 构建带拖拽指引界面的 DMG 安装包
+# 构建带拖拽指引界面的 DMG 安装包 + .sha256 校验文件
 ./scripts/build.sh dmg
 
-# 运行离线验证套件（81 项回归检查 + 25,000 组随机序列 + 40,000 辅助属性 + 304 万抽象状态多核 BFS + 16 项 Shell 校验）
+# 运行离线验证套件（84 项回归检查 + 25,000 组随机序列 + 50,000 辅助属性 + 304 万抽象状态多核 BFS + 22 项 Shell 校验）
 ./scripts/test.sh
+
+# 实时采集本机内存、CPU、唤醒次数与能耗影响（只读无副作用）
+./scripts/bench.sh
 ```
 
 ---
@@ -151,7 +163,7 @@ cd StayLid
 
 ## 限制与安全提示
 
-- **强制退出或崩溃后系统仍处于「不休眠」。** 如果 StayLid 在开启状态下被强制退出（`kill -9`）或崩溃，macOS 会继续保持不休眠，且不再有人关背光、看电量。请重新打开 StayLid（它会接管当前状态，可再关闭），或在终端执行 `sudo pmset -a disablesleep 0`。
+- **崩溃恢复看门狗：能做什么、不能做什么。** 仅当 StayLid 处于开启状态时（关闭或暂停时没有辅助进程），主进程会通过私有管道拉起一个很小的 `--watchdog` 辅助进程（物理内存约 `1.7 MB`、`0.0%` CPU、`0` 次空闲唤醒）。正常关闭或退出时，主进程会先通知它退出。若 StayLid 崩溃或被强制结束（`kill -9`），管道随之关闭，辅助进程会执行 `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` 恢复正常休眠，前提是免密配置仍然存在。以下情况它帮不上忙：辅助进程也一并被结束（`killall -9 StayLid` 会同时结束两者，因为进程名相同）、内核崩溃或强制断电；这时系统会保持「不休眠」，需要重新打开 StayLid 或在终端执行 `sudo pmset -a disablesleep 0`。辅助进程只恢复休眠设置：如果 StayLid 是在合盖状态下意外退出的，开盖后内建屏幕可能仍是黑的，按一下亮度键或重新打开 StayLid 即可。已保存的「开启」选择会保留，所以下次启动 StayLid 时它会自动重新开启（定时已到期或电量/过热保护生效时除外）。
 - **发热。** 合盖保持运行的 Mac 仍在发热，开启期间不要把它放进包或内胆里。
 - **低电量保护只在 StayLid 运行时生效**；在电量已不高于阈值时选择「仍然开启」，这次不会自动暂停，直到接上电源或电量回到阈值以上。
 - **背光控制使用苹果私有框架 `DisplayServices`。** 如果未来 macOS 改动它，StayLid 仍能保持不休眠，但会提示「无法控制屏幕亮度，合盖后屏幕可能不灭」。
@@ -183,12 +195,13 @@ StayLid/
 │   ├── en.lproj/InfoPlist.strings
 │   └── zh-Hans.lproj/InfoPlist.strings
 ├── scripts/
-│   ├── build.sh                       # Universal Binary 构建与拖拽指引 DMG 打包脚本
-│   └── test.sh                        # 高速离线验证套件入口
+│   ├── build.sh                       # Universal Binary 构建、拖拽指引 DMG 与 SHA-256 打包脚本
+│   ├── test.sh                        # 高速离线验证套件入口
+│   └── bench.sh                       # 只读真机内存、CPU 与空闲唤醒采集脚本
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 81 项回归检查、25k 随机序列与多核位压缩 BFS 模型检验
-│       └── shell_checks.swift         # 16 项校验：sudoers、vnode 缓存、猫头鹰缓存、SF 符号、双语与 IOKit 基准
+│       ├── main.swift                 # 84 项回归检查、25k 随机序列与多核位压缩 BFS 模型检验
+│       └── shell_checks.swift         # 22 项校验：sudoers、看门狗、vnode 缓存、猫头鹰缓存、SF 符号、双语与 IOKit 基准
 ├── docs/
 │   ├── VERIFICATION.md                # 不变量、测试覆盖范围与缺陷修复记录
 │   ├── wordmark-light.svg             # StayLid 官方矢量字标（浅色模式）
