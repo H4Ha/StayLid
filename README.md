@@ -25,9 +25,7 @@
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
 
-<p align="center">
-  <img src="docs/showcase-en.png" width="840" alt="StayLid UI Showcase: Home Panel, Inline Custom Timer, Settings & 3-State Menu Bar Owl">
-</p>
+https://github.com/user-attachments/assets/c425b580-4acc-4645-b2c9-d5fc799ea8fb
 
 ---
 
@@ -76,6 +74,10 @@ StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and
 ---
 
 ## Features
+
+<p align="center">
+  <img src="docs/showcase-en.png" width="840" alt="StayLid UI Showcase: Home Panel, Inline Custom Timer, Protection & Settings & 3-State Menu Bar Owl">
+</p>
 
 - **Instant Non-Activating Control-Center Panel & 4-State Hero** — Pre-warmed translucent macOS panel (`316 pt`) that opens on mouse-down without activating StayLid (your current app stays frontmost), supports full keyboard control (`Space` toggle, `1–5` timer presets, `T` custom timer, `⌘,` settings, `Esc` close, hold `⌘` for keycap hints), and pairs a circular owl toggle with live dynamic percentage battery (`0%–100%` fill, charging bolt, and time remaining), lid status, and session duration. Right-click (or Option-click) the menu bar owl for an instant toggle.
 - **Compact Timer Strip & Inline Custom Drawer** — Pick quick presets (`30m / 1h / 2h / 4h / 8h`), or expand the inline drawer for any custom duration (`1m – 24h`, with adaptive `5m / 15m / 30m` stepping and `⌥`-click `1m` fine stepping) or target clock time (`Until Time`, keyboard-editable and DST/midnight-aware). Active timers show a concentric progress ring around the owl toggle and one-click `+15m` / `+30m` extend.
