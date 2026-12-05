@@ -1,5 +1,5 @@
 // StayLid v1.1.0 — Pure-Swift macOS Control-Center Menu Bar App
-// Author: H4Ha (MIT License) · Based on: 1073020318-cell/nosleep-mac (MIT, © 2026 龙皇)
+// Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
 import Cocoa
@@ -642,6 +642,7 @@ enum Pal {
     static let awake = tone(0x0E9A63, 0x12A068, 0x066B43, 0x45D79C, 0xFFFFFF, 0.08, 0.12, 0.22, 0.28, 0.35, 0.50, 7, 1)
     static let battery = tone(0xF2A93B, 0xF2A93B, 0x8A5000, 0xFFC060, 0x1D1D1F, 0.10, 0.12, 0.32, 0.34, 0.25, 0.35, 4.5, 0, lightRim: true)
     static let thermal = tone(0xE5532D, 0xEA5A32, 0xB5391A, 0xFF9D7E, 0xFFFFFF, 0.08, 0.14, 0.26, 0.34, 0.25, 0.40, 5, 0)
+    static let dangerTone = Tone(fill: dyn(hex(0xB42318, 0.10), hex(0xFF8074, 0.16)), washTop: .clear, washBot: .clear, rim: .clear, rimHover: .clear, ink: danger, onFill: danger, glow: .clear, glowR: 0, glowY: 0, lightDiscRim: false)
     static let clockFmt: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
     static func spokenDuration(_ s: TimeInterval) -> String { let m = max(1, Int((max(0, s) / 60).rounded())), h = m / 60, r = m % 60; let hs = L("\(h) \(h == 1 ? "hour" : "hours")", "\(h) 小时"), rs = L("\(r) \(r == 1 ? "minute" : "minutes")", "\(r) 分钟"); return h == 0 ? rs : (r == 0 ? hs : "\(hs) \(rs)") }
     static func compactMinutes(_ m: Int) -> String { m >= 60 ? (m % 60 == 0 ? "\(m / 60)h" : "\(m / 60)h\(m % 60)m") : "\(m)m" }
@@ -707,7 +708,7 @@ final class StatusPanelController {
     private let panel: StatusPanel, hosting: FirstMouseHostingView<PanelRoot>, statusItem: NSStatusItem
     private weak var store: AppStore?; let ui = PanelUI()
     private var globalMon: Any?, localMon: Any?, flagsMon: Any?, cmdHoldWork: DispatchWorkItem?, observers: [NSObjectProtocol] = []
-    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
+    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
     var isShown: Bool { panel.isVisible && !closing }
 
     init(store: AppStore) {
@@ -759,8 +760,8 @@ final class StatusPanelController {
     }
     func show() {
         guard !isShown, Alerts.modalDepth == 0 else { return }
-        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; panel.ignoresMouseEvents = false
-        let f = frameForPanel(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }
+        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; panel.ignoresMouseEvents = false
+        let f = frameForPanel(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }; shownTop = f.maxY
         hosting.layer?.removeAnimation(forKey: "staylidSlide"); hosting.layer?.transform = CATransform3DIdentity
         let anim = !Motion.reduce
         NSAnimationContext.runAnimationGroup { c in c.duration = 0; panel.animator().alphaValue = anim ? 0 : 1; panel.animator().setFrame(f, display: false) }
@@ -775,7 +776,7 @@ final class StatusPanelController {
     }
     func dismiss(animated: Bool = true) {
         guard (panel.isVisible || closing), (!closing || !animated) else { return }
-        generation &+= 1; let gen = generation; closing = true; panel.ignoresMouseEvents = true
+        generation &+= 1; let gen = generation; closing = true; shownTop = nil; panel.ignoresMouseEvents = true
         removeMonitors(); statusItem.button?.highlight(false); store?.panelVisibilityChanged(false)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in if let s = self, !s.isShown { s.statusItem.button?.highlight(false) } }
         let finish = { [weak self] in
@@ -801,7 +802,8 @@ final class StatusPanelController {
         let anchorScr = rawAnchor.flatMap { r in r.width > 0 && r.height > 0 ? NSScreen.screens.first { $0.frame.intersects(r) } : nil }
         guard let scr = anchorScr ?? btn?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return panel.frame }
         let vf = scr.visibleFrame, w = min(Pal.panelWidth, max(1, vf.width - 2 * Pal.edgeMargin)), bot = vf.minY + Pal.edgeMargin
-        let anchor = rawAnchor.flatMap { $0.height > 0 && $0.minY > vf.minY + 180 ? $0 : nil }, top = max(bot + 1, min(vf.maxY, (anchor?.minY ?? vf.maxY) - Pal.menuGap))
+        let anchor = rawAnchor.flatMap { $0.height > 0 && $0.minY > vf.minY + 180 ? $0 : nil }, rawTop = max(bot + 1, min(vf.maxY, (anchor?.minY ?? vf.maxY) - Pal.menuGap))
+        let top = shownTop.map { max(bot + 1, min(vf.maxY, $0)) } ?? rawTop
         panelMaxHeight = max(180, top - bot); let h = min(pref, panelMaxHeight), cx = anchor?.midX ?? vf.maxX - Pal.edgeMargin - w / 2
         return NSRect(x: min(max((cx - w / 2).rounded(), vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin), y: top - h, width: w, height: h)
     }
@@ -880,19 +882,22 @@ struct Row<T: View>: View {
     @ViewBuilder var trailing: () -> T
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                if let sym = symbol {
-                    ZStack { Circle().fill(on ? (tone?.fill ?? Pal.control) : Pal.control); Image(systemName: sym).font(.system(size: 11, weight: .medium)).foregroundColor(on ? (tone?.onFill ?? Pal.primary.opacity(0.75)) : Pal.primary.opacity(0.75)) }.frame(width: 24, height: 24).accessibility(hidden: true)
-                } else { Color.clear.frame(width: 24, height: 24).accessibility(hidden: true) }
-                VStack(alignment: .leading, spacing: 1.5) {
-                    HStack(spacing: 6) {
-                        Text(title).font(.system(size: 13, weight: titleColor == Pal.danger ? .medium : .regular)).foregroundColor(titleColor).lineLimit(1)
-                        if let b = badge { Text(b).font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(Pal.battery.ink).padding(.horizontal, 6).padding(.vertical, 1.5).background(Capsule().fill(Pal.battery.fill.opacity(0.18))) }
-                    }
+            HStack(spacing: 0) {
+                Group {
+                    if let sym = symbol {
+                        ZStack { Circle().fill(on ? (tone?.fill ?? Pal.control) : Pal.control); Image(systemName: sym).font(.system(size: 11, weight: .medium)).foregroundColor(on ? (tone?.onFill ?? Pal.primary.opacity(0.75)) : Pal.primary.opacity(0.75)) }
+                    } else { Color.clear }
+                }.frame(width: 24, height: 24).accessibility(hidden: true).padding(.trailing, 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 13, weight: titleColor == Pal.danger ? .medium : .regular)).foregroundColor(titleColor).lineLimit(1)
                     if let sub = subtitle { Text(sub).font(.system(size: 11).monospacedDigit()).foregroundColor(subtitleColor).lineLimit(2).fixedSize(horizontal: false, vertical: true) }
-                }
-                Spacer(minLength: 6); trailing()
-            }.padding(.leading, 10).padding(.trailing, 12).frame(minHeight: subtitle == nil ? 36 : 46).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    if let b = badge {
+                        Text(b).font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(Pal.battery.ink).lineLimit(1)
+                            .padding(.horizontal, 6).frame(height: 16).background(Capsule().fill(Pal.battery.fill.opacity(0.18)))
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) { trailing() }.padding(.leading, 8)
+            }.padding(.leading, 10).padding(.trailing, 12).frame(minHeight: (subtitle == nil && badge == nil) ? 36 : 46).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             if divider { Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44) }
         }
     }
@@ -1017,7 +1022,7 @@ struct ShortcutRecorder: View {
     var body: some View {
         HStack(spacing: 4) {
             if store.shortcut != .defaultShortcut && !armed {
-                Button(action: { errorText = nil; if !store.updateShortcut(.defaultShortcut) { errorText = L("Shortcut unavailable — try another", "快捷键不可用，请换一个"); NSSound.beep() } }) {
+                Button(action: { errorText = nil; if !store.updateShortcut(.defaultShortcut) { errorText = L("Unavailable — try another", "快捷键不可用，请换一个"); NSSound.beep() } }) {
                     Image(systemName: "arrow.counterclockwise").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.secondary).frame(width: 20, height: 20)
                 }.buttonStyle(Press(kind: .plain, radius: 10)).help(L("Reset to ⌃⌥⌘L", "恢复为 ⌃⌥⌘L")).accessibility(label: Text(L("Reset shortcut to default", "恢复默认快捷键")))
             }
@@ -1053,7 +1058,7 @@ struct ShortcutRecorder: View {
             guard (m & (ShortcutSpec.cmdBit | ShortcutSpec.controlBit | ShortcutSpec.optionBit)) != 0 else { errorText = L("Include ⌘, ⌥ or ⌃", "需包含 ⌘、⌥ 或 ⌃"); NSSound.beep(); return nil }
             guard spec.isValid, !Self.reserved.contains(spec) else { errorText = L("Reserved by macOS", "已被系统占用"); NSSound.beep(); return nil }
             if store.updateShortcut(spec) { errorText = nil; Motion.haptic(.levelChange); disarm(); flash = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { flash = false } }
-            else { errorText = L("Shortcut unavailable — try another", "快捷键不可用，请换一个"); NSSound.beep() }; return nil
+            else { errorText = L("Unavailable — try another", "快捷键不可用，请换一个"); NSSound.beep() }; return nil
         }
     }
     private func disarm() { armed = false; ui.recorderArmed = false; liveMods = ""; if let m = keyMon { NSEvent.removeMonitor(m); keyMon = nil } }
@@ -1127,7 +1132,10 @@ struct PanelRoot: View {
             case .about: AboutPage(store: store, ui: ui).background(PageHeightProbe(page: .about, activePage: ui.page) { ui.reportHeight($0, for: .about) }).transition(Motion.pageTransition(forward: ui.navForward))
             }
         }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).id(ui.a11yEpoch)
-        Group { if ui.needsScroll { ScrollView(.vertical, showsIndicators: false) { stack } } else { stack } }.frame(width: Pal.panelWidth, alignment: .top).frame(maxHeight: .infinity, alignment: .top)
+        Group {
+            if ui.needsScroll { ScrollView(.vertical, showsIndicators: false) { stack }.frame(width: Pal.panelWidth, alignment: .top).frame(maxHeight: .infinity, alignment: .top) }
+            else { Color.clear.frame(width: Pal.panelWidth).frame(maxHeight: .infinity).overlay(stack, alignment: .top).clipped() }
+        }
     }
 }
 
@@ -1289,7 +1297,7 @@ struct SettingsPage: View {
     @State private var shortcutError: String? = nil; @State private var copiedURL = false
     var body: some View {
         let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0", th = s.batteryThreshold
-        let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at ≥\(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
+        let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         VStack(alignment: .leading, spacing: 14) {
             PageHeader(title: L("Settings", "设置"), showHints: ui.showKeyHints) { ui.nav(.home, forward: false) }
@@ -1298,10 +1306,10 @@ struct SettingsPage: View {
                     Stepper3(dec: { let d = NSEvent.modifierFlags.contains(.option) ? 1 : 5; store.dispatch(.setBatteryThreshold(th == StayLidState.acOnlyThreshold ? 80 : (th <= d ? 0 : th - d))) },
                              inc: { let d = NSEvent.modifierFlags.contains(.option) ? 1 : 5; store.dispatch(.setBatteryThreshold(th >= 80 ? StayLidState.acOnlyThreshold : min(80, th == 0 ? d : th + d))) },
                              canDec: th > 0, canInc: th < StayLidState.acOnlyThreshold, big: false, decA11y: L("Decrease threshold", "降低阈值"), incA11y: L("Increase threshold", "提高阈值"), help: L("⌥-click: 1%", "按住 ⌥ 点按：1%")) {
-                        Text(th == 0 ? L("Off", "关") : (s.isAcOnly ? L("AC", "仅插电") : "\(th)%")).font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 44)
+                        Text(th == 0 ? L("Off", "关") : (s.isAcOnly ? L("AC", "插电") : "\(th)%")).font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 36)
                     }
                 }
-                Segmented(items: presets, selection: presets.contains(where: { $0.0 == th }) ? th : nil, height: 26) { store.dispatch(.setBatteryThreshold($0)) }.padding(.horizontal, 10).padding(.bottom, 10)
+                Segmented(items: presets, selection: presets.contains(where: { $0.0 == th }) ? th : nil, height: 26) { store.dispatch(.setBatteryThreshold($0)) }.padding(.leading, 10).padding(.trailing, 12).padding(.bottom, 10)
                 Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                 Toggle(L("Overheat Pause", "过热暂停"), isOn: Binding(get: { s.thermalGuardEnabled }, set: { store.dispatch(.setThermalGuard($0)) }))
                     .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal, subtitle: L("Pauses when critically hot", "温度过高时自动暂停"), divider: false))
@@ -1314,7 +1322,14 @@ struct SettingsPage: View {
                 if #available(macOS 13.0, *) {
                     Toggle(L("Launch at Login", "开机自动启动"), isOn: Binding(get: { store.loginItemStatus == 1 }, set: { _ in store.toggleLoginItem() }))
                         .toggleStyle(RowSwitch(symbol: "person.crop.circle", title: L("Launch at Login", "开机自动启动"), badge: store.loginItemStatus == 2 ? L("Needs Approval", "待允许") : nil, busy: store.loginItemBusy)).disabled(store.loginItemBusy)
-                } else { Row(symbol: "person.crop.circle", title: L("Launch at Login", "开机自动启动"), subtitle: L("Add StayLid in System Preferences → Users & Groups → Login Items", "请在系统偏好设置 → 用户与群组 → 登录项中手动添加")) { EmptyView() } }
+                        .help(store.loginItemStatus == 2 ? L("Click to allow StayLid in System Settings → General → Login Items.", "点按后在「系统设置 → 通用 → 登录项」中允许 StayLid。") : "")
+                } else {
+                    Row(symbol: "person.crop.circle", title: L("Launch at Login", "开机自动启动"), subtitle: L("Add StayLid in Users & Groups → Login Items", "请在「用户与群组 → 登录项」中添加 StayLid")) {
+                        Button(action: { store.surface?.dismiss(animated: false); NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Accounts.prefPane")) }) {
+                            Text(L("Open", "打开")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                        }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Open Users & Groups in System Preferences", "打开系统偏好设置中的「用户与群组」"))
+                    }
+                }
                 VStack(spacing: 0) {
                     Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
                         .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), divider: !store.urlAutomationEnabled))
@@ -1327,7 +1342,7 @@ struct SettingsPage: View {
                                     Image(systemName: copiedURL ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedURL ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
                                 }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedURL ? L("Copied", "已复制") : L("Copy Example URL", "复制示例链接")).accessibility(label: Text(L("Copy example URL", "复制示例链接")))
                                 Spacer()
-                            }.padding(.leading, 44).padding(.bottom, 8)
+                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 10)
                             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                         }.transition(.opacity)
                     }
@@ -1337,7 +1352,7 @@ struct SettingsPage: View {
 
             Card {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
-                Button(action: { store.uninstallApp() }) { Row(symbol: nil, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
+                Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 12)
         }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
@@ -1345,24 +1360,31 @@ struct SettingsPage: View {
 
 struct AboutPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
+    private func link(_ symbol: String, tone: Tone? = nil, _ title: String, divider: Bool = true, _ action: @escaping () -> Void) -> some View {
+        Button(action: { store.surface?.dismiss(animated: false); action() }) {
+            Row(symbol: symbol, tone: tone, on: tone != nil, title: title, divider: divider) {
+                Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true)
+            }
+        }.buttonStyle(Press(kind: .plain, radius: 0))
+    }
     var body: some View {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
-        VStack(spacing: 10) {
+        VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
-            Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 64, height: 64).shadow(color: Color.black.opacity(0.18), radius: 6, y: 3).padding(.top, 2)
-            VStack(spacing: 2) { Text("StayLid").font(.system(size: 17, weight: .semibold, design: .rounded)).foregroundColor(Pal.primary); Text(L("Version \(ver)", "版本 \(ver)")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
-            Button(action: { store.surface?.dismiss(animated: false); if let u = URL(string: AppStore.verificationURL) { NSWorkspace.shared.open(u) } }) {
-                HStack(spacing: 5) { Image(systemName: "checkmark.seal.fill").font(.system(size: 10.5)).foregroundColor(Pal.awake.fill); Text(L("Model-Checked Core", "核心逻辑已模型检验")).font(.system(size: 11, weight: .medium)).foregroundColor(Pal.primary) }.padding(.horizontal, 9).frame(height: 22)
-            }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Automated tests and a state-space search of the decision core. Strong evidence, not a mathematical proof.", "核心决策逻辑经过自动化测试和状态空间搜索；是有力证据，不是数学证明。"))
-            Text(L("Keeps your MacBook awake with the lid closed, and the built-in display off.", "MacBook 合盖后保持运行，同时关闭内建屏幕。")).font(.system(size: 12)).foregroundColor(Pal.secondary).multilineTextAlignment(.center).frame(maxWidth: 240).fixedSize(horizontal: false, vertical: true)
+            Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
+                .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2).padding(.top, 6).accessibility(hidden: true)
+            Text("StayLid").font(.system(size: 20, weight: .semibold)).foregroundColor(Pal.primary).padding(.top, 8)
+            Text(L("Version \(ver)", "版本 \(ver)")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary).padding(.top, 2)
+            Text(L("Keeps your MacBook awake with the lid closed,\nand the built-in display off.", "MacBook 合盖后保持运行，\n同时关闭内建屏幕。"))
+                .font(.system(size: 12)).foregroundColor(Pal.secondary).multilineTextAlignment(.center).lineSpacing(2)
+                .frame(maxWidth: 284).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
             Card {
-                Button(action: { store.surface?.dismiss(animated: false); if let u = URL(string: AppStore.releasesURL) { NSWorkspace.shared.open(u) } }) { Row(symbol: "arrow.down.circle", title: L("Releases & Updates", "版本与更新")) { Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
-                Button(action: { store.surface?.dismiss(animated: false); Log.flush(); NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }) { Row(symbol: "doc.text.magnifyingglass", title: L("Show Log in Finder", "在访达中显示日志"), divider: false) { EmptyView() } }.buttonStyle(Press(kind: .plain, radius: 0))
-            }.padding(.top, 4)
-            VStack(spacing: 4) {
-                Text(L("Author: H4Ha · MIT License", "作者：H4Ha · MIT 开源协议")).font(.system(size: 11)).foregroundColor(Pal.secondary)
-                Text(L("Upstream credit: based on 1073020318-cell/nosleep-mac (MIT, © 2026 龙皇).", "致谢上游：基于 1073020318-cell/nosleep-mac（MIT，© 2026 龙皇）。")).font(.system(size: 11)).foregroundColor(Pal.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-            }.padding(.top, 2)
+                link("arrow.down.circle", L("Releases & Updates", "版本与更新")) { if let u = URL(string: AppStore.releasesURL) { NSWorkspace.shared.open(u) } }
+                link("checkmark.seal.fill", tone: Pal.awake, L("Model-Checked Core", "核心逻辑已模型检验")) { if let u = URL(string: AppStore.verificationURL) { NSWorkspace.shared.open(u) } }
+                    .help(L("Automated tests and a state-space search of the decision core. Strong evidence, not a mathematical proof.", "核心决策逻辑经过自动化测试和状态空间搜索；是有力证据，不是数学证明。"))
+                link("doc.text.magnifyingglass", L("Show Log in Finder", "在访达中显示日志"), divider: false) { Log.flush(); NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }
+            }.padding(.top, 16)
+            Text("MIT License · © 2026 H4Ha").font(.system(size: 11)).foregroundColor(Pal.tertiary).padding(.top, 12)
         }.padding(.horizontal, 12).padding(.bottom, 14)
     }
 }

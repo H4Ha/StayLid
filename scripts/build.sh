@@ -108,8 +108,6 @@ if [ "${1:-}" = "dmg" ]; then
     mkdir -p "$STAGING"
     cp -R "$APP_DIR" "$STAGING/"
     ln -s /Applications "$STAGING/Applications"
-    cp "$PROJECT_DIR/Resources/QuickStart.txt" "$STAGING/"
-    cp "$PROJECT_DIR/LICENSE" "$STAGING/LICENSE.txt"
 
     BG_SRC="$PROJECT_DIR/Resources/dmg-background.tiff"
     if [ -f "$BG_SRC" ]; then
@@ -142,16 +140,17 @@ tell application "Finder"
         set current view of container window to icon view
         set toolbar visible of container window to false
         set statusbar visible of container window to false
-        set the bounds of container window to {200, 140, 800, 584}
+        set the bounds of container window to {200, 140, 880, 628}
         set opts to the icon view options of container window
         set arrangement of opts to not arranged
         set icon size of opts to 84
         set text size of opts to 12
+        set label position of opts to bottom
+        set shows icon preview of opts to false
+        set shows item info of opts to false
         set background picture of opts to file ".background:background.tiff"
-        set position of item "${APP_NAME}.app" of container window to {165, 168}
-        set position of item "Applications" of container window to {435, 168}
-        set position of item "QuickStart.txt" of container window to {225, 336}
-        set position of item "LICENSE.txt" of container window to {375, 336}
+        set position of item "${APP_NAME}.app" of container window to {198, 236}
+        set position of item "Applications" of container window to {482, 236}
         close
         open
         update without registering applications

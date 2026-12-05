@@ -31,8 +31,6 @@
 
 When the lid closes, StayLid dims the built-in backlight to zero using macOS's `DisplayServices` framework and restores brightness the instant you open the lid. Its sleep, timer, battery/AC-Only, thermal-guard, URL-command, shortcut, and backlight decisions live in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) tested by **81 deterministic regression checks**, **25,000 seeded random traces (950,622 transitions)** plus **40,000 pure-helper property checks**, and a multi-core bit-packed BFS model check over a canonical finite abstraction of **3,038,498 abstract states (276,757,206 transitions)**. These are automated tests — not a mathematical proof — and they cover the pure core rather than the system-facing shell (which has **16 offline integration checks**); [docs/VERIFICATION.md](docs/VERIFICATION.md) lists what is and is not covered.
 
-> **Upstream Credit**: StayLid is based on [1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac) (MIT License, © 2026 龙皇), rewritten in pure Swift and maintained as a standalone bilingual project.
-
 ---
 
 ## When to Use StayLid
@@ -173,7 +171,7 @@ StayLid/
 │   ├── AppIcon.png                    # 1024x1024 macOS app icon source
 │   ├── dmg-background.tiff            # HiDPI (1x + 2x) drag-to-Applications DMG background
 │   ├── Info.plist                     # App bundle metadata
-│   ├── QuickStart.txt                 # Bilingual DMG quick-start guide
+│   ├── QuickStart.txt                 # Bilingual quick-start guide
 │   ├── en.lproj/InfoPlist.strings
 │   └── zh-Hans.lproj/InfoPlist.strings
 ├── scripts/
@@ -206,7 +204,7 @@ StayLid/
 
 ## Acknowledgements
 
-Special thanks to **[1073020318-cell](https://github.com/1073020318-cell/nosleep-mac)** for creating and open-sourcing the original `nosleep-mac` project under the MIT License, which sparked this project.
+Inspired by **[1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac)** — thanks to its author for sharing the initial idea.
 
 ## License
 

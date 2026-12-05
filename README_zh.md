@@ -31,8 +31,6 @@
 
 合盖时，StayLid 直接在进程内通过 `DisplayServices` 关闭内建屏幕背光，开盖瞬间恢复原亮度。休眠、定时、电量/仅插电、过热保护、URL 命令解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`），覆盖 **81 项确定性回归检查**、**25,000 组随机序列（950,622 次状态转移）+ 40,000 次辅助属性测试**，以及基于规范化有限抽象的 **3,038,498 个抽象状态（276,757,206 次转移）** 多核位压缩 BFS 模型检验。这些是自动化测试而非数学证明，主要覆盖纯函数核心而非系统交互壳层（壳层另由 **16 项离线集成校验** 覆盖）；详细覆盖与未覆盖边界见 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
-> **致谢上游**：StayLid 受开源项目 [1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac)（MIT 协议，© 2026 龙皇）启发，并在其代码基础上发展而来，已完成纯 Swift 全面重构并作为独立中英双语项目持续维护。
-
 ---
 
 ## 什么情况下适合使用 StayLid？
@@ -173,7 +171,7 @@ StayLid/
 │   ├── AppIcon.png                    # 1024x1024 macOS 应用图标源文件
 │   ├── dmg-background.tiff            # HiDPI (1x + 2x) 拖拽安装指引背景
 │   ├── Info.plist                     # App Bundle 配置
-│   ├── QuickStart.txt                 # DMG 内置双语快速说明
+│   ├── QuickStart.txt                 # 双语快速使用说明
 │   ├── en.lproj/InfoPlist.strings
 │   └── zh-Hans.lproj/InfoPlist.strings
 ├── scripts/
@@ -206,7 +204,7 @@ StayLid/
 
 ## 致谢
 
-衷心感谢 **[1073020318-cell](https://github.com/1073020318-cell/nosleep-mac)** 开源了最初的 `nosleep-mac`（MIT 协议），为 StayLid 提供了灵感与起点。
+灵感源自开源项目 **[1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac)**，感谢原作者分享最初的想法。
 
 ## 开源协议
 
