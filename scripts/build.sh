@@ -149,8 +149,8 @@ tell application "Finder"
         set shows icon preview of opts to false
         set shows item info of opts to false
         set background picture of opts to file ".background:background.tiff"
-        set position of item "${APP_NAME}.app" of container window to {200, 236}
-        set position of item "Applications" of container window to {480, 236}
+        set position of item "${APP_NAME}.app" of container window to {200, 244}
+        set position of item "Applications" of container window to {480, 244}
         close
         open
         update without registering applications
