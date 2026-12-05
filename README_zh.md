@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> | 简体中文 | <a href="#安装方法">下载 v1.1.1</a> | <a href="docs/VERIFICATION.md">验证说明（英文）</a>
+  <a href="README.md">English</a> | 简体中文 | <a href="docs/VERIFICATION.md">验证说明（英文）</a>
 </p>
 
 <p align="center">

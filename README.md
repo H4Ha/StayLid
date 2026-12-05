@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  English | <a href="README_zh.md">简体中文</a> | <a href="#installation">Download v1.1.1</a> | <a href="docs/VERIFICATION.md">Verification</a>
+  English | <a href="README_zh.md">简体中文</a> | <a href="docs/VERIFICATION.md">Verification</a>
 </p>
 
 <p align="center">
