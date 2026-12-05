@@ -100,7 +100,7 @@ enum ShellChecks {
             sCheck("SF Symbols source and CoreGlyphs release catalog are readable", false)
         }
 
-        // 6. Read-only IOKit vs pmset -g micro-benchmark (demonstrates in-process IOKit speedup)
+        // 6. Read-only IOKit vs pmset -g micro-benchmark + vnode-cached sudoers check micro-benchmark
         let t0 = DispatchTime.now().uptimeNanoseconds
         for _ in 0..<200 { _ = Power.lidClosed }
         let ioPerCallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 200_000_000
@@ -114,8 +114,26 @@ enum ShellChecks {
         sCheck("pmset -g succeeds and the IOKit read is >100x faster",
                pmsetSucceeded && Power.rootDomain != 0 && pmPerCallMs / max(0.0001, ioPerCallMs) > 100)
 
-        print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster)",
-                     shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs)))
+        // 7. Vnode-cached Privileged.anyRuleAvailable vs uncached disk reads (demonstrates >100x speedup on sync hot path)
+        _ = Privileged.anyRuleAvailable // warm cache
+        let tCache0 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<10_000 { _ = Privileged.anyRuleAvailable }
+        let cachedNs = Double(DispatchTime.now().uptimeNanoseconds - tCache0) / 10_000.0
+        let tDisk0 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<200 { _ = Privileged.readUncached(Privileged.rulePath); _ = Privileged.readUncached(Privileged.legacyPath) }
+        let diskNs = Double(DispatchTime.now().uptimeNanoseconds - tDisk0) / 200.0
+        let sudoCacheSpeedup = diskNs / max(1.0, cachedNs)
+        sCheck("Vnode-cached Privileged.anyRuleAvailable is >100x faster than uncached disk reads (\(String(format: "%.0fx", sudoCacheSpeedup)))",
+               sudoCacheSpeedup > 100)
+
+        // 8. Static cached menu-bar OwlIcon & Power.thermalLevel sanity
+        let m1 = OwlIcon.menuBarImage(state: .on, desc: "a")
+        let m2 = OwlIcon.menuBarImage(state: .on, desc: "b")
+        sCheck("OwlIcon menuBarImage reuses static cached NSImage instance", m1 === m2)
+        sCheck("Power.thermalLevel returns valid ThermalLevel", ThermalLevel.allCases.contains(Power.thermalLevel))
+
+        print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
+                     shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }
         exit(shellFail.isEmpty ? 0 : 1)
     }

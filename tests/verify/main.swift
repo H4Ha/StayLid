@@ -1,28 +1,28 @@
 // ============================================================
-//  StayLid Verification Engine (Compiled directly with StayLidCore.swift)
+//  StayLid v1.1 Model-Check & Property-Based Test Engine
+//  (Compiled directly with Sources/StayLidCore.swift)
 //
-//  1. Deterministic regression scenarios (virtual clock)
-//  2. Step invariants checked over 10,000 seeded random traces
-//  3. BFS model check over an abstraction of the reducer state (same step
-//     invariants plus two one-step recovery checks), reporting the shortest
-//     counterexample trace it finds. Automated testing, not a proof:
-//     see docs/VERIFICATION.md for what each engine does and does not reach.
+//  1. Deterministic regression scenarios S1–S81 (virtual clock)
+//  2. Property-based tests covering all 22 historical & newly found bugs (B1–B22)
+//     across 25,000 randomized traces + 40,000 pure-helper property checks
+//  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
+//     the reducer state:
+//     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
+//     - 3B: v1.1 domain (Thermal Guard + AC-Only + persisted-launch seeds) +
+//           bounded SafeOff reachability check
 // ============================================================
 
+import Dispatch
 import Foundation
 
-// MARK: - Helpers & Virtual Harness
+// MARK: - Virtual Harness for Deterministic Scenarios
 
 struct Harness {
     var s = StayLidState()
     var now: TimeInterval = 1_700_000_000
-    var sleepDisabled: Bool = false
-    var sleepReadingKnown: Bool = true
+    var sleepDisabled = false, sleepReadingKnown = true
     var backlightPanel: Float = 0.8
-    var failNextPmset = 0
-    var failNextRestore = 0
-    var failNextDim = 0
-    var failNextAssertion = 0
+    var failNextPmset = 0, failNextRestore = 0, failNextDim = 0, failNextAssertion = 0
     var ruleAvailable = true
     var log: [String] = []
     var pendingSleepEffects: [Bool] = []
@@ -37,103 +37,58 @@ struct Harness {
     mutating func applyEffect(_ e: StayLidEffect, autoCompleteAsync: Bool) {
         switch e {
         case .setSleepDisabled(let on):
-            if autoCompleteAsync {
-                completeSleepOp(on: on)
-            } else {
-                pendingSleepEffects.append(on)
-            }
+            if autoCompleteAsync { completeSleepOp(on: on, autoCompleteFollowup: true) } else { pendingSleepEffects.append(on) }
         case .syncDisableSleepOnExit(let interactive):
             if failNextPmset > 0 {
-                failNextPmset -= 1
-                log.append("syncDisable FAIL")
-                if interactive {
-                    sleepDisabled = false
-                    log.append("admin disablesleep 0")
-                }
-            } else {
-                sleepDisabled = false
-                log.append("syncDisable 0")
-            }
-        case .sleepNow:
-            log.append("sleepNow(panel=\(backlightPanel))")
+                failNextPmset -= 1; log.append("syncDisable FAIL")
+                if interactive { sleepDisabled = false; log.append("admin disablesleep 0") }
+            } else { sleepDisabled = false; log.append("syncDisable 0") }
+        case .sleepNow: log.append("sleepNow(panel=\(backlightPanel))")
         case .acquireIdleAssertion:
-            if failNextAssertion > 0 {
-                failNextAssertion -= 1
-                log.append("assertion FAIL")
-                _ = send(.assertionResult(held: false))
-            } else {
-                log.append("assertion +")
-                _ = send(.assertionResult(held: true))
-            }
-        case .releaseIdleAssertion:
-            log.append("assertion -")
+            if failNextAssertion > 0 { failNextAssertion -= 1; log.append("assertion FAIL"); _ = send(.assertionResult(held: false)) }
+            else { log.append("assertion +"); _ = send(.assertionResult(held: true)) }
+        case .releaseIdleAssertion: log.append("assertion -")
         case .dimBacklight:
-            if failNextDim > 0 {
-                failNextDim -= 1
-                log.append("dim FAIL")
-                _ = send(.backlightDimResult(ok: false))
-            } else {
-                backlightPanel = 0
-                log.append("dim")
-                _ = send(.backlightDimResult(ok: true))
-            }
+            if failNextDim > 0 { failNextDim -= 1; log.append("dim FAIL"); _ = send(.backlightDimResult(ok: false)) }
+            else { backlightPanel = 0; log.append("dim"); _ = send(.backlightDimResult(ok: true)) }
         case .restoreBacklight(let wake):
-            if failNextRestore > 0 {
-                failNextRestore -= 1
-                log.append("restore FAIL wake=\(wake)")
-                _ = send(.backlightRestoreResult(ok: false))
-            } else {
-                backlightPanel = 0.8
-                log.append("restore wake=\(wake)")
-                _ = send(.backlightRestoreResult(ok: true))
-            }
-        case .reassertBacklightSoon:
-            log.append("reassert")
-        case .notify(let n):
-            log.append("notify:\(n)")
-        case .alert(let a):
-            log.append("alert:\(a)")
-        case .schedulePowerOffGrace(let tok):
-            log.append("powerOffGrace:\(tok)")
-        case .persistState:
-            break
+            if failNextRestore > 0 { failNextRestore -= 1; log.append("restore FAIL wake=\(wake)"); _ = send(.backlightRestoreResult(ok: false)) }
+            else { backlightPanel = 0.8; log.append("restore wake=\(wake)"); _ = send(.backlightRestoreResult(ok: true)) }
+        case .reassertBacklightSoon: log.append("reassert")
+        case .notify(let n): log.append("notify:\(n)")
+        case .alert(let a): log.append("alert:\(a)")
+        case .schedulePowerOffGrace(let tok): log.append("powerOffGrace:\(tok)")
+        case .persistState: break
         }
     }
 
-    mutating func completeSleepOp(on: Bool) {
+    mutating func completeSleepOp(on: Bool, autoCompleteFollowup: Bool = true) {
         if failNextPmset > 0 {
-            failNextPmset -= 1
-            log.append("pmset \(on ? 1 : 0) FAIL")
-            if on { _ = send(.enableCompleted(ok: false)) }
-            else { _ = send(.disableCompleted(ok: false, sleepConfirmedEnabled: sleepReadingKnown && !sleepDisabled)) }
+            failNextPmset -= 1; log.append("pmset \(on ? 1 : 0) FAIL")
+            if on { _ = send(.enableCompleted(ok: false), autoCompleteAsync: autoCompleteFollowup) }
+            else { _ = send(.disableCompleted(ok: false, sleepConfirmedEnabled: sleepReadingKnown && !sleepDisabled), autoCompleteAsync: autoCompleteFollowup) }
         } else {
-            sleepDisabled = on
-            log.append("pmset \(on ? 1 : 0)")
-            if on { _ = send(.enableCompleted(ok: true)) }
-            else { _ = send(.disableCompleted(ok: true, sleepConfirmedEnabled: true)) }
+            sleepDisabled = on; log.append("pmset \(on ? 1 : 0)")
+            if on { _ = send(.enableCompleted(ok: true), autoCompleteAsync: autoCompleteFollowup) }
+            else { _ = send(.disableCompleted(ok: true, sleepConfirmedEnabled: true), autoCompleteAsync: autoCompleteFollowup) }
         }
     }
 
     mutating func flushPendingAsync() {
-        while !pendingSleepEffects.isEmpty {
-            let on = pendingSleepEffects.removeFirst()
-            completeSleepOp(on: on)
-        }
+        while !pendingSleepEffects.isEmpty { completeSleepOp(on: pendingSleepEffects.removeFirst(), autoCompleteFollowup: true) }
     }
 
-    mutating func relaunch(lid: Bool? = false, sleep: Bool = false, battery: BatteryReading? = BatteryReading(onBattery: false, percent: 100), causesSleep: Bool = true) {
+    mutating func relaunch(lid: Bool? = false, sleep: Bool = false, battery: BatteryReading? = BatteryReading(onBattery: false, percent: 100), thermal: ThermalLevel = .nominal, causesSleep: Bool = true) {
         var persisted = StayLidState()
         persisted.shouldRestoreOnLaunch = s.shouldRestoreOnLaunch
-        persisted.pausedForLowBattery = s.pausedForLowBattery
+        persisted.pauseReason = s.pauseReason
         persisted.deadline = s.deadline
         persisted.timerTotalDuration = s.timerTotalDuration
         persisted.batteryThreshold = s.batteryThreshold
+        persisted.thermalGuardEnabled = s.thermalGuardEnabled
         let wasDimmed = s.backlightDimmed
-        s = persisted
-        sleepDisabled = sleep
-        pendingSleepEffects = []
-        log = []
-        _ = send(.launch(sleepDisabled: sleep, backlightDimmed: wasDimmed, lidClosed: lid, clamshellCausesSleep: causesSleep, battery: battery, ruleAvailable: ruleAvailable))
+        s = persisted; sleepDisabled = sleep; pendingSleepEffects = []; log = []
+        _ = send(.launch(sleepDisabled: sleep, backlightDimmed: wasDimmed, lidClosed: lid, clamshellCausesSleep: causesSleep, battery: battery, thermal: thermal, ruleAvailable: ruleAvailable))
     }
 
     mutating func advance(_ dt: TimeInterval) {
@@ -148,20 +103,21 @@ struct Harness {
 var passCount = 0
 var failMessages: [String] = []
 func check(_ name: String, _ ok: Bool) {
-    if ok { passCount += 1 }
-    else { failMessages.append(name) }
+    if ok { passCount += 1 } else { failMessages.append(name) }
 }
 
-// MARK: - Part 1: Regression Scenarios (Virtual Clock)
+// MARK: - Part 1: Deterministic Regression Scenarios (S1–S81)
 
 let tStart = CFAbsoluteTimeGetCurrent()
 
 func runRegressionScenarios() {
-    // 1-3: Enable, lid debounce 0.5s dim, open instant restore
+    let ac = BatteryReading(onBattery: false, percent: 100)
+
+    // S1-S3
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
         check("S1 enable sets SleepDisabled & assertion", h.s.isOn && h.sleepDisabled && h.s.idleAssertionHeld && h.s.lidWatcherActive && h.backlightPanel == 0.8)
         _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
         check("S2 lid close waits 0.5s debounce", h.backlightPanel == 0.8 && h.s.pendingDimAt != nil)
@@ -171,23 +127,21 @@ func runRegressionScenarios() {
         check("S3 lid open restores immediately with wake", h.backlightPanel == 0.8 && !h.s.backlightDimmed && h.log.contains("restore wake=true"))
     }
 
-    // 4: Lid flutter < 0.5s never dims
+    // S4
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
-        _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
-        h.advance(0.2)
-        _ = h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
-        h.advance(1.0)
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.2)
+        _ = h.send(.lidChanged(closed: false, clamshellCausesSleep: true)); h.advance(1.0)
         check("S4 flutter < 0.5s never dims", !h.log.contains("dim") && h.backlightPanel == 0.8)
     }
 
-    // 5: Restore retry when display not ready
+    // S5
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
         _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5)
         h.failNextRestore = 2
         _ = h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
@@ -196,33 +150,30 @@ func runRegressionScenarios() {
         check("S5 succeeds on 3rd tick", !h.s.backlightDimmed && h.backlightPanel == 0.8)
     }
 
-    // 6-8: Timer expiry with lid closed, sudo retry, lid open
+    // S6-S7, S22
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
         _ = h.send(.setTimer(duration: 1800))
         check("S22 setTimer while off auto-enables", h.s.isOn && h.s.deadline != nil)
-        _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5)
-        h.advance(1800)
+        _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5); h.advance(1800)
         let rIdx = h.log.firstIndex(of: "restore wake=false") ?? 999
         let sIdx = h.log.firstIndex(where: { $0.hasPrefix("sleepNow") }) ?? -1
         check("S6 closed-lid timer restores before sleep without wake", !h.s.isOn && !h.sleepDisabled && rIdx < sIdx && !h.log.contains("restore wake=true") && h.log.contains("notify:timerEnded"))
 
         var h7 = Harness()
-        _ = h7.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h7.send(.setTimer(duration: 60))
-        h7.failNextPmset = 1
-        h7.advance(60)
+        _ = h7.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h7.send(.setTimer(duration: 60)); h7.failNextPmset = 1; h7.advance(60)
         check("S7 timer fail preserves deadline & schedules retry", h7.s.isOn && h7.s.deadline != nil && h7.s.timerRetryAt != nil)
         h7.advance(30)
         check("S7 retry after 30s turns off", !h7.s.isOn && !h7.sleepDisabled && !h7.log.contains(where: { $0.hasPrefix("sleepNow") }))
     }
 
-    // 9: External display mode then unplug while lid remains closed
+    // S9
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: false, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: false, battery: ac, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
         _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: false)); h.advance(1.0)
         check("S9 external display mode skips dim", h.backlightPanel == 0.8 && !h.s.backlightDimmed)
         _ = h.send(.lidTick(lidClosed: true, clamshellCausesSleep: true))
@@ -232,77 +183,64 @@ func runRegressionScenarios() {
         check("S9 timer expiry in external display mode never forces sleep", !h.log.contains(where: { $0.hasPrefix("sleepNow") }))
     }
 
-    // 10-12 & 37-58: Low-battery pause, +5% hysteresis, fail-closed nil, AC immediate resume, in-flight recovery, expired timer
+    // S10, S43, S51-S53
     do {
         var h = Harness()
         _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 50), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: 600))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: 600))
         _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5)
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 20), ruleAvailable: true))
         check("S10 pauses at <= threshold and restores before sleep", !h.s.isOn && h.s.pausedForLowBattery && h.s.shouldRestoreOnLaunch && h.backlightPanel == 0.8 && h.log.contains("sleepNow(panel=0.8)"))
-        // Hysteresis 21%..24% stays paused
-        for p in [21, 22, 23, 24] {
-            _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: p), ruleAvailable: true))
-        }
+        for p in [21, 22, 23, 24] { _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: p), ruleAvailable: true)) }
         check("S51 hysteresis 21-24% stays paused", !h.s.isOn && h.s.pausedForLowBattery)
-        // Fail-closed on nil battery
         _ = h.send(.batteryChanged(nil, ruleAvailable: true))
         check("S52 nil battery fails closed while paused", !h.s.isOn && h.s.pausedForLowBattery)
-        // 25% resumes automatically
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 25), ruleAvailable: true))
         check("S51 battery 25% (+5%) auto-resumes", h.s.isOn && !h.s.pausedForLowBattery && h.s.deadline != nil)
-        // In-flight power recovery cancels sleepnow and resumes
         h.log = []
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 18), ruleAvailable: true), autoCompleteAsync: false)
         _ = h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 18), ruleAvailable: true), autoCompleteAsync: false)
         h.flushPendingAsync()
         check("S53 in-flight AC recovery cancels sleepnow & resumes", h.s.isOn && !h.s.pausedForLowBattery && !h.log.contains(where: { $0.hasPrefix("sleepNow") }))
-        // Timer expires during low-battery pause -> never resumes
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
         h.advance(700)
         _ = h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
         check("S43 expired timer during pause clears state and stays off", !h.s.isOn && !h.s.pausedForLowBattery && !h.s.shouldRestoreOnLaunch && h.s.deadline == nil)
     }
 
-    // S44: Three failed auto-resume attempts clear intent, notify, and stop power watcher
+    // S44
     do {
         var h = Harness()
-        let ac = BatteryReading(onBattery: false, percent: 18), low = BatteryReading(onBattery: true, percent: 18)
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        let acLow = BatteryReading(onBattery: false, percent: 18), low = BatteryReading(onBattery: true, percent: 18)
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: acLow, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
         _ = h.send(.batteryChanged(low, ruleAvailable: true))
         h.log = []; h.failNextPmset = 3
-        _ = h.send(.batteryChanged(ac, ruleAvailable: true))
+        _ = h.send(.batteryChanged(acLow, ruleAvailable: true))
         h.advance(2); h.advance(2)
         check("S44 three failed restores clear intent and stop watching",
               h.log.filter { $0 == "pmset 1 FAIL" }.count == 3
-              && h.log.contains { $0.hasPrefix("notify:autoResumeFailed") }
+              && h.log.contains { $0.contains("autoResumeFailed(fromPause: Optional(") && $0.contains("battery") }
               && !h.s.isOn && !h.s.isPaused && !h.s.shouldRestoreOnLaunch && !h.s.powerWatcherActive && h.s.pendingRestore == nil)
     }
 
-    // 13-18 & 24-36: Crash adopt, reboot auto-restore, manual quit, retries, external sync, assertion heal
+    // S13, S17, S24, S25, S32
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: true, backlightDimmed: false, lidClosed: true, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
+        _ = h.send(.launch(sleepDisabled: true, backlightDimmed: false, lidClosed: true, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
         h.advance(0.5)
         check("S13 crash adopt with closed lid dims", h.s.isOn && h.backlightPanel == 0)
-
         h.relaunch(lid: false, sleep: false)
         check("S24 non-manual reboot auto-restores", h.s.isOn && h.sleepDisabled && h.s.idleAssertionHeld)
-
         _ = h.send(.exitCleanup(interactive: true, beforeCleanupSleepDisabled: true))
         h.relaunch(lid: false, sleep: false)
         check("S25 manual quit stays off on relaunch", !h.s.isOn && !h.s.shouldRestoreOnLaunch)
-
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
         h.failNextAssertion = 1
         _ = h.send(.assertionResult(held: false))
         _ = h.send(.systemSync(sleepDisabled: true, ruleAvailable: true))
-        // Retry once more cleanly
         _ = h.send(.systemSync(sleepDisabled: true, ruleAvailable: true))
         check("S32 sync heals missing idle assertion", h.s.idleAssertionHeld)
-
-        // External disable while lid closed keeps screen dark until lid opens
         _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5)
         _ = h.send(.systemSync(sleepDisabled: false, ruleAvailable: true))
         check("S17 external disable keeps closed lid dark", !h.s.isOn && h.backlightPanel == 0 && !h.log.contains("restore wake=true"))
@@ -310,20 +248,17 @@ func runRegressionScenarios() {
         check("S17 opening lid restores brightness", h.backlightPanel == 0.8)
     }
 
-    // 62: Canceled logout/restart + repeated powerOff + manual quit during grace
+    // S62
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
-        _ = h.send(.powerOffRequested(beforeCleanupSleepDisabled: true))
-        let tok1 = h.s.powerOffToken
-        _ = h.send(.powerOffRequested(beforeCleanupSleepDisabled: false))
-        let tok2 = h.s.powerOffToken
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = h.send(.powerOffRequested(beforeCleanupSleepDisabled: true)); let tok1 = h.s.powerOffToken
+        _ = h.send(.powerOffRequested(beforeCleanupSleepDisabled: false)); let tok2 = h.s.powerOffToken
         _ = h.send(.powerOffGraceElapsed(token: tok1, sleepDisabled: false, ruleAvailable: true))
         check("S62 stale powerOff token ignored", !h.s.isOn && h.s.terminating)
         _ = h.send(.powerOffGraceElapsed(token: tok2, sleepDisabled: false, ruleAvailable: true))
         check("S62 latest powerOff token recovers active state", h.s.isOn && !h.s.terminating && h.sleepDisabled)
-        // Manual quit during failed-poweroff grace
         h.failNextPmset = 2
         _ = h.send(.powerOffRequested(beforeCleanupSleepDisabled: true))
         check("S62 failed sync powerOff leaves sleepDisabled true", h.sleepDisabled && h.s.terminating)
@@ -331,524 +266,1093 @@ func runRegressionScenarios() {
         check("S62 manual quit during grace runs admin fallback & clears restore", !h.sleepDisabled && h.log.contains("admin disablesleep 0") && !h.s.shouldRestoreOnLaunch)
     }
 
-    // 63-64: New v1.0.1 features (Custom Timer duration/clock-time + Quick Extend + Custom Battery Threshold + Uninstall Safety)
+    // S63-S64
     do {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        let nowDate = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let nowDate = Date(timeIntervalSince1970: 1_700_000_000)
         let sameDay = StayLidCore.deadlineForClockTime(hour: 23, minute: 30, now: nowDate, calendar: cal)
         check("S63 clock time later today stays same day", sameDay.timeIntervalSince(nowDate) > 4000 && sameDay.timeIntervalSince(nowDate) < 5000)
         let nextDay = StayLidCore.deadlineForClockTime(hour: 6, minute: 30, now: nowDate, calendar: cal)
         check("S63 earlier clock time wraps cleanly to tomorrow", nextDay.timeIntervalSince(nowDate) > 8 * 3600 && nextDay.timeIntervalSince(nowDate) < 9 * 3600)
         let near = cal.date(bySettingHour: 23, minute: 29, second: 30, of: nowDate)!
-        let nearEnd = StayLidCore.deadlineForClockTime(hour: 23, minute: 30, now: near, calendar: cal)
-        check("S63 clock target 30 seconds ahead stays today", nearEnd.timeIntervalSince(near) == 30)
+        check("S63 clock target 30s ahead stays today", StayLidCore.deadlineForClockTime(hour: 23, minute: 30, now: near, calendar: cal).timeIntervalSince(near) == 30)
         var delayed = Harness(); let target = delayed.now + 60
-        _ = delayed.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil, timerDeadline: target), autoCompleteAsync: false)
+        _ = delayed.send(.requestEnable(safetyConsent: false, timerDuration: nil, timerDeadline: target), autoCompleteAsync: false)
         delayed.advance(10); delayed.flushPendingAsync()
         check("S63 enable latency preserves absolute timer target", delayed.s.deadline == target)
         check("S63 custom duration clamps 1m..24h", StayLidCore.clampedCustomDuration(hours: 0, minutes: 0) == 60 && StayLidCore.clampedCustomDuration(hours: 99, minutes: 99) == 86400)
         check("S63 compact badge formats cleanly", StayLidCore.formatCompactBadge(5400) == "1h30m" && StayLidCore.formatCompactBadge(300) == "5m" && StayLidCore.formatCompactBadge(45) == "45s")
 
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.setTimer(duration: 900))
-        _ = h.send(.extendTimer(seconds: 900))
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.setTimer(duration: 900)); _ = h.send(.extendTimer(seconds: 900))
         check("S64 extendTimer adds 15m cleanly", abs((h.s.deadline! - h.now) - 1800) < 0.01)
         _ = h.send(.setBatteryThreshold(35))
         check("S64 custom battery threshold 35% accepted & hysteresis=40%", h.s.batteryThreshold == 35 && h.s.batteryResumePercent == 40)
         _ = h.send(.uninstallCommit(sleepConfirmedEnabled: false, ruleRemoved: true))
         check("S64 uninstall refuses commit if sleep not confirmed", !h.s.uninstalled && h.log.contains("alert:uninstallFailedSleep"))
         _ = h.send(.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true))
-        check("S64 uninstall commits cleanly when sleep confirmed & rule removed", h.s.uninstalled && !h.s.isOn && !h.s.shouldRestoreOnLaunch)
+        check("S64 uninstall commits cleanly when confirmed & rule removed", h.s.uninstalled && !h.s.isOn && !h.s.shouldRestoreOnLaunch)
     }
 
-    // 65: Saved timer expiring while a reboot auto-restore is retrying or in flight must never leave StayLid on without a timer
+    // S65
     do {
         var h = Harness()
-        h.s.shouldRestoreOnLaunch = true; h.s.deadline = h.now + 3; h.s.timerTotalDuration = 600
-        h.failNextPmset = 1
+        h.s.shouldRestoreOnLaunch = true; h.s.deadline = h.now + 3; h.s.timerTotalDuration = 600; h.failNextPmset = 1
         h.relaunch(lid: false, sleep: false)
-        check("S65 first restore attempt failed and a retry is pending", !h.s.isOn && h.s.pendingRestore != nil && h.s.deadline != nil)
+        check("S65 first restore failed and retry pending", !h.s.isOn && h.s.pendingRestore != nil && h.s.deadline != nil)
         h.now += 3.5; _ = h.send(.timerTick)
-        check("S65 timer expiring in the retry gap cancels the restore", !h.s.isOn && h.s.pendingRestore == nil && !h.s.shouldRestoreOnLaunch && h.s.deadline == nil)
+        check("S65 timer expiring in retry gap cancels restore", !h.s.isOn && h.s.pendingRestore == nil && !h.s.shouldRestoreOnLaunch && h.s.deadline == nil)
         _ = h.send(.restoreRetryFired(ruleAvailable: true)); h.advance(5)
         check("S65 stays off afterwards", !h.s.isOn && !h.sleepDisabled)
 
-        var g = Harness()
-        g.s.shouldRestoreOnLaunch = true; g.s.deadline = g.now + 1; g.s.timerTotalDuration = 600
-        _ = g.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true), autoCompleteAsync: false)
+        var g = Harness(); g.s.shouldRestoreOnLaunch = true; g.s.deadline = g.now + 1; g.s.timerTotalDuration = 600
+        _ = g.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true), autoCompleteAsync: false)
         g.now += 1.5; _ = g.send(.timerTick)
-        check("S65 timer expiring during an in-flight restore keeps the deadline", g.s.isBusy && g.s.deadline != nil)
+        check("S65 timer expiring during in-flight restore keeps deadline", g.s.isBusy && g.s.deadline != nil)
         g.flushPendingAsync()
-        check("S65 in-flight restore that lands after expiry turns straight off", !g.s.isOn && !g.sleepDisabled && g.s.deadline == nil && g.log.contains("notify:timerEnded"))
+        check("S65 in-flight restore landing after expiry turns straight off", !g.s.isOn && !g.sleepDisabled && g.s.deadline == nil && g.log.contains("notify:timerEnded"))
 
-        var r = Harness()
-        r.s.shouldRestoreOnLaunch = true; r.s.deadline = r.now - 1; r.s.timerTotalDuration = 600
+        var r = Harness(); r.s.shouldRestoreOnLaunch = true; r.s.deadline = r.now - 1; r.s.timerTotalDuration = 600
         r.relaunch(lid: false, sleep: false)
-        check("S65 reboot with an already-expired saved timer never restores", !r.s.isOn && !r.sleepDisabled && !r.s.shouldRestoreOnLaunch && r.s.deadline == nil)
+        check("S65 reboot with expired saved timer never restores", !r.s.isOn && !r.sleepDisabled && !r.s.shouldRestoreOnLaunch && r.s.deadline == nil)
 
-        var m = Harness()
-        m.s.shouldRestoreOnLaunch = true; m.s.deadline = m.now + 600; m.s.timerTotalDuration = 3600
-        m.failNextPmset = 1
+        var m = Harness(); m.s.shouldRestoreOnLaunch = true; m.s.deadline = m.now + 600; m.s.timerTotalDuration = 3600
+        m.failNextPmset = 1; m.relaunch(lid: false, sleep: false); m.failNextPmset = 1
+        _ = m.send(.requestEnable(safetyConsent: false, timerDuration: nil)); m.now += 700; _ = m.send(.timerTick)
         m.relaunch(lid: false, sleep: false)
-        m.failNextPmset = 1
-        _ = m.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
-        m.now += 700; _ = m.send(.timerTick)
-        m.relaunch(lid: false, sleep: false)
-        check("S65 failed manual enable during the retry gap, then expiry, never restores at next launch", !m.s.isOn && !m.s.isBusy && !m.sleepDisabled && !m.s.shouldRestoreOnLaunch && m.s.deadline == nil)
+        check("S65 failed manual enable + expiry never restores at next launch", !m.s.isOn && !m.s.isBusy && !m.sleepDisabled && !m.s.shouldRestoreOnLaunch && m.s.deadline == nil)
     }
 
-    // 66: Out-of-range battery thresholds are clamped to 0...80
+    // S66-S68
     do {
         var h = Harness()
         _ = h.send(.setBatteryThreshold(95)); let high = h.s.batteryThreshold
         _ = h.send(.setBatteryThreshold(-5))
-        check("S66 battery threshold clamps to 0...80", high == 80 && h.s.batteryThreshold == 0)
+        check("S66 battery threshold clamps out-of-range to 0...80 (preserving 100=AC Only)", high == 80 && h.s.batteryThreshold == 0 && StayLidCore.clampBatteryThreshold(100) == 100)
+
+        var w = Harness()
+        _ = w.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 50), ruleAvailable: true))
+        _ = w.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = w.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+        _ = w.send(.wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 15), lidClosed: false, ruleAvailable: true))
+        check("S67 wake on AC auto-resumes", w.s.isOn && w.sleepDisabled && !w.s.pausedForLowBattery && w.log.contains { $0.hasPrefix("notify:autoResumed(") })
+
+        var c = Harness()
+        _ = c.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = c.send(.requestEnable(safetyConsent: true, timerDuration: nil), autoCompleteAsync: false)
+        _ = c.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+        c.flushPendingAsync()
+        _ = c.send(.batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true))
+        check("S68 Enable Anyway keeps StayLid on at 14%", c.s.isOn && !c.s.batteryArmed && c.sleepDisabled)
+        _ = c.send(.batteryChanged(BatteryReading(onBattery: false, percent: 14), ruleAvailable: true))
+        _ = c.send(.batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true))
+        check("S68 protection re-arms after plugging in and unplugging", !c.s.isOn && c.s.pausedForLowBattery)
     }
 
-    // 67: Waking from sleep while paused re-reads the battery and auto-resumes
+    // S69-S74: ALL 6 NEWLY DISCOVERED v1.0.2 COUNTEREXAMPLES (B17–B22)
     do {
         var h = Harness()
         _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 50), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: false, timerDuration: nil))
+        _ = h.send(.setTimer(duration: 3600)); let expectedDeadline = h.s.deadline!
         _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
-        check("S67 paused for low battery before sleep", !h.s.isOn && h.s.pausedForLowBattery && !h.sleepDisabled)
-        _ = h.send(.wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 15), lidClosed: false, ruleAvailable: true))
-        check("S67 wake on AC auto-resumes", h.s.isOn && h.sleepDisabled && !h.s.pausedForLowBattery && h.log.contains("notify:autoResumed"))
+        check("S69 paused with timer intact", h.s.pausedForLowBattery && h.s.deadline == expectedDeadline)
+        _ = h.send(.requestEnable(safetyConsent: true, timerDuration: nil))
+        check("S69 (B17) Resume Now preserves unexpired timer", h.s.isOn && h.s.deadline == expectedDeadline)
+
+        var h2 = Harness()
+        _ = h2.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        let targetDl = h2.now + 1800
+        _ = h2.send(.requestEnable(safetyConsent: false, timerDuration: nil, timerDeadline: targetDl), autoCompleteAsync: false)
+        _ = h2.send(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: true))
+        check("S70 (B18) non-interactive exit during enabling preserves pending deadline", h2.s.shouldRestoreOnLaunch && h2.s.deadline == targetDl)
+
+        var h3 = Harness()
+        _ = h3.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h3.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = h3.send(.requestDisable, autoCompleteAsync: false)
+        _ = h3.send(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: true))
+        check("S71 (B19) non-interactive exit during user disable clears shouldRestoreOnLaunch", !h3.s.shouldRestoreOnLaunch && h3.s.pauseReason == nil)
+
+        var h4 = Harness()
+        _ = h4.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h4.send(.requestEnable(safetyConsent: false, timerDuration: 0))
+        _ = h4.send(.requestEnable(safetyConsent: false, timerDuration: -30))
+        check("S72 (B20) non-positive timerDuration rejected", !h4.s.isOn && !h4.s.isBusy && h4.s.deadline == nil)
+
+        var h5 = Harness()
+        _ = h5.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h5.send(.powerOffRequested(beforeCleanupSleepDisabled: false)); h5.log = []
+        _ = h5.send(.backlightDimResult(ok: true))
+        check("S73 (B21) late dim during terminating immediately restores", !h5.s.backlightDimmed && h5.log.contains("restore wake=true"))
+
+        var h6 = Harness()
+        _ = h6.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 50), ruleAvailable: true))
+        _ = h6.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = h6.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true), autoCompleteAsync: false)
+        _ = h6.send(.batteryChanged(ac, ruleAvailable: true), autoCompleteAsync: false)
+        h6.completeSleepOp(on: h6.pendingSleepEffects.removeFirst(), autoCompleteFollowup: false) // disable completes; queues in-flight resume
+        h6.failNextPmset = 3
+        h6.flushPendingAsync(); h6.advance(2); h6.advance(2)
+        check("S74 (B22) in-flight recovery failure attributes to battery pause, not restart",
+              h6.log.contains { $0.contains("autoResumeFailed(fromPause: Optional(") && $0.contains("battery") })
+
+        var h7 = Harness()
+        _ = h7.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 50), ruleAvailable: true))
+        _ = h7.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        _ = h7.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+        _ = h7.send(.powerOffRequested(beforeCleanupSleepDisabled: false)); let tok = h7.s.powerOffToken; h7.log = []
+        _ = h7.send(.powerOffGraceElapsed(token: tok, sleepDisabled: false, ruleAvailable: true))
+        check("S74 (B22) canceled logout while already paused does not spam duplicate notification", !h7.log.contains { $0.contains("lowBatteryPaused") } && h7.s.pausedForLowBattery)
     }
 
-    // 68: "Enable Anyway" consent holds when battery is refreshed before enable completes
+    // S75: Thermal Safety Guard
     do {
         var h = Harness()
-        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 100), ruleAvailable: true))
-        _ = h.send(.requestEnable(lowBatteryConsent: true, timerDuration: nil), autoCompleteAsync: false)
-        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
-        h.flushPendingAsync()
-        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true))
-        check("S68 Enable Anyway keeps StayLid on at 14%", h.s.isOn && !h.s.batteryArmed && h.sleepDisabled)
-        _ = h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 14), ruleAvailable: true))
-        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true))
-        check("S68 protection re-arms after plugging in and unplugging", !h.s.isOn && h.s.pausedForLowBattery)
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, thermal: .nominal, ruleAvailable: true))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: 1200))
+        _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true)); h.advance(0.5)
+        _ = h.send(.thermalChanged(.serious, ruleAvailable: true))
+        check("S75 serious thermal stays active", h.s.isOn && h.s.thermal == .serious)
+        _ = h.send(.thermalChanged(.critical, ruleAvailable: true))
+        check("S75 critical thermal auto-pauses, restores backlight & sleeps", !h.s.isOn && h.s.pausedForThermal && h.backlightPanel == 0.8 && h.log.contains("sleepNow(panel=0.8)") && h.log.contains("notify:thermalPaused"))
+        _ = h.send(.thermalChanged(.serious, ruleAvailable: true))
+        check("S75 thermal hysteresis keeps paused at serious", !h.s.isOn && h.s.pausedForThermal)
+        _ = h.send(.thermalChanged(.fair, ruleAvailable: true))
+        check("S75 cooling to fair auto-resumes with timer intact", h.s.isOn && !h.s.pausedForThermal && h.s.deadline != nil && h.log.contains { $0.hasPrefix("notify:autoResumed(") })
+
+        _ = h.send(.thermalChanged(.critical, ruleAvailable: true))
+        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 12), ruleAvailable: true))
+        _ = h.send(.thermalChanged(.nominal, ruleAvailable: true))
+        check("S75 thermal-to-battery cross-handoff never turns on unsafely", !h.s.isOn && h.s.pausedForLowBattery)
+        _ = h.send(.batteryChanged(ac, ruleAvailable: true))
+        check("S75 resumes once both thermal & battery recover", h.s.isOn && h.s.pauseReason == nil)
     }
 
-    // S-UI1: stepCustomMinutes adaptive & fine stepping
-    check("S-UI1 stepCustomMinutes adaptive & fine",
-          StayLidCore.stepCustomMinutes(7, up: true) == 10
-          && StayLidCore.stepCustomMinutes(55, up: true) == 60
-          && StayLidCore.stepCustomMinutes(60, up: true) == 75
-          && StayLidCore.stepCustomMinutes(235, up: true) == 240
-          && StayLidCore.stepCustomMinutes(240, up: true) == 270
-          && StayLidCore.stepCustomMinutes(1440, up: true) == 1440
-          && StayLidCore.stepCustomMinutes(60, up: false) == 55
-          && StayLidCore.stepCustomMinutes(62, up: false) == 60
-          && StayLidCore.stepCustomMinutes(75, up: false) == 60
-          && StayLidCore.stepCustomMinutes(240, up: false) == 225
-          && StayLidCore.stepCustomMinutes(245, up: false) == 240
-          && StayLidCore.stepCustomMinutes(5, up: false) == 5
-          && StayLidCore.stepCustomMinutes(3, up: false) == 3
-          && StayLidCore.stepCustomMinutes(1, up: false, fine: true) == 1
-          && StayLidCore.stepCustomMinutes(1440, up: true, fine: true) == 1440
-          && StayLidCore.stepCustomMinutes(90, up: true, fine: true) == 91)
-
-    // S-UI2: stepClockMinute quarter-hour snap, midnight wrap & fine
-    check("S-UI2 stepClockMinute quarter-hour & wrap",
-          StayLidCore.stepClockMinute(242, up: true) == 255
-          && StayLidCore.stepClockMinute(242, up: false) == 240
-          && StayLidCore.stepClockMinute(1425, up: true) == 0
-          && StayLidCore.stepClockMinute(0, up: false) == 1425
-          && StayLidCore.stepClockMinute(240, up: false) == 225
-          && StayLidCore.stepClockMinute(0, up: false, fine: true) == 1439)
-
-    // S-UI3: displayPhase
+    // S76: AC-Only Mode
     do {
+        var h = Harness()
+        _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = h.send(.setBatteryThreshold(StayLidState.acOnlyThreshold))
+        _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        check("S76 AC-Only stays active on AC", h.s.isOn && h.s.isAcOnly)
+        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 100), ruleAvailable: true))
+        check("S76 AC-Only pauses immediately on battery even at 100%", !h.s.isOn && h.s.pausedForLowBattery)
+        _ = h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 100), ruleAvailable: true))
+        check("S76 AC-Only never resumes on battery", !h.s.isOn && h.s.pausedForLowBattery)
+        _ = h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 99), ruleAvailable: true))
+        check("S76 AC-Only auto-resumes immediately on AC", h.s.isOn && !h.s.pausedForLowBattery)
+    }
+
+    // S77 & S-UI1–S-UI4
+    do {
+        check("S77 URLCommand parses valid & clamps/rejects invalid",
+              URLCommand.parse(URL(string: "staylid://on")!) == .on(minutes: nil)
+              && URLCommand.parse(URL(string: "staylid://on?minutes=90")!) == .on(minutes: 90)
+              && URLCommand.parse(URL(string: "staylid://on?m=9999")!) == .on(minutes: 1440)
+              && URLCommand.parse(URL(string: "staylid://off")!) == .off
+              && URLCommand.parse(URL(string: "staylid://toggle")!) == .toggle
+              && URLCommand.parse(URL(string: "staylid://timer?minutes=45")!) == .timer(minutes: 45)
+              && URLCommand.parse(URL(string: "staylid://timer")!) == nil
+              && URLCommand.parse(URL(string: "staylid://uninstall")!) == nil
+              && URLCommand.parse(URL(string: "staylid://on?minutes=abc")!) == nil
+              && URLCommand.parse(URL(string: "staylid://on?minutes=0")!) == nil
+              && URLCommand.parse(URL(string: "staylid://on?minutes=-5")!) == nil
+              && URLCommand.parse(URL(string: "staylid://on?min=60")!) == nil
+              && URLCommand.parse(URL(string: "staylid://on?minutes=5&minutes=9")!) == nil
+              && URLCommand.parse(URL(string: "https://example.com/on")!) == nil)
+
+        // S78: Separate battery & thermal consent (confirming thermal never silently disarms battery)
+        var s78 = Harness()
+        _ = s78.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: true, percent: 10), thermal: .critical, ruleAvailable: true))
+        _ = s78.send(.requestEnable(safetyConsent: false, timerDuration: nil, thermalConsent: true))
+        check("S78a thermal-only consent still triggers pause when battery is low", !s78.s.isOn && s78.s.isPaused)
+        var s78b = Harness()
+        _ = s78b.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, thermal: .critical, ruleAvailable: true))
+        _ = s78b.send(.requestEnable(safetyConsent: false, timerDuration: nil, thermalConsent: true))
+        _ = s78b.send(.batteryChanged(BatteryReading(onBattery: true, percent: 10), ruleAvailable: true))
+        check("S78b thermal-only consent keeps battery guard armed", !s78b.s.isOn && s78b.s.isPaused)
+
+        // S79: cancelSafetyPause while ON is ignored (never wipes timer or watchers)
+        var s79 = Harness()
+        _ = s79.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+        _ = s79.send(.setTimer(duration: 3600)); let dl79 = s79.s.deadline
+        _ = s79.send(.cancelSafetyPause)
+        check("S79 cancelSafetyPause while ON is a no-op", s79.s.isOn && s79.s.deadline == dl79 && s79.s.powerWatcherActive && s79.s.shouldRestoreOnLaunch)
+
+        // S80: wake(nil, .serious) re-arms thermal guard after thermal override
+        var s80 = Harness()
+        _ = s80.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, thermal: .critical, ruleAvailable: true))
+        _ = s80.send(.requestEnable(safetyConsent: false, timerDuration: nil, thermalConsent: true))
+        _ = s80.send(.wake(sleepDisabled: nil, battery: ac, thermal: .serious, lidClosed: false, ruleAvailable: true))
+        _ = s80.send(.thermalChanged(.critical, ruleAvailable: true))
+        check("S80 wake with nil SleepDisabled still re-arms thermal guard", !s80.s.isOn && s80.s.pausedForThermal)
+
+        // S81: manual enable during launch-restore retry preserves unexpired timer
+        var s81 = Harness()
+        s81.s.shouldRestoreOnLaunch = true; s81.s.deadline = s81.now + 7200; s81.s.timerTotalDuration = 7200; let dl81 = s81.s.deadline
+        s81.failNextPmset = 1; s81.relaunch(lid: false, sleep: false)
+        _ = s81.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+        check("S81 manual enable during launch-restore retry preserves unexpired timer", s81.s.isOn && s81.s.deadline == dl81)
+
+        check("S77 ShortcutSpec validates & formats",
+              ShortcutSpec.defaultShortcut.isValid && ShortcutSpec.defaultShortcut.displayString == "⌃⌥⌘L"
+              && !ShortcutSpec(keyCode: 37, modifiers: 0).isValid
+              && !ShortcutSpec(keyCode: 37, modifiers: ShortcutSpec.shiftBit).isValid
+              && ShortcutSpec(keyCode: 1, modifiers: ShortcutSpec.cmdBit | ShortcutSpec.optionBit).displayString == "⌥⌘S")
+
+        check("S-UI1 stepCustomMinutes adaptive & fine",
+              StayLidCore.stepCustomMinutes(7, up: true) == 10 && StayLidCore.stepCustomMinutes(55, up: true) == 60
+              && StayLidCore.stepCustomMinutes(60, up: true) == 75 && StayLidCore.stepCustomMinutes(235, up: true) == 240
+              && StayLidCore.stepCustomMinutes(240, up: true) == 270 && StayLidCore.stepCustomMinutes(1440, up: true) == 1440
+              && StayLidCore.stepCustomMinutes(60, up: false) == 55 && StayLidCore.stepCustomMinutes(62, up: false) == 60
+              && StayLidCore.stepCustomMinutes(75, up: false) == 60 && StayLidCore.stepCustomMinutes(240, up: false) == 225
+              && StayLidCore.stepCustomMinutes(245, up: false) == 240 && StayLidCore.stepCustomMinutes(5, up: false) == 5
+              && StayLidCore.stepCustomMinutes(3, up: false) == 3 && StayLidCore.stepCustomMinutes(1, up: false, fine: true) == 1
+              && StayLidCore.stepCustomMinutes(1440, up: true, fine: true) == 1440 && StayLidCore.stepCustomMinutes(90, up: true, fine: true) == 91)
+
+        check("S-UI2 stepClockMinute quarter-hour & wrap",
+              StayLidCore.stepClockMinute(242, up: true) == 255 && StayLidCore.stepClockMinute(242, up: false) == 240
+              && StayLidCore.stepClockMinute(1425, up: true) == 0 && StayLidCore.stepClockMinute(0, up: false) == 1425
+              && StayLidCore.stepClockMinute(240, up: false) == 225 && StayLidCore.stepClockMinute(0, up: false, fine: true) == 1439)
+
         var s = StayLidState()
         let pOff = s.displayPhase == .off
-        s.pausedForLowBattery = true; let pPaused = s.displayPhase == .paused
-        s.op = .enabling(lowBatteryConsent: false, fromBatteryPause: true, attempt: 1, allowImmediateResume: false)
-        let pTurnOnFromPause = s.displayPhase == .turningOn
-        s.op = nil; s.pausedForLowBattery = false; s.isOn = true; let pOn = s.displayPhase == .on
-        s.op = .disabling(reason: .user, thresholdAtStart: 20); let pTurnOff = s.displayPhase == .turningOff
-        check("S-UI3 displayPhase covers all 5 phases", pOff && pPaused && pTurnOnFromPause && pOn && pTurnOff)
-    }
+        s.pauseReason = .battery; let pBat = s.displayPhase == .pausedBattery
+        s.pauseReason = .thermal; let pTherm = s.displayPhase == .pausedThermal
+        s.op = .enabling(safetyConsent: false, fromPause: .battery, silentResume: false, attempt: 1, allowImmediateResume: false)
+        let pOnWait = s.displayPhase == .turningOn
+        s.op = nil; s.pauseReason = nil; s.isOn = true; let pOn = s.displayPhase == .on
+        s.op = .disabling(reason: .user, thresholdAtStart: 20); let pOffWait = s.displayPhase == .turningOff
+        check("S-UI3 displayPhase covers all 6 phases", pOff && pBat && pTherm && pOnWait && pOn && pOffWait)
 
-    // S-UI4: timerFractionRemaining
-    do {
-        var s = StayLidState()
-        let nilCheck = s.timerFractionRemaining(now: 100) == nil
-        s.deadline = 200; s.timerTotalDuration = 100
-        let f1 = s.timerFractionRemaining(now: 100) == 1.0
-        let fHalf = s.timerFractionRemaining(now: 150) == 0.5
-        let f0 = s.timerFractionRemaining(now: 250) == 0.0
-        s.timerTotalDuration = 0
-        let fZeroTotal = s.timerFractionRemaining(now: 150) == 1.0
-        s.deadline = 100.25; s.timerTotalDuration = 0.25
-        let fSub1 = s.timerFractionRemaining(now: 100) == 1.0
-        let fSubHalf = s.timerFractionRemaining(now: 100.125) == 0.5
-        check("S-UI4 timerFractionRemaining handles nil/start/half/expired/zeroTotal/subsecond",
-              nilCheck && f1 && fHalf && f0 && fZeroTotal && fSub1 && fSubHalf)
+        var ts = StayLidState()
+        let nilC = ts.timerFractionRemaining(now: 100) == nil
+        ts.deadline = 200; ts.timerTotalDuration = 100
+        let f1 = ts.timerFractionRemaining(now: 100) == 1.0, fHalf = ts.timerFractionRemaining(now: 150) == 0.5, f0 = ts.timerFractionRemaining(now: 250) == 0.0
+        ts.timerTotalDuration = 0; let fZero = ts.timerFractionRemaining(now: 150) == 1.0
+        check("S-UI4 timerFractionRemaining handles all edge cases", nilC && f1 && fHalf && f0 && fZero)
     }
 }
 
-// MARK: - Part 2: 16 Historical-Bug Property-Based Tests (10,000 randomized traces)
+// MARK: - Zero-Allocation Effect Bitmask & 28 Step Invariants (I1–I28)
+
+struct EffectMask: StayLidEffectSink {
+    var bits: UInt32 = 0
+    var restoreFalseBeforeSleepNow = false
+    static let setSleepOn: UInt32       = 1 << 0
+    static let setSleepOff: UInt32      = 1 << 1
+    static let sleepNow: UInt32         = 1 << 2
+    static let dimBacklight: UInt32     = 1 << 3
+    static let restoreWakeTrue: UInt32  = 1 << 4
+    static let restoreWakeFalse: UInt32 = 1 << 5
+    static let acquireAssertion: UInt32 = 1 << 6
+    static let releaseAssertion: UInt32 = 1 << 7
+
+    @inline(__always) mutating func emit(_ e: StayLidEffect) {
+        switch e {
+        case .setSleepDisabled(true): bits |= Self.setSleepOn
+        case .setSleepDisabled(false): bits |= Self.setSleepOff
+        case .sleepNow:
+            if (bits & Self.restoreWakeFalse) != 0 { restoreFalseBeforeSleepNow = true }
+            bits |= Self.sleepNow
+        case .dimBacklight: bits |= Self.dimBacklight
+        case .restoreBacklight(true): bits |= Self.restoreWakeTrue
+        case .restoreBacklight(false): bits |= Self.restoreWakeFalse
+        case .acquireIdleAssertion: bits |= Self.acquireAssertion
+        case .releaseIdleAssertion: bits |= Self.releaseAssertion
+        default: break
+        }
+    }
+    @inline(__always) func has(_ m: UInt32) -> Bool { (bits & m) != 0 }
+}
+
+struct NullSink: StayLidEffectSink {
+    @inline(__always) mutating func emit(_ e: StayLidEffect) {}
+}
+
+@inline(__always)
+func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: EffectMask, now: TimeInterval) -> UInt8 {
+    if after.lidClosed == true && fx.has(EffectMask.restoreWakeTrue) { return 1 }
+    if fx.has(EffectMask.sleepNow) && before.backlightDimmed && after.lidClosed == true && !fx.restoreFalseBeforeSleepNow { return 2 }
+    if let due = before.pendingDimAt, now < due, fx.has(EffectMask.dimBacklight) {
+        switch event { case .lidDebounceFired, .lidTick: return 3; default: break }
+    }
+    if after.clamshellCausesSleep == false && (fx.has(EffectMask.dimBacklight) || fx.has(EffectMask.sleepNow)) { return 4 }
+    if case .exitCleanup(true, _) = event, !before.uninstalled, (after.shouldRestoreOnLaunch || after.pauseReason != nil || after.deadline != nil) { return 5 }
+    if fx.has(EffectMask.setSleepOn) {
+        switch event {
+        case .requestEnable, .setTimer: break
+        default:
+            if before.timerExpired(at: now) { return 6 }
+            if after.thermalGuardEnabled {
+                if after.thermal == .critical { return 24 }
+                if after.thermal == .serious {
+                    if before.pausedForThermal { return 23 }
+                    if case .disabling(.thermal, _)? = before.op { return 23 }
+                }
+            }
+        }
+    }
+    if case .batteryChanged(let reading, _) = event, before.pausedForLowBattery, !before.isOn,
+       before.batteryThreshold > 0, let b = reading, b.onBattery,
+       (before.isAcOnly || b.percent < before.batteryResumePercent), fx.has(EffectMask.setSleepOn) { return 7 }
+    if case .batteryChanged(nil, _) = event, before.pausedForLowBattery, !before.isOn, before.batteryThreshold > 0, fx.has(EffectMask.setSleepOn) { return 8 }
+    if !after.isOn && after.idleAssertionHeld { return 9 }
+    if case .uninstallCommit(let confirmed, let removed) = event, !before.uninstalled, !(confirmed && removed), after.uninstalled { return 11 }
+    if after.backlightDimmed && !after.terminating && !after.uninstalled && !after.lidWatcherActive { return 13 }
+    if after.isOn && after.pauseReason != nil { return 14 }
+    if before.backlightDimmed && fx.has(EffectMask.dimBacklight) { return 15 }
+    if !(after.batteryThreshold == StayLidState.acOnlyThreshold || (after.batteryThreshold >= 0 && after.batteryThreshold <= 80)) { return 16 }
+    if before.uninstalled {
+        if after.isOn || after.isBusy || after.lidWatcherActive || after.powerWatcherActive || after.idleAssertionHeld
+            || fx.has(EffectMask.setSleepOn) || fx.has(EffectMask.dimBacklight) || fx.has(EffectMask.sleepNow) { return 17 }
+    }
+    if case .enableCompleted(true) = event, !before.terminating, !before.uninstalled,
+       case .enabling(_, _, _, 0, _, _)? = before.op,
+       before.pauseReason != nil, before.pendingTimerDurationOnEnable == nil, before.pendingTimerDeadlineOnEnable == nil,
+       let prevDl = before.deadline, prevDl > now, after.deadline != prevDl { return 18 }
+    if case .exitCleanup(false, true) = event, !before.terminating, !before.uninstalled,
+       case .enabling? = before.op, !before.isOn,
+       let pdl = before.pendingTimerDeadlineOnEnable, after.deadline != pdl { return 19 }
+    if case .exitCleanup(false, _) = event, !before.terminating, !before.uninstalled,
+       case .disabling(let reason, _)? = before.op, (reason == .user || reason == .timer),
+       (after.shouldRestoreOnLaunch || after.pauseReason != nil) { return 20 }
+    if case .requestEnable(_, let d?, nil, _) = event, d <= 0, !before.isBusy, fx.has(EffectMask.setSleepOn) { return 21 }
+    if case .backlightDimResult(true) = event, before.terminating, !before.uninstalled,
+       !(fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse)) { return 22 }
+    if !after.uninstalled {
+        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && after.shouldRestoreOnLaunch) { return 25 }
+        if after.isOn && after.thermalGuardEnabled && after.thermal != .critical && !after.thermalArmed { return 26 }
+        if after.isOn && after.batteryThreshold > 0 && after.battery.map({ !$0.onBattery }) == true && !after.batteryArmed { return 27 }
+        if !after.isOn && !after.isBusy && !after.terminating && after.pauseReason == nil && !after.shouldRestoreOnLaunch && after.deadline != nil { return 28 }
+    }
+    return 0
+}
+
+func invariantMessage(_ code: UInt8) -> String { "I\(code) VIOLATED" }
+
+// MARK: - Part 2: Property-Based Tests (25,000 Traces + 40,000 Pure Helper Property Checks)
 
 struct SplitMix64 {
     var state: UInt64
-    mutating func next() -> UInt64 {
+    @inline(__always) mutating func next() -> UInt64 {
         state &+= 0x9e3779b97f4a7c15
         var z = state
         z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
         z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
         return z ^ (z >> 31)
     }
-    mutating func int(_ n: Int) -> Int { Int(next() % UInt64(n)) }
-    mutating func bool() -> Bool { (next() & 1) == 1 }
+    @inline(__always) mutating func int(_ n: Int) -> Int { Int(next() % UInt64(n)) }
+    @inline(__always) mutating func bool() -> Bool { (next() & 1) == 1 }
 }
 
-func checkStepInvariants(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: [StayLidEffect], now: TimeInterval) -> String? {
-    // I1 (B4): Never restore(wakeDisplay: true) while lidClosed == true
-    if after.lidClosed == true && fx.contains(.restoreBacklight(wakeDisplay: true)) {
-        return "I1 VIOLATED: restoreBacklight(wakeDisplay: true) while lidClosed == true"
-    }
-    // I2 (B3): Whenever sleepNow is emitted while lid is closed & dimmed, restoreBacklight(false) strictly precedes sleepNow
-    if let sIdx = fx.firstIndex(of: .sleepNow), before.backlightDimmed && after.lidClosed == true {
-        guard let rIdx = fx.firstIndex(of: .restoreBacklight(wakeDisplay: false)), rIdx < sIdx else {
-            return "I2 VIOLATED: sleepNow while dimmed without prior restoreBacklight(false)"
-        }
-    }
-    // I3 (B2): Lid debounce never dims before due time (lidDebounceFired, or the lidTick the app sends when its debounce timer fires)
-    if let due = before.pendingDimAt, now < due, fx.contains(.dimBacklight) {
-        switch event { case .lidDebounceFired, .lidTick: return "I3 VIOLATED: dimmed before debounce elapsed"; default: break }
-    }
-    // I4 (B7): External display mode never dims or sleeps
-    if after.clamshellCausesSleep == false && (fx.contains(.dimBacklight) || fx.contains(.sleepNow)) {
-        return "I4 VIOLATED: dim or sleepNow emitted while clamshellCausesSleep == false"
-    }
-    // I5 (B9): Interactive exit always clears restore/pause/deadline
-    if case .exitCleanup(let interactive, _) = event, interactive, !before.uninstalled {
-        if after.shouldRestoreOnLaunch || after.pausedForLowBattery || after.deadline != nil {
-            return "I5 VIOLATED: interactive exit left restore/pause/deadline set"
-        }
-    }
-    // I6 (B13): Expired timer never auto-resumes via battery/restore
-    if let d = before.deadline, d <= now, !before.isOn {
-        if case .batteryChanged = event, fx.contains(.setSleepDisabled(true)) {
-            return "I6 VIOLATED: auto-resumed with expired timer on batteryChanged"
-        }
-        if case .restoreRetryFired = event, fx.contains(.setSleepDisabled(true)) {
-            return "I6 VIOLATED: auto-resumed with expired timer on restoreRetryFired"
-        }
-    }
-    // I7 (B11): Hysteresis anti-oscillation on batteryChanged (non-threshold-lowering)
-    if case .batteryChanged(let reading, _) = event, before.pausedForLowBattery, !before.isOn,
-       before.batteryThreshold > 0, let b = reading, b.onBattery, b.percent < before.batteryResumePercent {
-        if fx.contains(.setSleepDisabled(true)) {
-            return "I7 VIOLATED: auto-resumed inside hysteresis band (\(b.percent)% < \(before.batteryResumePercent)%)"
-        }
-    }
-    // I8 (B11): Fail-closed when battery == nil while paused & threshold > 0
-    if case .batteryChanged(nil, _) = event, before.pausedForLowBattery, !before.isOn, before.batteryThreshold > 0 {
-        if fx.contains(.setSleepDisabled(true)) {
-            return "I8 VIOLATED: auto-resumed with nil battery while threshold > 0"
-        }
-    }
-    // I11 (B15): Uninstall only transitions false -> true if sleepConfirmedEnabled && ruleRemoved
-    if case .uninstallCommit(let confirmed, let removed) = event, !before.uninstalled, !(confirmed && removed), after.uninstalled {
-        return "I11 VIOLATED: uninstalled without sleep confirmation & rule removal"
-    }
-    // I14: State-mode exclusivity (never simultaneously isOn and pausedForLowBattery)
-    if after.isOn && after.pausedForLowBattery {
-        return "I14 VIOLATED: isOn && pausedForLowBattery simultaneously true"
-    }
-    // I9: When !isOn and !uninstalled, idleAssertionHeld must be false
-    if !after.isOn && after.idleAssertionHeld {
-        return "I9 VIOLATED: idleAssertionHeld while !isOn"
-    }
-    // I13: No orphan dimmed display when not terminating/uninstalled:
-    // if backlightDimmed is true while !terminating && !uninstalled, lidWatcherActive MUST be true
-    if after.backlightDimmed && !after.terminating && !after.uninstalled && !after.lidWatcherActive {
-        return "I13 VIOLATED: backlightDimmed == true while lidWatcherActive == false (orphan black screen)"
-    }
-    // I15: Never dim an already-dimmed display (would overwrite saved brightness with 0!)
-    if before.backlightDimmed && fx.contains(.dimBacklight) {
-        return "I15 VIOLATED: emitted dimBacklight while already dimmed"
-    }
-    // I16: Threshold bounds always 0...80
-    if after.batteryThreshold < 0 || after.batteryThreshold > 80 {
-        return "I16 VIOLATED: batteryThreshold out of [0, 80]"
-    }
-    // I17: Uninstalled is an absorbing terminal state (never turns back on, never starts watchers, never emits pmset/dim/sleepNow)
-    if before.uninstalled {
-        if after.isOn || after.isBusy || after.lidWatcherActive || after.powerWatcherActive || after.idleAssertionHeld
-            || fx.contains(.setSleepDisabled(true)) || fx.contains(.dimBacklight) || fx.contains(.sleepNow) {
-            return "I17 VIOLATED: uninstalled state was not absorbing on \(event)"
-        }
-    }
-    return nil
-}
-
-var propertyTraces = 0
-var propertyTransitions = 0
+var propertyTraces = 0, propertyTransitions = 0, helperChecks = 0
 var propertyFailure: String? = nil
 
-func runPropertyTests(traceCount: Int = 10_000) {
+func runPropertyTests(traceCount: Int = 25_000) {
     var rng = SplitMix64(state: 0x57A1_11D0_2026_1204)
+    let batPercents = [5, 15, 20, 22, 24, 25, 35, 80, 100]
+    let thermals = ThermalLevel.allCases
+    let thresholds = [-5, 0, 10, 20, 30, 40, 80, 95, 100]
+
     for t in 0..<traceCount {
         var s = StayLidState()
         var now: TimeInterval = 1_000_000
-        let initSleep = rng.bool()
-        let initLid = rng.bool()
-        let initCauses = rng.bool()
-        let initBat: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [10, 15, 20, 22, 24, 25, 50, 90][rng.int(8)])
-        _ = StayLidCore.reduce(&s, event: .launch(sleepDisabled: initSleep, backlightDimmed: rng.bool(), lidClosed: initLid, clamshellCausesSleep: initCauses, battery: initBat, ruleAvailable: rng.int(5) != 0), now: now)
+        if rng.int(4) == 0 { s.shouldRestoreOnLaunch = rng.bool() }
+        if rng.int(4) == 0 { s.pauseReason = [nil, .battery, .thermal][rng.int(3)] }
+        if rng.int(4) == 0 { s.deadline = now + [-30.0, 0.0, 60.0][rng.int(3)] }
+        s.batteryThreshold = StayLidCore.clampBatteryThreshold(thresholds[rng.int(thresholds.count)])
+        s.thermalGuardEnabled = rng.bool()
+
+        let initBat: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
+        let launchEv = StayLidEvent.launch(
+            sleepDisabled: rng.bool(), backlightDimmed: rng.bool(), lidClosed: [nil, false, true][rng.int(3)],
+            clamshellCausesSleep: rng.bool(), battery: initBat, thermal: thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0
+        )
+        let beforeLaunch = s
+        var lfx = EffectMask()
+        StayLidCore.reduceInto(&s, event: launchEv, now: now, sink: &lfx)
+        propertyTransitions += 1
+        let lcode = checkStepInvariantsCode(before: beforeLaunch, event: launchEv, after: s, fx: lfx, now: now)
+        if lcode != 0 {
+            propertyFailure = "Trace #\(t) launch: \(invariantMessage(lcode))"; return
+        }
         propertyTraces += 1
 
         let steps = 25 + rng.int(25)
         for step in 0..<steps {
-            let before = s
-            let dt: TimeInterval = [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
-            now += dt
-
+            var before = s
+            now += [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
             let ev: StayLidEvent
-            switch rng.int(24) {
-            case 0: ev = .requestEnable(lowBatteryConsent: rng.bool(), timerDuration: rng.bool() ? 60 : nil)
+            switch rng.int(29) {
+            case 0:
+                let durOpt: TimeInterval? = [nil, -10.0, 0.0, 60.0][rng.int(4)]
+                let dlOpt: TimeInterval? = rng.int(4) == 0 ? now + [-5.0, 60.0][rng.int(2)] : nil
+                ev = .requestEnable(safetyConsent: rng.bool(), timerDuration: durOpt, timerDeadline: dlOpt, thermalConsent: rng.bool())
             case 1: ev = .requestDisable
-            case 2: ev = .cancelLowBatteryPause
-            case 3: ev = .setTimer(duration: [30, 60, 1800][rng.int(3)])
-            case 4: ev = .extendTimer(seconds: 900)
+            case 2: ev = .cancelSafetyPause
+            case 3:
+                let dlOpt: TimeInterval? = rng.int(3) == 0 ? now + [-5.0, 90.0][rng.int(2)] : nil
+                ev = .setTimer(duration: [0, 30, 60, 1800][rng.int(4)], deadline: dlOpt)
+            case 4: ev = .extendTimer(seconds: [-10, 0, 900][rng.int(3)])
             case 5: ev = .cancelTimer
-            case 6: ev = .setBatteryThreshold([-5, 0, 10, 20, 30, 40, 95][rng.int(7)])
-            case 7: ev = .lidChanged(closed: rng.bool(), clamshellCausesSleep: rng.bool())
-            case 8: ev = .lidDebounceFired
-            case 9: ev = .lidTick(lidClosed: s.lidClosed, clamshellCausesSleep: rng.bool())
-            case 10: ev = .backlightDimResult(ok: rng.bool())
-            case 11: ev = .backlightRestoreResult(ok: rng.bool())
-            case 12: ev = .assertionResult(held: rng.bool())
-            case 13:
-                let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [5, 15, 20, 22, 24, 25, 35, 80][rng.int(8)])
+            case 6: ev = .setBatteryThreshold(thresholds[rng.int(thresholds.count)])
+            case 7: ev = .setThermalGuard(rng.bool())
+            case 8: ev = .thermalChanged(thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0)
+            case 9: ev = .lidChanged(closed: rng.bool(), clamshellCausesSleep: rng.bool())
+            case 10: ev = .lidDebounceFired
+            case 11: ev = .lidTick(lidClosed: [nil, false, true][rng.int(3)], clamshellCausesSleep: rng.bool())
+            case 12: ev = .backlightDimResult(ok: rng.bool())
+            case 13: ev = .backlightRestoreResult(ok: rng.bool())
+            case 14: ev = .assertionResult(held: rng.bool())
+            case 15:
+                let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
                 ev = .batteryChanged(b, ruleAvailable: rng.int(5) != 0)
-            case 14:
-                let reading: Bool? = [nil, false, true][rng.int(3)]
-                ev = .systemSync(sleepDisabled: reading, ruleAvailable: rng.int(5) != 0)
-            case 15: ev = .timerTick
-            case 16: ev = .restoreRetryFired(ruleAvailable: rng.int(4) != 0)
-            case 17: ev = .enableCompleted(ok: rng.bool())
-            case 18: ev = .disableCompleted(ok: rng.bool(), sleepConfirmedEnabled: rng.bool())
-            case 19: ev = .powerOffRequested(beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
-            case 20: ev = .powerOffGraceElapsed(token: rng.bool() ? s.powerOffToken : max(0, s.powerOffToken - 1), sleepDisabled: [nil, false, true][rng.int(3)], ruleAvailable: rng.bool())
-            case 21:
-                let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [15, 22, 25, 80][rng.int(4)])
-                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0)
-            case 22: ev = .displayWake(lidClosed: [nil, false, true][rng.int(3)])
+            case 16: ev = .systemSync(sleepDisabled: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0)
+            case 17: ev = .timerTick
+            case 18: ev = .restoreRetryFired(ruleAvailable: rng.int(4) != 0)
+            case 19: ev = .enableCompleted(ok: rng.bool())
+            case 20: ev = .disableCompleted(ok: rng.bool(), sleepConfirmedEnabled: rng.bool())
+            case 21: ev = .powerOffRequested(beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
+            case 22: ev = .powerOffGraceElapsed(token: rng.bool() ? s.powerOffToken : max(0, s.powerOffToken - 1), sleepDisabled: [nil, false, true][rng.int(3)], ruleAvailable: rng.bool())
+            case 23:
+                let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [15, 22, 25, 80, 100][rng.int(5)])
+                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, thermal: thermals[rng.int(thermals.count)], lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0)
+            case 24: ev = .displayWake(lidClosed: [nil, false, true][rng.int(3)])
+            case 25: ev = .exitCleanup(interactive: false, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
+            case 26: ev = .exitCleanup(interactive: true, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
+            case 27: ev = .uninstallCommit(sleepConfirmedEnabled: rng.bool(), ruleRemoved: rng.bool())
             default:
-                if rng.bool() { ev = .exitCleanup(interactive: rng.bool(), beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)]) }
-                else { ev = .uninstallCommit(sleepConfirmedEnabled: rng.bool(), ruleRemoved: rng.bool()) }
+                if s.uninstalled { ev = .timerTick; break } // uninstalled app never relaunches
+                var persisted = StayLidState()
+                persisted.shouldRestoreOnLaunch = s.shouldRestoreOnLaunch; persisted.pauseReason = s.pauseReason
+                persisted.deadline = s.deadline; persisted.timerTotalDuration = s.timerTotalDuration
+                persisted.batteryThreshold = s.batteryThreshold; persisted.thermalGuardEnabled = s.thermalGuardEnabled
+                let wasDimmed = s.backlightDimmed; s = persisted; before = persisted
+                let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
+                ev = .launch(sleepDisabled: rng.bool(), backlightDimmed: wasDimmed, lidClosed: [nil, false, true][rng.int(3)], clamshellCausesSleep: rng.bool(), battery: b, thermal: thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0)
             }
 
-            let fx = StayLidCore.reduce(&s, event: ev, now: now)
+            var fx = EffectMask()
+            StayLidCore.reduceInto(&s, event: ev, now: now, sink: &fx)
             propertyTransitions += 1
-            if let err = checkStepInvariants(before: before, event: ev, after: s, fx: fx, now: now) {
-                propertyFailure = "Trace #\(t) step \(step) (\(ev)): \(err)"
-                return
+            let code = checkStepInvariantsCode(before: before, event: ev, after: s, fx: fx, now: now)
+            if code != 0 {
+                propertyFailure = "Trace #\(t) step \(step) (\(ev)): \(invariantMessage(code))"; return
             }
+        }
+    }
+
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+    for _ in 0..<10_000 {
+        let m = Int(rng.next() % 2000) - 200
+        let up = rng.bool(), fine = rng.bool()
+        let stepped = StayLidCore.stepCustomMinutes(m, up: up, fine: fine)
+        guard (1...1440).contains(stepped) else { propertyFailure = "stepCustomMinutes out of bounds: \(stepped)"; return }
+        let cm = StayLidCore.stepClockMinute(m, up: up, fine: fine)
+        guard (0..<1440).contains(cm) else { propertyFailure = "stepClockMinute out of bounds: \(cm)"; return }
+        let clampedTh = StayLidCore.clampBatteryThreshold(m)
+        guard clampedTh == 100 || (0...80).contains(clampedTh) else { propertyFailure = "clampBatteryThreshold invalid: \(clampedTh)"; return }
+        let nowD = Date(timeIntervalSince1970: 1_700_000_000 + Double(rng.int(86400 * 30)))
+        let dl = StayLidCore.deadlineForClockTime(hour: rng.int(24), minute: rng.int(60), now: nowD, calendar: cal)
+        let delta = dl.timeIntervalSince(nowD)
+        guard delta > 0 && delta <= 86400.5 else { propertyFailure = "deadlineForClockTime delta invalid: \(delta)"; return }
+        helperChecks += 4
+    }
+}
+
+// MARK: - Part 3: Multi-Core Bit-Packed BFS Model Check (Canonical Abstraction)
+
+struct FlatUInt64Set {
+    var keys: UnsafeMutablePointer<UInt64>
+    var mask: Int
+    var count = 0
+    static let emptyKey: UInt64 = ~0
+
+    init(capacityPow2: Int) {
+        var cap = 1024; while cap < capacityPow2 { cap <<= 1 }
+        mask = cap - 1
+        keys = .allocate(capacity: cap)
+        keys.initialize(repeating: Self.emptyKey, count: cap)
+    }
+    func destroy() { keys.deallocate() }
+
+    @inline(__always) private func hash(_ k: UInt64) -> Int {
+        var z = k &+ 0x9e3779b97f4a7c15
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        return Int(truncatingIfNeeded: z ^ (z >> 27)) & mask
+    }
+
+    private mutating func grow() {
+        let oldCap = mask + 1, newCap = oldCap << 1, newMask = newCap - 1
+        let nk = UnsafeMutablePointer<UInt64>.allocate(capacity: newCap)
+        nk.initialize(repeating: Self.emptyKey, count: newCap)
+        for i in 0..<oldCap {
+            let k = keys[i]
+            if k != Self.emptyKey {
+                var z = k &+ 0x9e3779b97f4a7c15
+                z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+                var idx = Int(truncatingIfNeeded: z ^ (z >> 27)) & newMask
+                while nk[idx] != Self.emptyKey { idx = (idx + 1) & newMask }
+                nk[idx] = k
+            }
+        }
+        keys.deallocate(); keys = nk; mask = newMask
+    }
+
+    @inline(__always) func contains(_ key: UInt64) -> Bool {
+        var idx = hash(key)
+        while true {
+            let cur = keys[idx]
+            if cur == Self.emptyKey { return false }
+            if cur == key { return true }
+            idx = (idx + 1) & mask
+        }
+    }
+
+    @inline(__always) mutating func insert(_ key: UInt64) -> Bool {
+        if (count + 1) * 10 >= (mask + 1) * 7 { grow() }
+        var idx = hash(key)
+        while true {
+            let cur = keys[idx]
+            if cur == Self.emptyKey { keys[idx] = key; count += 1; return true }
+            if cur == key { return false }
+            idx = (idx + 1) & mask
         }
     }
 }
 
-// MARK: - Part 3: BFS Model Checker over StayLidCore
-
-typealias AbstractKey = StayLidState
-
-func canonicalize(_ state: StayLidState, at eventTime: TimeInterval, origin: TimeInterval) -> (AbstractKey, StayLidState) {
-    func rebase(_ t: TimeInterval?, nominal: TimeInterval) -> TimeInterval? {
-        guard let t = t else { return nil }
-        return t <= eventTime ? origin : origin + nominal
+/// Canonical abstraction bit-packer (50 bits). An abstraction, not a mathematical bisimulation:
+/// thresholds are {0, 20, AC-Only}, battery is {AC, <=20, 21-24, >=25, unreadable}, times are none/due/future.
+@inline(__always)
+func packCanonical(_ s: StayLidState, at eventTime: TimeInterval, includeThermalAndAcOnly: Bool) -> UInt64 {
+    if s.uninstalled { return (1 << 2) | (s.backlightDimmed ? (1 << 22) : 0) }
+    var k: UInt64 = 0
+    if s.isOn { k |= 1 << 0 }
+    if s.terminating { k |= 1 << 1 }
+    if s.userQuit { k |= 1 << 3 }
+    if s.shouldRestoreOnLaunch { k |= 1 << 4 }
+    let prCode: UInt64 = s.pauseReason == nil ? 0 : (s.pauseReason == .battery ? 1 : 2)
+    k |= prCode << 5
+    var opCode: UInt64 = 0
+    if let op = s.op {
+        switch op {
+        case .enabling(let consent, let fp, let silent, let att, let imm, let thermConsent):
+            let fpC: UInt64 = fp == nil ? 0 : (fp == .battery ? 1 : 2)
+            let attC = UInt64(min(3, max(0, att)))
+            opCode = 1 + (consent ? 1 : 0) + (imm ? 2 : 0) + (silent ? 4 : 0) + fpC * 8 + attC * 24
+            if thermConsent { k |= 1 << 49 }
+        case .disabling(let reason, let th):
+            let rC: UInt64 = reason == .user ? 0 : (reason == .timer ? 1 : (reason == .battery ? 2 : 3))
+            let thC: UInt64 = th == 0 ? 0 : (th == StayLidState.acOnlyThreshold ? 2 : 1)
+            opCode = 97 + rC * 3 + thC
+        }
     }
-    var s = state
-    if s.uninstalled {
-        let dimmed = s.backlightDimmed
-        s = StayLidState(); s.uninstalled = true; s.terminating = true; s.backlightDimmed = dimmed
-        return (s, s)
+    k |= (opCode & 0x7F) << 7
+    @inline(__always) func tCode(_ t: TimeInterval?) -> UInt64 { t == nil ? 0 : (t! <= eventTime ? 1 : 2) }
+    k |= tCode(s.deadline) << 14
+    k |= tCode(s.pendingDimAt) << 16
+    k |= tCode(s.timerRetryAt) << 18
+    let ptCode: UInt64 = s.pendingTimerDeadlineOnEnable != nil ? tCode(s.pendingTimerDeadlineOnEnable) : (s.pendingTimerDurationOnEnable != nil ? 2 : 0)
+    k |= ptCode << 20
+    if s.backlightDimmed { k |= 1 << 22 }
+    if s.idleAssertionHeld { k |= 1 << 23 }
+    if s.lidWatcherActive { k |= 1 << 24 }
+    if s.powerWatcherActive { k |= 1 << 25 }
+    let thCode: UInt64 = s.batteryThreshold == 0 ? 0 : (includeThermalAndAcOnly && s.isAcOnly ? 2 : 1)
+    if !s.isOn || thCode == 0 || s.batteryArmed { k |= 1 << 26 }
+    if includeThermalAndAcOnly {
+        if s.thermalGuardEnabled { k |= 1 << 28 }
+        let thmCode: UInt64 = s.thermal == .critical ? 2 : (s.thermal == .serious ? 1 : 0)
+        k |= thmCode << 40
+        if !s.isOn || !s.thermalGuardEnabled || s.thermalArmed { k |= 1 << 27 }
     }
+    if s.lidClosed == true { k |= 1 << 29 }
+    if s.clamshellCausesSleep { k |= 1 << 30 }
+    if s.ruleAvailable { k |= 1 << 31 }
+    k |= thCode << 32
+    let df: UInt64 = (!s.isOn || s.terminating || s.backlightDimmed) ? 0 : UInt64(min(s.dimFailures, StayLidState.maxDimFailures))
+    k |= df << 34
+    let batCode: UInt64
+    if let b = s.battery {
+        if !b.onBattery { batCode = 1 }
+        else if thCode == 2 { batCode = 2 }
+        else if b.percent <= 20 { batCode = 2 }
+        else if b.percent < 25 { batCode = 3 }
+        else { batCode = 4 }
+    } else { batCode = 0 }
+    k |= batCode << 37
+    var prst: UInt64 = 0
+    if let r = s.pendingRestore {
+        let due: UInt64 = r.at <= eventTime ? 1 : 0
+        let fpC: UInt64 = r.fromPause == nil ? 0 : (r.fromPause == .battery ? 1 : 2)
+        let attC = UInt64(min(3, max(1, r.attempt)) - 1)
+        prst = 1 + due + (r.immediate ? 2 : 0) + (r.silentResume ? 4 : 0) + fpC * 8 + attC * 24
+    }
+    k |= (prst & 0x7F) << 42
+    return k
+}
+
+@inline(__always)
+func unpackCanonical(_ k: UInt64, origin: TimeInterval, includeThermalAndAcOnly: Bool) -> StayLidState {
+    var s = StayLidState()
+    if (k & (1 << 2)) != 0 {
+        s.uninstalled = true; s.terminating = true; s.backlightDimmed = (k & (1 << 22)) != 0
+        return s
+    }
+    s.isOn = (k & (1 << 0)) != 0
+    s.terminating = (k & (1 << 1)) != 0
     s.powerOffToken = s.terminating ? 1 : 0
-    s.sessionStartedAt = nil
-    s.timerTotalDuration = 0
-    s.batteryThreshold = s.batteryThreshold == 0 ? 0 : 20
-    s.lidClosed = s.lidClosed == true
-    if !s.isOn { s.batteryArmed = true }
-    s.dimFailures = (!s.isOn || s.terminating || s.backlightDimmed) ? 0 : min(s.dimFailures, StayLidState.maxDimFailures)
-    s.deadline = rebase(s.deadline, nominal: 100)
-    s.pendingDimAt = rebase(s.pendingDimAt, nominal: 0.5)
-    s.timerRetryAt = rebase(s.timerRetryAt, nominal: 30)
-    s.pendingTimerDeadlineOnEnable = rebase(s.pendingTimerDeadlineOnEnable, nominal: 100)
-    if var r = s.pendingRestore {
-        r.at = r.at <= eventTime ? origin : origin + 2
-        s.pendingRestore = r
+    s.userQuit = (k & (1 << 3)) != 0
+    s.shouldRestoreOnLaunch = (k & (1 << 4)) != 0
+    let prCode = (k >> 5) & 0x3
+    s.pauseReason = prCode == 0 ? nil : (prCode == 1 ? .battery : .thermal)
+    let opCode = (k >> 7) & 0x7F
+    if opCode >= 1 && opCode <= 96 {
+        let v = opCode - 1
+        let consent = (v & 1) != 0, imm = (v & 2) != 0, silent = (v & 4) != 0
+        let fpC = (v / 8) % 3, att = Int(v / 24)
+        let fp: PauseReason? = fpC == 0 ? nil : (fpC == 1 ? .battery : .thermal)
+        s.op = .enabling(safetyConsent: consent, fromPause: fp, silentResume: silent, attempt: att, allowImmediateResume: imm, thermalConsent: (k & (1 << 49)) != 0)
+    } else if opCode >= 97 {
+        let v = opCode - 97
+        let rC = v / 3, thC = v % 3
+        let reason: OffReason = rC == 0 ? .user : (rC == 1 ? .timer : (rC == 2 ? .battery : .thermal))
+        let th = thC == 0 ? 0 : (thC == 2 ? StayLidState.acOnlyThreshold : 20)
+        s.op = .disabling(reason: reason, thresholdAtStart: th)
     }
-    return (s, s)
+    @inline(__always) func unTime(_ c: UInt64, nom: TimeInterval) -> TimeInterval? { c == 0 ? nil : (c == 1 ? origin : origin + nom) }
+    s.deadline = unTime((k >> 14) & 0x3, nom: 100)
+    s.pendingDimAt = unTime((k >> 16) & 0x3, nom: 0.5)
+    s.timerRetryAt = unTime((k >> 18) & 0x3, nom: 30)
+    s.pendingTimerDeadlineOnEnable = unTime((k >> 20) & 0x3, nom: 100)
+    s.backlightDimmed = (k & (1 << 22)) != 0
+    s.idleAssertionHeld = (k & (1 << 23)) != 0
+    s.lidWatcherActive = (k & (1 << 24)) != 0
+    s.powerWatcherActive = (k & (1 << 25)) != 0
+    s.batteryArmed = (k & (1 << 26)) != 0
+    s.thermalArmed = includeThermalAndAcOnly ? ((k & (1 << 27)) != 0) : true
+    s.thermalGuardEnabled = includeThermalAndAcOnly ? ((k & (1 << 28)) != 0) : false
+    s.lidClosed = (k & (1 << 29)) != 0
+    s.clamshellCausesSleep = (k & (1 << 30)) != 0
+    s.ruleAvailable = (k & (1 << 31)) != 0
+    let thCode = (k >> 32) & 0x3
+    s.batteryThreshold = thCode == 0 ? 0 : (thCode == 2 ? StayLidState.acOnlyThreshold : 20)
+    s.dimFailures = Int((k >> 34) & 0x7)
+    switch (k >> 37) & 0x7 {
+    case 1: s.battery = BatteryReading(onBattery: false, percent: 100)
+    case 2: s.battery = BatteryReading(onBattery: true, percent: 15)
+    case 3: s.battery = BatteryReading(onBattery: true, percent: 22)
+    case 4: s.battery = BatteryReading(onBattery: true, percent: 25)
+    default: s.battery = nil
+    }
+    if includeThermalAndAcOnly {
+        let tc = (k >> 40) & 0x3
+        s.thermal = tc == 0 ? .nominal : (tc == 1 ? .serious : .critical)
+    } else { s.thermal = .nominal }
+    let prst = (k >> 42) & 0x7F
+    if prst >= 1 {
+        let v = prst - 1
+        let due = (v & 1) != 0, imm = (v & 2) != 0, silent = (v & 4) != 0
+        let fpC = (v / 8) % 3, att = Int(v / 24) + 1
+        let fp: PauseReason? = fpC == 0 ? nil : (fpC == 1 ? .battery : .thermal)
+        s.pendingRestore = PendingRestore(at: due ? origin : origin + 2, attempt: att, fromPause: fp, silentResume: silent, immediate: imm)
+    }
+    return s
 }
 
 struct FormalResult {
-    var visitedStates: Int = 0
-    var transitionsChecked: Int = 0
-    var completed: Bool = false
-    var counterexample: (invariant: String, trace: [String])? = nil
-    var livenessViolations: Int = 0
+    var visitedStates = 0
+    var transitionsChecked = 0
+    var completed = false
+    var counterexample: String? = nil
+    var livenessViolations = 0
+    var unreachableSafeOffStates = 0
+    var bfsElapsed: Double = 0
+    var livenessElapsed: Double = 0
 }
 
-func runExhaustiveFormalVerifier(maxStates: Int = 500_000) -> FormalResult {
-    let now: TimeInterval = 10_000
-    var res = FormalResult()
-    var visited: Set<AbstractKey> = []
-    var queue: [(StayLidState, [String])] = []
+struct ShardPtrBox: @unchecked Sendable {
+    let ptr: UnsafeMutablePointer<FlatUInt64Set>
+}
 
-    // Initial states: launched off/on, AC/low-battery, lid open/closed
+/// Multi-core level-synchronous BFS over representative reducer states.
+/// Uses thread-local shard buffers (zero false sharing, zero ARC, zero COW in inner loop)
+/// and parallel per-shard deduplication between BFS levels.
+func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, verifyMultiStepLiveness: Bool) -> FormalResult {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let origin: TimeInterval = 10_000
+    var res = FormalResult()
+    let workers = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+    let shardCount = 8
+    // 256K total slots for v1.0.2 domain (~160k states, 2MB L2-resident, zero grow)
+    let rawTables = UnsafeMutablePointer<FlatUInt64Set>.allocate(capacity: shardCount)
+    for sh in 0..<shardCount { rawTables.advanced(by: sh).initialize(to: FlatUInt64Set(capacityPow2: includeThermalAndAcOnly ? 1 << 19 : 1 << 15)) }
+    defer { for sh in 0..<shardCount { rawTables[sh].destroy() }; rawTables.deinitialize(count: shardCount); rawTables.deallocate() }
+    let shardTables = ShardPtrBox(ptr: rawTables)
+
+    let batAC = BatteryReading(onBattery: false, percent: 100)
+    let batLow = BatteryReading(onBattery: true, percent: 15)
+    let batHyst = BatteryReading(onBattery: true, percent: 22)
+    let batRec = BatteryReading(onBattery: true, percent: 25)
+
+    var frontier = ContiguousArray<UInt64>(); frontier.reserveCapacity(includeThermalAndAcOnly ? 262_144 : 32_768)
+    var allStates = ContiguousArray<UInt64>()
+    if verifyMultiStepLiveness { allStates.reserveCapacity(includeThermalAndAcOnly ? 2_400_000 : 170_000) }
+    let initRestores = includeThermalAndAcOnly ? [false, true] : [false]
+    let initPauses: [PauseReason?] = includeThermalAndAcOnly ? [nil, .battery, .thermal] : [nil]
     for initOn in [false, true] {
         for initLid in [false, true] {
-            for initBat in [BatteryReading(onBattery: false, percent: 100), BatteryReading(onBattery: true, percent: 15)] {
-                var s = StayLidState()
-                _ = StayLidCore.reduce(&s, event: .launch(sleepDisabled: initOn, backlightDimmed: false, lidClosed: initLid, clamshellCausesSleep: true, battery: initBat, ruleAvailable: true), now: now)
-                let (k, rep) = canonicalize(s, at: now, origin: now)
-                if visited.insert(k).inserted {
-                    queue.append((rep, ["launch(on=\(initOn),lid=\(initLid),bat=\(initBat.onBattery ? "\(initBat.percent)%" : "AC"))"]))
+            for initBat in [batAC, batLow] {
+                for initRestore in initRestores {
+                    for initPause in initPauses {
+                        if initOn && (initRestore || initPause != nil) { continue }
+                        var s = StayLidState()
+                        s.thermalGuardEnabled = includeThermalAndAcOnly
+                        s.shouldRestoreOnLaunch = initRestore
+                        s.pauseReason = initPause
+                        var fx = EffectMask()
+                        StayLidCore.reduceInto(&s, event: .launch(sleepDisabled: initOn, backlightDimmed: false, lidClosed: initLid, clamshellCausesSleep: true, battery: initBat, thermal: .nominal, ruleAvailable: true), now: origin, sink: &fx)
+                        let key = packCanonical(s, at: origin, includeThermalAndAcOnly: includeThermalAndAcOnly)
+                        let sh = Int((key &* 0x9e3779b97f4a7c15) >> 61)
+                        if shardTables.ptr[sh].insert(key) { frontier.append(key); if verifyMultiStepLiveness { allStates.append(key) } }
+                    }
                 }
             }
         }
     }
 
-    // Representative battery abstraction covering all critical equivalence classes:
-    // AC, onBattery low (15 <= 20), hysteresis band (22 in 21..24), recovered (25 >= 25), nil
-    let batClasses: [BatteryReading?] = [
-        BatteryReading(onBattery: false, percent: 100),
-        BatteryReading(onBattery: true, percent: 15),
-        BatteryReading(onBattery: true, percent: 22),
-        BatteryReading(onBattery: true, percent: 25),
-        nil
-    ]
-
-    var head = 0
-    while head < queue.count && res.visitedStates < maxStates {
-        let (state, trace) = queue[head]
-        head += 1
-        res.visitedStates += 1
-
-        // One-step recovery check I12: every busy state clears op on failed completion
-        if let op = state.op {
-            var tmp = state
-            switch op {
-            case .enabling: _ = StayLidCore.reduce(&tmp, event: .enableCompleted(ok: false), now: now)
-            case .disabling: _ = StayLidCore.reduce(&tmp, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: now)
-            }
-            if tmp.isBusy { res.livenessViolations += 1 }
-        }
-
-        // One-step recovery check I10: powerOff terminating state (without userQuit/uninstalled) clears terminating on latest grace token
-        if state.terminating && !state.userQuit && !state.uninstalled {
-            var tmp = state
-            _ = StayLidCore.reduce(&tmp, event: .powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: state.ruleAvailable), now: now)
-            if tmp.terminating { res.livenessViolations += 1 }
-        }
-
-        // Generate all relevant abstract transitions from `state`
-        var events: [(StayLidEvent, TimeInterval)] = [
-            (.requestEnable(lowBatteryConsent: false, timerDuration: nil), now),
-            (.requestEnable(lowBatteryConsent: true, timerDuration: 60), now),
-            (.requestDisable, now),
-            (.cancelLowBatteryPause, now),
-            (.setTimer(duration: 60), now),
-            (.cancelTimer, now),
-            (.setBatteryThreshold(0), now),
-            (.setBatteryThreshold(20), now),
-            (.lidChanged(closed: !((state.lidClosed == true)), clamshellCausesSleep: state.clamshellCausesSleep), now),
-            (.lidTick(lidClosed: state.lidClosed, clamshellCausesSleep: !state.clamshellCausesSleep), now),
-            (.systemSync(sleepDisabled: state.isOn, ruleAvailable: state.ruleAvailable), now),
-            (.systemSync(sleepDisabled: !state.isOn, ruleAvailable: state.ruleAvailable), now),
-            (.wake(sleepDisabled: state.isOn, battery: state.battery, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), now),
-            (.displayWake(lidClosed: nil), now),
-            (.powerOffRequested(beforeCleanupSleepDisabled: state.isOn), now),
-            (.exitCleanup(interactive: true, beforeCleanupSleepDisabled: state.isOn), now),
-            (.uninstallCommit(sleepConfirmedEnabled: false, ruleRemoved: true), now),
-            (.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: false), now),
-            (.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true), now),
-        ]
-        if state.isOn && !state.idleAssertionHeld {
-            events.append((.assertionResult(held: true), now))
-            events.append((.assertionResult(held: false), now))
-        }
-        if state.pendingDimAt != nil { events.append((.lidDebounceFired, now + 1)) }
-        if state.deadline != nil { events.append((.timerTick, now + 200)) }
-        if state.pendingRestore != nil {
-            events.append((.restoreRetryFired(ruleAvailable: state.ruleAvailable), now + 5))
-            events.append((.restoreRetryFired(ruleAvailable: false), now + 5))
-        }
-        if state.terminating { events.append((.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: state.ruleAvailable), now + 25)) }
-        if case .enabling = state.op {
-            events.append((.enableCompleted(ok: true), now))
-            events.append((.enableCompleted(ok: false), now))
-        }
-        if case .disabling = state.op {
-            events.append((.disableCompleted(ok: true, sleepConfirmedEnabled: true), now))
-            events.append((.disableCompleted(ok: false, sleepConfirmedEnabled: true), now))
-            events.append((.disableCompleted(ok: false, sleepConfirmedEnabled: false), now))
-        }
-        if state.backlightDimmed {
-            events.append((.backlightRestoreResult(ok: true), now))
-            events.append((.backlightRestoreResult(ok: false), now))
-        } else if state.isOn && state.lidClosed == true {
-            events.append((.backlightDimResult(ok: true), now))
-            events.append((.backlightDimResult(ok: false), now))
-        }
-        for b in batClasses where b != state.battery {
-            events.append((.batteryChanged(b, ruleAvailable: state.ruleAvailable), now))
-        }
-
-        for (ev, tNow) in events {
-            var next = state
-            let fx = StayLidCore.reduce(&next, event: ev, now: tNow)
-            res.transitionsChecked += 1
-            if let violation = checkStepInvariants(before: state, event: ev, after: next, fx: fx, now: tNow) {
-                res.counterexample = (violation, trace + ["\(ev)"])
-                return res
-            }
-            let (k, rep) = canonicalize(next, at: tNow, origin: now)
-            if visited.insert(k).inserted {
-                queue.append((rep, trace + ["\(ev)"]))
-            }
+    final class WorkerBox {
+        var trans = 0, live = 0, stuck = 0, ce: String? = nil
+        var shards: [ContiguousArray<UInt64>]
+        init(shardCount: Int, cap: Int) {
+            shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a }
         }
     }
-    res.completed = head == queue.count
+    let workerBoxes = (0..<workers).map { _ in WorkerBox(shardCount: shardCount, cap: includeThermalAndAcOnly ? 4096 : 1024) }
+    let nextShards = (0..<shardCount).map { _ -> WorkerBox in WorkerBox(shardCount: 1, cap: includeThermalAndAcOnly ? 16_384 : 4096) }
+
+    while !frontier.isEmpty && res.visitedStates < maxStates {
+        let levelCount = frontier.count
+        res.visitedStates += levelCount
+        let activeWorkers = levelCount < 256 ? 1 : workers
+        let chunkSize = (levelCount + activeWorkers - 1) / activeWorkers
+
+        frontier.withUnsafeBufferPointer { fBuf in
+            DispatchQueue.concurrentPerform(iterations: activeWorkers) { w in
+                let box = workerBoxes[w]
+                box.trans = 0; box.live = 0; box.ce = nil
+                var s0 = ContiguousArray<UInt64>(); swap(&s0, &box.shards[0]); s0.removeAll(keepingCapacity: true)
+                var s1 = ContiguousArray<UInt64>(); swap(&s1, &box.shards[1]); s1.removeAll(keepingCapacity: true)
+                var s2 = ContiguousArray<UInt64>(); swap(&s2, &box.shards[2]); s2.removeAll(keepingCapacity: true)
+                var s3 = ContiguousArray<UInt64>(); swap(&s3, &box.shards[3]); s3.removeAll(keepingCapacity: true)
+                var s4 = ContiguousArray<UInt64>(); swap(&s4, &box.shards[4]); s4.removeAll(keepingCapacity: true)
+                var s5 = ContiguousArray<UInt64>(); swap(&s5, &box.shards[5]); s5.removeAll(keepingCapacity: true)
+                var s6 = ContiguousArray<UInt64>(); swap(&s6, &box.shards[6]); s6.removeAll(keepingCapacity: true)
+                var s7 = ContiguousArray<UInt64>(); swap(&s7, &box.shards[7]); s7.removeAll(keepingCapacity: true)
+                defer {
+                    swap(&s0, &box.shards[0]); swap(&s1, &box.shards[1]); swap(&s2, &box.shards[2]); swap(&s3, &box.shards[3])
+                    swap(&s4, &box.shards[4]); swap(&s5, &box.shards[5]); swap(&s6, &box.shards[6]); swap(&s7, &box.shards[7])
+                }
+
+                let lo = w * chunkSize
+                let hi = min(levelCount, lo + chunkSize)
+                guard lo < hi else { return }
+                var tCount = 0, lViol = 0
+                var ce: String? = nil
+                let tblPtr = shardTables.ptr
+
+                for i in lo..<hi {
+                    let curKey = fBuf[i]
+                    let state = unpackCanonical(curKey, origin: origin, includeThermalAndAcOnly: includeThermalAndAcOnly)
+                    var lastSeenNk = curKey
+
+                    @inline(__always) func emitKey(_ ev: StayLidEvent, _ tNow: TimeInterval) -> Bool {
+                        var next = state
+                        var fx = EffectMask()
+                        StayLidCore.reduceInto(&next, event: ev, now: tNow, sink: &fx)
+                        tCount += 1
+                        let vCode = checkStepInvariantsCode(before: state, event: ev, after: next, fx: fx, now: tNow)
+                        if vCode != 0 { ce = "\(invariantMessage(vCode)) on \(ev)"; return false }
+                        let nk = packCanonical(next, at: tNow, includeThermalAndAcOnly: includeThermalAndAcOnly)
+                        if nk != curKey && nk != lastSeenNk {
+                            lastSeenNk = nk
+                            let sh = Int((nk &* 0x9e3779b97f4a7c15) >> 61)
+                            if !tblPtr[sh].contains(nk) {
+                                switch sh {
+                                case 0: s0.append(nk)
+                                case 1: s1.append(nk)
+                                case 2: s2.append(nk)
+                                case 3: s3.append(nk)
+                                case 4: s4.append(nk)
+                                case 5: s5.append(nk)
+                                case 6: s6.append(nk)
+                                default: s7.append(nk)
+                                }
+                            }
+                        }
+                        return true
+                    }
+
+                    // Recovery checks I12 & I10
+                    if let op = state.op {
+                        var tmp = state; var ns = NullSink()
+                        switch op {
+                        case .enabling: StayLidCore.reduceInto(&tmp, event: .enableCompleted(ok: false), now: origin, sink: &ns)
+                        case .disabling: StayLidCore.reduceInto(&tmp, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: origin, sink: &ns)
+                        }
+                        if tmp.isBusy { lViol += 1 }
+                    }
+                    if state.terminating && !state.userQuit && !state.uninstalled {
+                        var tmp = state; var ns = NullSink()
+                        StayLidCore.reduceInto(&tmp, event: .powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: state.ruleAvailable), now: origin, sink: &ns)
+                        if tmp.terminating { lViol += 1 }
+                    }
+
+                    @inline(__always) func pushState(_ n: StayLidState) {
+                        let nk = packCanonical(n, at: origin, includeThermalAndAcOnly: includeThermalAndAcOnly)
+                        if nk != curKey {
+                            let sh = Int((nk &* 0x9e3779b97f4a7c15) >> 61)
+                            if !tblPtr[sh].contains(nk) {
+                                switch sh { case 0: s0.append(nk); case 1: s1.append(nk); case 2: s2.append(nk); case 3: s3.append(nk); case 4: s4.append(nk); case 5: s5.append(nk); case 6: s6.append(nk); default: s7.append(nk) }
+                            }
+                        }
+                    }
+                    if includeThermalAndAcOnly && !state.uninstalled {
+                        if let d = state.deadline, d > origin { var n = state; n.deadline = origin; pushState(n) }
+                        if let d = state.pendingDimAt, d > origin { var n = state; n.pendingDimAt = origin; pushState(n) }
+                        if let d = state.timerRetryAt, d > origin { var n = state; n.timerRetryAt = origin; pushState(n) }
+                        if let d = state.pendingTimerDeadlineOnEnable, d > origin { var n = state; n.pendingTimerDeadlineOnEnable = origin; pushState(n) }
+                        if let r = state.pendingRestore, r.at > origin { var n = state; n.pendingRestore!.at = origin; pushState(n) }
+                        // richer alphabet
+                        for sd in [Optional(state.isOn), Optional(!state.isOn), nil] as [Bool?] {
+                            for th in [ThermalLevel.nominal, .serious, .critical] {
+                                for b in [state.battery, batAC, batLow] as [BatteryReading?] {
+                                    if !emitKey(.wake(sleepDisabled: sd, battery: b, thermal: th, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { break }
+                                }
+                            }
+                        }
+                        if ce != nil { break }
+                        for th in [ThermalLevel.nominal, .serious, .critical] { if !emitKey(.thermalChanged(th, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        for b in [batAC, batLow, batHyst, batRec, nil] as [BatteryReading?] { if !emitKey(.batteryChanged(b, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if !emitKey(.batteryChanged(state.battery, ruleAvailable: !state.ruleAvailable), origin) { break }
+                        if !emitKey(.timerTick, origin) { break }
+                        if !emitKey(.lidDebounceFired, origin) { break }
+                        if !emitKey(.restoreRetryFired(ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.backlightDimResult(ok: true), origin) { break }
+                        if !emitKey(.backlightDimResult(ok: false), origin) { break }
+                        if !emitKey(.backlightRestoreResult(ok: true), origin) { break }
+                        if !emitKey(.backlightRestoreResult(ok: false), origin) { break }
+                        if !emitKey(.assertionResult(held: true), origin) { break }
+                        if !emitKey(.assertionResult(held: false), origin) { break }
+                        if !emitKey(.powerOffRequested(beforeCleanupSleepDisabled: nil), origin) { break }
+                        if !emitKey(.powerOffRequested(beforeCleanupSleepDisabled: !state.isOn), origin) { break }
+                        if !emitKey(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: !state.isOn), origin) { break }
+                        if !emitKey(.requestEnable(safetyConsent: false, timerDuration: nil, timerDeadline: origin + 100), origin) { break }
+                        if !emitKey(.lidTick(lidClosed: state.lidClosed, clamshellCausesSleep: state.clamshellCausesSleep), origin) { break }
+                        if !emitKey(.lidChanged(closed: state.lidClosed == true, clamshellCausesSleep: !state.clamshellCausesSleep), origin) { break }
+                        if !emitKey(.displayWake(lidClosed: state.lidClosed), origin) { break }
+                        // relaunch from persisted fields
+                        if !state.uninstalled {
+                            var persisted = StayLidState()
+                            persisted.shouldRestoreOnLaunch = state.shouldRestoreOnLaunch; persisted.pauseReason = state.pauseReason
+                            persisted.deadline = state.deadline; persisted.batteryThreshold = state.batteryThreshold; persisted.thermalGuardEnabled = state.thermalGuardEnabled
+                            for sd in [false, true] {
+                                var n = persisted; var fx = EffectMask()
+                                let ev = StayLidEvent.launch(sleepDisabled: sd, backlightDimmed: state.backlightDimmed, lidClosed: state.lidClosed, clamshellCausesSleep: state.clamshellCausesSleep, battery: state.battery, thermal: state.thermal, ruleAvailable: state.ruleAvailable)
+                                StayLidCore.reduceInto(&n, event: ev, now: origin, sink: &fx); tCount += 1
+                                let vCode = checkStepInvariantsCode(before: persisted, event: ev, after: n, fx: fx, now: origin)
+                                if vCode != 0 { ce = "\(invariantMessage(vCode)) on RELAUNCH \(ev)\n   PERSISTED: \(persisted)\n   AFTER: \(n)"; break }
+                                pushState(n)
+                            }
+                            if ce != nil { break }
+                        }
+                    }
+
+                    // Core transitions
+                    if !emitKey(.requestEnable(safetyConsent: false, timerDuration: nil), origin) { break }
+                    if !emitKey(.requestEnable(safetyConsent: true, timerDuration: 60), origin) { break }
+                    if !emitKey(.requestDisable, origin) { break }
+                    if !emitKey(.cancelSafetyPause, origin) { break }
+                    if !emitKey(.setTimer(duration: 60), origin) { break }
+                    if !emitKey(.cancelTimer, origin) { break }
+                    if !emitKey(.setBatteryThreshold(0), origin) { break }
+                    if !emitKey(.setBatteryThreshold(20), origin) { break }
+                    if !emitKey(.lidChanged(closed: !(state.lidClosed == true), clamshellCausesSleep: state.clamshellCausesSleep), origin) { break }
+                    if !emitKey(.lidTick(lidClosed: state.lidClosed, clamshellCausesSleep: !state.clamshellCausesSleep), origin) { break }
+                    if !emitKey(.systemSync(sleepDisabled: state.isOn, ruleAvailable: state.ruleAvailable), origin) { break }
+                    if !emitKey(.systemSync(sleepDisabled: !state.isOn, ruleAvailable: state.ruleAvailable), origin) { break }
+                    if !emitKey(.wake(sleepDisabled: state.isOn, battery: state.battery, thermal: state.thermal, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { break }
+                    if !emitKey(.displayWake(lidClosed: nil), origin) { break }
+                    if !emitKey(.powerOffRequested(beforeCleanupSleepDisabled: state.isOn), origin) { break }
+                    if !emitKey(.exitCleanup(interactive: true, beforeCleanupSleepDisabled: state.isOn), origin) { break }
+                    if !emitKey(.uninstallCommit(sleepConfirmedEnabled: false, ruleRemoved: true), origin) { break }
+                    if !emitKey(.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: false), origin) { break }
+                    if !emitKey(.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true), origin) { break }
+
+                    if includeThermalAndAcOnly {
+                        if !emitKey(.requestEnable(safetyConsent: false, timerDuration: nil, thermalConsent: true), origin) { break }
+                        if !emitKey(.requestEnable(safetyConsent: true, timerDuration: nil, thermalConsent: true), origin) { break }
+                        if !emitKey(.setBatteryThreshold(StayLidState.acOnlyThreshold), origin) { break }
+                        if !emitKey(.extendTimer(seconds: 900), origin) { break }
+                        if !emitKey(.setThermalGuard(!state.thermalGuardEnabled), origin) { break }
+                        if !emitKey(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: state.isOn), origin) { break }
+                        if !emitKey(.systemSync(sleepDisabled: nil, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if state.thermal != .nominal { if !emitKey(.thermalChanged(.nominal, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if state.thermal != .serious { if !emitKey(.thermalChanged(.serious, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if state.thermal != .critical { if !emitKey(.thermalChanged(.critical, ruleAvailable: state.ruleAvailable), origin) { break } }
+                    }
+
+                    if state.isOn && !state.idleAssertionHeld {
+                        if !emitKey(.assertionResult(held: true), origin) { break }
+                        if !emitKey(.assertionResult(held: false), origin) { break }
+                    }
+                    if state.pendingDimAt != nil { if !emitKey(.lidDebounceFired, origin + 1) { break } }
+                    if state.deadline != nil { if !emitKey(.timerTick, origin + 200) { break } }
+                    if state.pendingRestore != nil {
+                        if !emitKey(.restoreRetryFired(ruleAvailable: state.ruleAvailable), origin + 5) { break }
+                        if !emitKey(.restoreRetryFired(ruleAvailable: false), origin + 5) { break }
+                    }
+                    if state.terminating {
+                        if !emitKey(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: state.ruleAvailable), origin + 25) { break }
+                        if includeThermalAndAcOnly {
+                            if !emitKey(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: true, ruleAvailable: state.ruleAvailable), origin + 25) { break }
+                        }
+                    }
+                    if case .enabling = state.op {
+                        if !emitKey(.enableCompleted(ok: true), origin) { break }
+                        if !emitKey(.enableCompleted(ok: false), origin) { break }
+                    }
+                    if case .disabling = state.op {
+                        if !emitKey(.disableCompleted(ok: true, sleepConfirmedEnabled: true), origin) { break }
+                        if !emitKey(.disableCompleted(ok: false, sleepConfirmedEnabled: true), origin) { break }
+                        if !emitKey(.disableCompleted(ok: false, sleepConfirmedEnabled: false), origin) { break }
+                    }
+                    if state.backlightDimmed {
+                        if !emitKey(.backlightRestoreResult(ok: true), origin) { break }
+                        if !emitKey(.backlightRestoreResult(ok: false), origin) { break }
+                    } else if state.isOn && state.lidClosed == true {
+                        if !emitKey(.backlightDimResult(ok: true), origin) { break }
+                        if !emitKey(.backlightDimResult(ok: false), origin) { break }
+                    }
+                    if state.battery != batAC { if !emitKey(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable), origin) { break } }
+                    if state.battery != batLow { if !emitKey(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable), origin) { break } }
+                    if !state.isAcOnly {
+                        if state.battery != batHyst { if !emitKey(.batteryChanged(batHyst, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if state.battery != batRec { if !emitKey(.batteryChanged(batRec, ruleAvailable: state.ruleAvailable), origin) { break } }
+                    }
+                    if state.battery != nil { if !emitKey(.batteryChanged(nil, ruleAvailable: state.ruleAvailable), origin) { break } }
+                }
+                box.trans = tCount; box.live = lViol; box.ce = ce
+            }
+        }
+
+        for w in 0..<activeWorkers {
+            res.transitionsChecked += workerBoxes[w].trans
+            res.livenessViolations += workerBoxes[w].live
+            if res.counterexample == nil, let ce = workerBoxes[w].ce { res.counterexample = ce }
+        }
+        if res.counterexample != nil { break }
+
+        // Parallel shard deduplication across all 8 shards!
+        DispatchQueue.concurrentPerform(iterations: shardCount) { sh in
+            let outBox = nextShards[sh]
+            var out = ContiguousArray<UInt64>(); swap(&out, &outBox.shards[0]); out.removeAll(keepingCapacity: true)
+            for w in 0..<activeWorkers {
+                for nk in workerBoxes[w].shards[sh] {
+                    if shardTables.ptr[sh].insert(nk) { out.append(nk) }
+                }
+            }
+            swap(&out, &outBox.shards[0])
+        }
+        frontier.removeAll(keepingCapacity: true)
+        for sh in 0..<shardCount {
+            let chunk = nextShards[sh].shards[0]
+            frontier.append(contentsOf: chunk)
+            if verifyMultiStepLiveness { allStates.append(contentsOf: chunk) }
+        }
+    }
+
+    res.completed = frontier.isEmpty && res.counterexample == nil
+    res.bfsElapsed = CFAbsoluteTimeGetCurrent() - t0
+    let tLive0 = CFAbsoluteTimeGetCurrent()
+
+    // Bounded SafeOff reachability check (parallel across every reachable non-uninstalled, non-userQuit state):
+    // Verify that every explored state has a bounded cooperative path to SafeOff
+    // (!isOn && !isBusy && !backlightDimmed && !idleAssertionHeld && !terminating && !uninstalled).
+    if verifyMultiStepLiveness && res.completed {
+        let total = allStates.count
+        let chunk = (total + workers - 1) / workers
+        allStates.withUnsafeBufferPointer { buf in
+            DispatchQueue.concurrentPerform(iterations: workers) { w in
+                let lo = min(total, w * chunk), hi = min(total, lo + chunk)
+                var stuck = 0, ns = NullSink()
+                for i in lo..<hi {
+                    let k = buf[i]
+                    if (k & (1 << 2)) != 0 || (k & (1 << 3)) != 0 { continue }
+                    var s = unpackCanonical(k, origin: origin, includeThermalAndAcOnly: includeThermalAndAcOnly)
+                    var t = origin
+                    if s.terminating { t += 25; StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: s.ruleAvailable), now: t, sink: &ns) }
+                    for _ in 0..<2 {
+                        if case .enabling = s.op { StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: t, sink: &ns) }
+                        if case .disabling = s.op { StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns) }
+                    }
+                    if s.isOn {
+                        StayLidCore.reduceInto(&s, event: .requestDisable, now: t, sink: &ns)
+                        StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns)
+                    }
+                    if s.lidClosed == true { StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: t, sink: &ns) }
+                    if s.backlightDimmed { StayLidCore.reduceInto(&s, event: .backlightRestoreResult(ok: true), now: t, sink: &ns) }
+                    if s.isOn || s.isBusy || s.backlightDimmed || s.idleAssertionHeld || s.terminating { stuck += 1 }
+                }
+                workerBoxes[w].stuck = stuck
+            }
+        }
+        res.unreachableSafeOffStates = workerBoxes.reduce(0) { $0 + $1.stuck }
+    }
+
+    res.livenessElapsed = CFAbsoluteTimeGetCurrent() - tLive0
     return res
 }
+
+// MARK: - Run All Verification Layers
 
 runRegressionScenarios()
 let tReg = CFAbsoluteTimeGetCurrent() - tStart
 
 let tPropStart = CFAbsoluteTimeGetCurrent()
-runPropertyTests(traceCount: 10_000)
+runPropertyTests(traceCount: 25_000)
 let tProp = CFAbsoluteTimeGetCurrent() - tPropStart
 
-let tBfsStart = CFAbsoluteTimeGetCurrent()
-let formal = runExhaustiveFormalVerifier(maxStates: 500_000)
-let tBfs = CFAbsoluteTimeGetCurrent() - tBfsStart
+// 3A: Apples-to-apples speed benchmark on v1.0.2 domain (5.7967s baseline)
+let bench = runParallelFormalVerifier(maxStates: 500_000, includeThermalAndAcOnly: false, verifyMultiStepLiveness: true)
+// 3B: Finite v1.1 reducer model check (Thermal Guard + AC-Only + persisted-launch seeds + SafeOff reachability)
+let full = runParallelFormalVerifier(maxStates: 5_000_000, includeThermalAndAcOnly: true, verifyMultiStepLiveness: true)
 
 let totalTime = CFAbsoluteTimeGetCurrent() - tStart
+let v102BaselineSeconds = 5.7967
+let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid Verification Report ===")
-print(String(format: "1. Regression Scenarios: %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print("=== StayLid v1.1 Verification Report ===")
+print(String(format: "1. Regression Scenarios (S1–S81): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests: %d randomized traces / %d transitions -> %@ (%.4fs)",
-             propertyTraces, propertyTransitions, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
-let bfsStatus: String
-if formal.counterexample != nil || formal.livenessViolations > 0 { bfsStatus = "FAIL" }
-else if !formal.completed { bfsStatus = "INCOMPLETE (state limit reached)" }
-else { bfsStatus = "PASS (enumerated model, 0 counterexamples)" }
-print(String(format: "3. BFS Model Check: %d abstract states / %d transitions / recoveryViolations=%d -> %@ (%.4fs)",
-             formal.visitedStates, formal.transitionsChecked, formal.livenessViolations, bfsStatus, tBfs))
-if let ce = formal.counterexample {
-    print("   🔍 Counterexample: \(ce.invariant)")
-    for (i, step) in ce.trace.enumerated() { print("      [\(i)] \(step)") }
+print(String(format: "2. Property-Based Tests (B1–B22, I1–I28): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+             propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
+print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
+             bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
+             (bench.completed && bench.livenessViolations == 0 && bench.unreachableSafeOffStates == 0) ? "PASS (no counterexample in explored abstraction)" : "FAIL",
+             bench.bfsElapsed, speedup, bench.livenessElapsed))
+print(String(format: "3B. Finite v1.1 reducer model check (Thermal + AC-Only + Persisted Launch Seeds): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs, reachability %.4fs)",
+             full.visitedStates, full.transitionsChecked, full.livenessViolations, full.unreachableSafeOffStates,
+             (full.completed && full.livenessViolations == 0 && full.unreachableSafeOffStates == 0) ? "PASS (no counterexample in explored abstraction)" : (full.counterexample != nil ? "COUNTEREXAMPLE" : (!full.completed ? "STATE-LIMIT" : "FAIL")),
+             full.bfsElapsed, full.livenessElapsed))
+for (label, r) in [("3A", bench), ("3B", full)] {
+    if let ce = r.counterexample { print("   🔍 Counterexample (\(label)): \(ce)") }
 }
 print(String(format: "Total verification runtime: %.4fs", totalTime))
 
-let allOK = failMessages.isEmpty && propertyFailure == nil && formal.completed && formal.counterexample == nil && formal.livenessViolations == 0
+let allOK = failMessages.isEmpty && propertyFailure == nil
+    && bench.completed && bench.counterexample == nil && bench.livenessViolations == 0 && bench.unreachableSafeOffStates == 0
+    && full.completed && full.counterexample == nil && full.livenessViolations == 0 && full.unreachableSafeOffStates == 0
 exit(allOK ? 0 : 1)

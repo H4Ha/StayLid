@@ -4,7 +4,7 @@
 #
 #  Runs four verification layers with zero host mutations:
 #    1. Deterministic Regression Scenarios (virtual clock)
-#    2. Step invariants over 10,000 seeded random traces
+#    2. Step invariants over 25,000 seeded random traces
 #    3. BFS model check over an abstraction of the reducer state
 #    4. Shell, Sudoers Script, Owl Icon & Bilingual Integration Checks
 #
@@ -16,7 +16,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 # Compile core & shell verification binaries in parallel
-swiftc -O -swift-version 5 -o "$WORK/verify-core" \
+swiftc -O -whole-module-optimization -swift-version 5 -o "$WORK/verify-core" \
     "$PROJECT_DIR/Sources/StayLidCore.swift" \
     "$PROJECT_DIR/tests/verify/main.swift" &
 PID_CORE=$!

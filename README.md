@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
-  <img src="https://img.shields.io/badge/version-v1.0.2-green" alt="version">
+  <img src="https://img.shields.io/badge/version-v1.1.0-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
@@ -29,7 +29,7 @@
 
 **StayLid** is a lightweight, pure-Swift macOS Control-Center menu bar utility that prevents your MacBook from sleeping when you close the lid — ideal for long downloads, local servers, AI agents, SSH sessions, builds, or background automation.
 
-When the lid closes, StayLid dims the built-in backlight to zero using macOS's `DisplayServices` framework and restores brightness the instant you open the lid. Its sleep, timer, battery, and backlight decisions live in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) tested by **57 deterministic regression checks**, **10,000 randomized traces (369,984 transitions)**, and an exhaustive BFS model check over **295,986 abstract states (8,470,034 transitions)**. These are automated tests, not a mathematical proof, and they cover the core rather than the system-facing shell; [docs/VERIFICATION.md](docs/VERIFICATION.md) lists what is and is not covered.
+When the lid closes, StayLid dims the built-in backlight to zero using macOS's `DisplayServices` framework and restores brightness the instant you open the lid. Its sleep, timer, battery/AC-Only, thermal-guard, URL-command, shortcut, and backlight decisions live in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) tested by **81 deterministic regression checks**, **25,000 seeded random traces (950,622 transitions)** plus **40,000 pure-helper property checks**, and a multi-core bit-packed BFS model check over a canonical finite abstraction of **3,038,498 abstract states (276,757,206 transitions)**. These are automated tests — not a mathematical proof — and they cover the pure core rather than the system-facing shell (which has **16 offline integration checks**); [docs/VERIFICATION.md](docs/VERIFICATION.md) lists what is and is not covered.
 
 > **Upstream Credit**: StayLid is based on [1073020318-cell/nosleep-mac](https://github.com/1073020318-cell/nosleep-mac) (MIT License, © 2026 龙皇), rewritten in pure Swift and maintained as a standalone bilingual project.
 
@@ -61,8 +61,9 @@ StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and
 |---|---|---|
 | **Menu-bar click (main thread)** | **`~3–5 ms`** | A single pre-warmed `StatusPanel` opens immediately on mouse-down; `SMAppService.mainApp.status` runs asynchronously on a dedicated serial queue with cached state |
 | **Lid & sleep status read** | **`~0.005 ms`** | Reads `IOPMrootDomain` (`SleepDisabled` and `AppleClamshellState`) directly in-process via IOKit instead of spawning a `pmset -g` subprocess (`~82 ms`; kept only as an off-main-thread fallback). Benchmarked locally on every `./scripts/test.sh` run (check requires >100×) |
-| **Icon & glyph rendering** | **`~0 ms`** after first load | Static in-memory cache for `AppIcon.icns` and 24 pt vector owl glyphs — zero repeated disk decoding during renders |
-| **Compact Home footprint** | **`~227 pt`** | Focused Control-Center panel with a fixed-height 50 pt timer strip (zero height jump when starting/canceling timers) and dedicated full-height Settings (`⌘,`) & About views |
+| **Sudoers rule presence check** | **`~30 ns`** (cache hit) | Kernel `EVFILT_VNODE` watcher on `/etc/sudoers.d` and the rule files invalidates an in-memory cache on change — **>1,000× faster** than disk `stat`/`open` on every toggle or wake |
+| **Icon & glyph rendering** | **`~0 ms`** after first load | Static in-memory cache for `AppIcon.icns`, 18 pt menu-bar owl, and 24 pt hero owl glyphs — zero repeated disk decoding or rasterization during renders |
+| **Compact Home footprint** | **`316 pt` wide** | Quiet-Instrument Control-Center panel with a fixed 56 pt hero row and fixed-height timer tile (zero height jump when starting/canceling timers), hold-`⌘` keyboard shortcut hints, and dedicated Settings (`⌘,`) & About views |
 | **App activation on open** | **No app activation** | Borderless `.nonactivatingPanel` floats above full-screen apps and opens without activating StayLid, so your editor or terminal stays the frontmost app. The panel takes keyboard input only while open; confirmation dialogs still come to the front |
 | **1 Hz timer redraw scope** | **Isolated leaf views** | Dedicated `TickClock` re-renders only five small leaf views (countdown ring, remaining time, "Until" label, elapsed badge, custom-timer preview), and only while the panel is open |
 
@@ -72,11 +73,13 @@ StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and
 
 ## Features
 
-- **Instant Non-Activating Control-Center Panel & 3-State Owl** — Pre-warmed translucent macOS panel that opens on mouse-down without activating StayLid (your current app stays frontmost), closes cleanly on clicking the menu bar icon again or pressing `Esc`, and pairs a centered circular owl toggle with live dynamic percentage battery (`0%–100%` fill + power-adapter bolt), lid status, and session duration. Right-click (or Option-click) the menu bar owl for an instant toggle.
+- **Instant Non-Activating Control-Center Panel & 4-State Hero** — Pre-warmed translucent macOS panel (`316 pt`) that opens on mouse-down without activating StayLid (your current app stays frontmost), supports full keyboard control (`Space` toggle, `1–5` timer presets, `T` custom timer, `⌘,` settings, `Esc` close, hold `⌘` for keycap hints), and pairs a circular owl toggle with live dynamic percentage battery (`0%–100%` fill, charging bolt, and time remaining), lid status, and session duration. Right-click (or Option-click) the menu bar owl for an instant toggle.
 - **Compact Timer Strip & Inline Custom Drawer** — Pick quick presets (`30m / 1h / 2h / 4h / 8h`), or expand the inline drawer for any custom duration (`1m – 24h`, with adaptive `5m / 15m / 30m` stepping and `⌥`-click `1m` fine stepping) or target clock time (`Until Time`, keyboard-editable and DST/midnight-aware). Active timers show a concentric progress ring around the owl toggle and one-click `+15m` / `+30m` extend.
 - **Menu Bar Live Countdown Badge** — Optional compact remaining-time badge (`1h30m` / `42m`) right next to the menu bar owl.
-- **Global Shortcut (`⌃⌥⌘L`)** — Toggle StayLid from any app via Carbon `RegisterEventHotKey` (requires zero Accessibility permissions; toggleable in Settings).
-- **Low-Battery Protection (Auto-Pause & Auto-Resume)** — Presets (`Off / 10% / 20% / 30%`) plus custom threshold (`5% – 80%`). Automatically pauses on battery at or below your threshold, keeps your active state and your timer's original end time (the timer keeps counting during the pause; if it runs out first, StayLid stays off), and auto-resumes on AC power or `+5%` above the threshold.
+- **Custom Global Shortcut Recorder** — Record your own global hotkey (default `⌃⌥⌘L`, or clear to disable) directly in Settings via Carbon `RegisterEventHotKey` (zero Accessibility permissions required).
+- **Low-Battery Protection & AC-Only Mode** — Unified scale from `Off` through `5% – 80%` to `AC Only`. Automatically pauses on battery at or below your threshold (or immediately on unplug in AC-Only mode), keeps your active state and timer's original end time, and auto-resumes on AC power or `+5%` above the threshold.
+- **Overheat Pause (Thermal Guard)** — Watches macOS `ProcessInfo.thermalState` and automatically pauses at **Critical** thermal pressure, resuming once temperature drops to **Fair** or **Nominal** (on by default; toggleable in Settings).
+- **Opt-In URL Automation (`staylid://`)** — Disabled by default for security; enable in Settings to control StayLid from Raycast, Alfred, Apple Shortcuts, or shell scripts (`staylid://on`, `staylid://on?minutes=60`, `staylid://off`, `staylid://toggle`, `staylid://timer?minutes=90`).
 - **Event-Driven Backlight Control** — Subscribes to `IOPMrootDomain` lid events via IOKit and controls the built-in display backlight in-process. Restores brightness before sleeping on timer/battery auto-off so the screen does not wake up black.
 - **Reboot & Upgrade Auto-Restore** — Safely re-enables normal sleep before macOS restarts, logs out, or the app is replaced by an upgrade, then turns itself back on the next time StayLid starts (expired timers and the low-battery threshold are respected). Enable **Launch at Login** (macOS 13+) so this happens automatically after you log in; on macOS 11–12, add StayLid to Login Items yourself or open it manually. Manual Off / Quit clears the restore state.
 - **Bilingual UI (English & 简体中文)** — Automatically follows macOS language settings, with an inline `Auto / EN / 中文` switcher in Settings (`⌘,`).
@@ -88,7 +91,7 @@ StayLid is engineered in pure Swift and AppKit to stay instant, lightweight, and
 
 ### Option 1: Download Pre-built DMG (Recommended)
 
-1. Go to **[Releases](https://github.com/H4Ha/StayLid/releases)** and download `StayLid_v1.0.2.dmg` (Universal Binary: Apple Silicon & Intel).
+1. Go to **[Releases](https://github.com/H4Ha/StayLid/releases)** and download `StayLid_v1.1.0.dmg` (Universal Binary: Apple Silicon & Intel).
 2. Double-click the DMG and drag **StayLid.app** into the **Applications** folder following the installer guide.
 3. Open **StayLid** from the Applications folder (or Spotlight).
 
@@ -119,7 +122,7 @@ cd StayLid
 # Build styled DMG installer
 ./scripts/build.sh dmg
 
-# Run offline verification suite (57 regression checks + 10,000 random traces + 295,986-state BFS model check + 13 shell checks)
+# Run offline verification suite (81 regression checks + 25,000 traces + 40k helper props + 3.04M-state BFS model check + 16 shell checks)
 ./scripts/test.sh
 ```
 
@@ -136,7 +139,7 @@ cd StayLid
 - **Zero Network Traffic**: StayLid never connects to the internet or sends telemetry.
 - **No `/tmp` Scripts**: Lid, battery, and backlight handling runs in-process inside a single native Swift executable. The only helpers it starts are fixed system tools by absolute path: `/usr/bin/sudo /usr/bin/pmset -a disablesleep 0|1`, `/usr/bin/pmset -g` and `sleepnow`, a one-time `/usr/bin/pkill` of the legacy nosleep-mac helper if present, and administrator scripts run through the macOS password dialog: one that installs or removes the sudoers rule, and, only if the passwordless command fails when you quit, one that runs `/usr/bin/pmset -a disablesleep 0`.
 
-See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for the 17 invariants and how each one is checked, what the tests do not cover, the defects found and fixed, and how 16 historical bugs map to checks.
+See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for the 28 invariants and how each one is checked, what the tests do not cover, the defects found and fixed, and how 22 historical bugs map to checks.
 
 ---
 
@@ -178,8 +181,8 @@ StayLid/
 │   └── test.sh                        # Fast offline verification runner
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 57 regression checks, 10k-trace fuzzer & BFS model checker
-│       └── shell_checks.swift         # Sudoers scripts, owl icon, SF Symbols, localization & IOKit benchmark
+│       ├── main.swift                 # 81 regression checks, 25k-trace fuzzer & multi-core BFS model checker
+│       └── shell_checks.swift         # 16 checks: sudoers, vnode cache, owl cache, SF Symbols, i18n & IOKit benchmark
 ├── docs/
 │   ├── VERIFICATION.md                # Invariants, test coverage & defect log
 │   ├── highlights-en.svg              # Performance & responsiveness visual (EN)
