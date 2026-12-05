@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="412" viewBox="0 0 840 412" role="img" aria-label="StayLid Performance, Footprint and Efficiency Overview">
+  <rect x="0.5" y="0.5" width="839" height="411" rx="16" fill="#FAFBFD" stroke="#E2E6EE" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="18" font-weight="600" letter-spacing="-0.3">Fast, quiet, and measurably light</text>
+  <text x="32" y="58" fill="#5D667D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12">Pure native Swift &amp; AppKit, measured on Apple M1 (reproduce with ./scripts/test.sh &amp; ./scripts/bench.sh)</text>
+  <line x1="32" y1="74" x2="808" y2="74" stroke="#E7EAF1" stroke-width="1"/>
+
+  <!-- Row 1: 4 Live Footprint KPIs -->
+  <g transform="translate(32, 88)">
+    <rect x="0" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="14" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Background CPU</text>
+    <text x="14" y="50" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">0.0%</text>
+    <text x="14" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">0.0 Energy Impact (top)</text>
+
+    <rect x="198" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="212" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Memory Footprint</text>
+    <text x="212" y="50" fill="#12172B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">~34 MB</text>
+    <text x="212" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">RSS 9–18 MB, Watchdog 1.7 MB</text>
+
+    <rect x="396" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="410" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Panel Open Latency</text>
+    <text x="410" y="50" fill="#12172B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">~3–5 ms</text>
+    <text x="410" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">Pre-warmed, no app activation</text>
+
+    <rect x="594" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="608" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Crash Watchdog</text>
+    <text x="608" y="50" fill="#12172B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">0 wakes</text>
+    <text x="608" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">On-demand pipe, only while On</text>
+  </g>
+
+  <!-- Row 2: Visual Comparison Bars (Conventional vs StayLid) -->
+  <g transform="translate(32, 182)">
+    <rect x="0" y="0" width="776" height="148" rx="12" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="18" y="25" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Before vs. StayLid — visual scale</text>
+    <g transform="translate(556, 15)">
+      <rect x="0" y="0" width="10" height="10" rx="2.5" fill="#D5DBE7"/>
+      <text x="15" y="9" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Conventional</text>
+      <rect x="102" y="0" width="10" height="10" rx="2.5" fill="#0E9A63"/>
+      <text x="117" y="9" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5" font-weight="500">StayLid</text>
+    </g>
+
+    <!-- Bar 1 -->
+    <g transform="translate(18, 42)">
+      <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">Lid &amp; Sleep Read</text>
+      <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">IOKit vs. pmset -g</text>
+      <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
+      <rect x="172" y="14" width="4" height="8" rx="2" fill="#0E9A63"/>
+      <text x="624" y="10" fill="#646D82" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">~82 ms</text>
+      <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">0.005 ms (&gt;10,000×)</text>
+    </g>
+
+    <!-- Bar 2 -->
+    <g transform="translate(18, 76)">
+      <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">Rule Presence Check</text>
+      <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">EVFILT_VNODE vs. disk</text>
+      <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
+      <rect x="172" y="14" width="5" height="8" rx="2" fill="#0E9A63"/>
+      <text x="624" y="10" fill="#646D82" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">~30–40 μs</text>
+      <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">~30 ns (&gt;1,000×)</text>
+    </g>
+
+    <!-- Bar 3 -->
+    <g transform="translate(18, 110)">
+      <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">8h Background Timer</text>
+      <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">Adaptive vs. 1 Hz tick</text>
+      <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
+      <rect x="172" y="14" width="10" height="8" rx="3" fill="#0E9A63"/>
+      <text x="624" y="10" fill="#646D82" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">28,800 wakes</text>
+      <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">1–540 wakes (-98%)</text>
+    </g>
+  </g>
+
+  <!-- Row 3: 3 Concise Architectural Pillars -->
+  <g transform="translate(32, 344)">
+    <rect x="0" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="14" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">Static Icon &amp; Glyph Caches</text>
+    <text x="14" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">AppIcon + 18 pt &amp; 24 pt owls stay in RAM.</text>
+
+    <rect x="264" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="278" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">Isolated 1 Hz Leaf Clock</text>
+    <text x="278" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Only 5 tiny views redraw while panel is open.</text>
+
+    <rect x="528" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <text x="542" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">3.04M-State Core Check</text>
+    <text x="542" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">276.8M transitions, 84 regressions, 22 shell.</text>
+  </g>
+</svg>

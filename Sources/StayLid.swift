@@ -755,14 +755,13 @@ enum Pal {
 
 enum Motion {
     static var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static let morph = 0.24, hintFade: Animation = .easeOut(duration: 0.12)
-    static var morphAnim: Animation { reduce ? .easeInOut(duration: 0.15) : .timingCurve(0.25, 0.9, 0.3, 1.0, duration: morph) }
-    static var toneCross: Animation { reduce ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.32) }
-    static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .spring(response: 0.18, dampingFraction: 0.82) }
-    static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.26, dampingFraction: 0.84) }
-    static var badgeIn: Animation { reduce ? .easeInOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 0.8) }
-    static func haptic(_ p: NSHapticFeedbackManager.FeedbackPattern = .alignment) { NSHapticFeedbackManager.defaultPerformer.perform(p, performanceTime: .now) }
-    static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 18 : -18).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -18 : 18).combined(with: .opacity)) }
+    static let morph = 0.14, hintFade: Animation = .easeOut(duration: 0.12)
+    static var morphAnim: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: morph) }
+    static var toneCross: Animation { reduce ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.24) }
+    static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .easeOut(duration: 0.10) }
+    static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 0.88) }
+    static var badgeIn: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: 0.18) }
+    static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 8 : -8).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -8 : 8).combined(with: .opacity)) }
 }
 
 // MARK: - Panel (AppKit)
@@ -895,12 +894,14 @@ final class StatusPanelController {
         } else { finish() }
     }
     private func contentHeightDidChange(_ raw: CGFloat) {
-        let target = max(180, ceil(raw)), f = frameForPanel(height: target), scroll = target > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }
+        let target = max(180, ceil(raw)), f = frameForPanel(height: target), scroll = target > panelMaxHeight + 0.5
+        if ui.needsScroll != scroll { DispatchQueue.main.async { [weak self] in if let s = self, s.ui.needsScroll != scroll { s.ui.needsScroll = scroll } } }
         guard abs(target - contentHeight) > 0.5 || abs(f.height - panel.frame.height) > 0.5 else { return }; contentHeight = target
         guard isShown, abs(f.height - panel.frame.height) > 0.5 || abs(f.origin.y - panel.frame.origin.y) > 0.5 else { return }
-        let gen = generation
-        NSAnimationContext.runAnimationGroup({ c in c.duration = Motion.reduce ? 0 : Motion.morph; c.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.9, 0.3, 1.0); panel.animator().setFrame(f, display: true) },
-                                           completionHandler: { [weak self] in if let s = self, s.generation == gen, s.isShown { s.panel.invalidateShadow() } })
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        panel.setFrame(f, display: true)
+        CATransaction.commit()
+        panel.invalidateShadow()
     }
     private func frameForPanel(height pref: CGFloat) -> NSRect {
         let btn = statusItem.button, rawAnchor = btn.flatMap { v in v.window.map { $0.convertToScreen(v.convert(v.bounds, to: nil)) } }
@@ -944,7 +945,7 @@ private struct PageHeightProbe: NSViewRepresentable {
         private var page: PanelPage = .home, active: PanelPage = .home, onMeasure: ((CGFloat) -> Void)?, last: CGFloat = 0
         func update(_ p: PanelPage, _ a: PanelPage, _ cb: @escaping (CGFloat) -> Void) { if active != p && a == p { last = 0 }; page = p; active = a; onMeasure = cb; report() }
         override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); report() }; override func layout() { super.layout(); report() }; override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); report() }
-        private func report() { guard page == active, bounds.height >= 180, abs(bounds.height - last) > 0.5 else { return }; last = bounds.height; let h = bounds.height, cb = onMeasure; DispatchQueue.main.async { cb?(h) } }
+        private func report() { guard page == active, bounds.height >= 180, abs(bounds.height - last) > 0.5 else { return }; last = bounds.height; onMeasure?(bounds.height) }
     }
 }
 
@@ -975,7 +976,7 @@ struct Press: ButtonStyle {
         var body: some View {
             cfg.label.contentShape(Rectangle()).foregroundColor(kind == .primary ? .white : (kind == .danger ? Pal.danger : Pal.primary))
                 .background(Group { if kind == .circle { Circle().fill(bg) } else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) } })
-                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.96 : 1).opacity(enabled ? 1 : 0.42)
+                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled ? 1 : 0.42)
                 .animation(Motion.reduce ? nil : .easeOut(duration: 0.08), value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover)
                 .onHover { hover = $0; hoverBind?.wrappedValue = $0 }.onChange(of: cfg.isPressed) { pressBind?.wrappedValue = $0 }
         }
@@ -1015,7 +1016,7 @@ struct RowSwitch: ToggleStyle {
         let cfg: Configuration; let symbol, title: String; let tone: Tone?; let subtitle, badge: String?; let busy, divider: Bool
         @State private var hover = false; @State private var pressed = false; @Environment(\.isEnabled) private var enabled
         var body: some View {
-            Button(action: { Motion.haptic(.alignment); cfg.isOn.toggle() }) {
+            Button(action: { cfg.isOn.toggle() }) {
                 Row(symbol: symbol, tone: tone, on: cfg.isOn, title: title, subtitle: subtitle, badge: badge, divider: divider) {
                     ZStack(alignment: cfg.isOn ? .trailing : .leading) {
                         Capsule().fill(cfg.isOn ? Pal.accent : Color.primary.opacity(0.18)).overlay(Capsule().strokeBorder(Color.primary.opacity(cfg.isOn ? 0 : (Pal.highContrast ? 0.45 : 0.08)), lineWidth: Pal.highContrast ? 1 : 0.5)).frame(width: 34, height: 20)
@@ -1162,7 +1163,7 @@ struct ShortcutRecorder: View {
             let spec = ShortcutSpec(keyCode: UInt32(e.keyCode), modifiers: m)
             guard (m & (ShortcutSpec.cmdBit | ShortcutSpec.controlBit | ShortcutSpec.optionBit)) != 0 else { errorText = L("Include ⌘, ⌥ or ⌃", "需包含 ⌘、⌥ 或 ⌃"); NSSound.beep(); return nil }
             guard spec.isValid, !Self.reserved.contains(spec) else { errorText = L("Reserved by macOS", "已被系统占用"); NSSound.beep(); return nil }
-            if store.updateShortcut(spec) { errorText = nil; Motion.haptic(.levelChange); disarm(); flash = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { flash = false } }
+            if store.updateShortcut(spec) { errorText = nil; disarm(); flash = true; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { flash = false } }
             else { errorText = L("Unavailable — try another", "快捷键不可用，请换一个"); NSSound.beep() }; return nil
         }
     }
@@ -1220,7 +1221,7 @@ struct StateDisc: View {
                     ZStack { Circle().fill(Color.black).frame(width: 22, height: 22).blendMode(.destinationOut); Circle().fill(model.tone.fill).frame(width: 18, height: 18); Image(systemName: sym).font(.system(size: 9, weight: .bold)).foregroundColor(model.tone.onFill) }
                         .offset(x: 16, y: 16).transition(Motion.reduce ? .opacity : AnyTransition.scale(scale: 0.6).combined(with: .opacity))
                 }
-            }.compositingGroup().brightness(hover && !pressed ? 0.04 : 0).scaleEffect(Motion.reduce ? 1 : (pressed ? 0.92 : (hover ? 1.03 : 1))).animation(Motion.pressSpring, value: pressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.14), value: hover).animation(Motion.badgeIn, value: model.symbol)
+            }.compositingGroup().brightness(hover && !pressed ? 0.03 : 0).scaleEffect(Motion.reduce ? 1 : (pressed ? 0.96 : 1)).animation(Motion.pressSpring, value: pressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover).animation(Motion.badgeIn, value: model.symbol)
             if showBusy { ProgressView().scaleEffect(0.55).frame(width: 16, height: 16) }
         }.frame(width: 56, height: 56).accessibility(hidden: true)
     }
@@ -1268,7 +1269,6 @@ struct HomePage: View {
                         .help(L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                         .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                         .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
-                        .onChange(of: phase) { p in if store.panelVisible { if p == .on { Motion.haptic(.alignment) } else if p == .off { Motion.haptic(.generic) } } }
 
                     HStack(spacing: 12) {
                         if let b = s.battery {
