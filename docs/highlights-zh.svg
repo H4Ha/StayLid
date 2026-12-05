@@ -21,9 +21,9 @@
     <text x="280" y="76" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">直读内核状态（对比 pmset -g 约 82 ms）</text>
 
     <rect x="528" y="0" width="248" height="92" rx="12" fill="#FFFFFF" stroke="#E8EAEE"/>
-    <text x="544" y="25" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11.5" font-weight="500">紧凑主面板高度</text>
-    <text x="544" y="54" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">~227 pt</text>
-    <text x="544" y="76" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">固定 50 pt 定时条，启停定时零高度跳动</text>
+    <text x="544" y="25" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11.5" font-weight="500">免密规则检查（内核 vnode）</text>
+    <text x="544" y="54" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">~30 ns</text>
+    <text x="544" y="76" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">目录监听自动失效（比读盘快 1,000×+）</text>
   </g>
 
   <!-- Bottom Row: 3 Architecture Highlights -->
@@ -39,8 +39,8 @@
     <text x="280" y="57" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">小叶节点，其余界面零重绘。</text>
 
     <rect x="528" y="0" width="248" height="68" rx="12" fill="#FFFFFF" stroke="#E8EAEE"/>
-    <text x="544" y="25" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12.5" font-weight="600">全异步与静态缓存</text>
-    <text x="544" y="43" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">登录项状态与兜底读取全部移出主线程，</text>
-    <text x="544" y="57" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">应用图标与猫头鹰矢量常驻内存缓存。</text>
+    <text x="544" y="25" fill="#18181B" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12.5" font-weight="600">全异步缓存 &amp; 模型检验</text>
+    <text x="544" y="43" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">图标与猫头鹰静态常驻缓存，核心逻辑通过</text>
+    <text x="544" y="57" fill="#71717A" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="11">304 万抽象状态 / 2.77 亿转移多核验证。</text>
   </g>
 </svg>

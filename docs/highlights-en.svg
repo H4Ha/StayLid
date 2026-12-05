@@ -21,9 +21,9 @@
     <text x="280" y="76" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Direct kernel reads (vs ~82 ms pmset -g)</text>
 
     <rect x="528" y="0" width="248" height="92" rx="12" fill="#FFFFFF" stroke="#E8EAEE"/>
-    <text x="544" y="25" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="500">Compact Home panel</text>
-    <text x="544" y="54" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">~227 pt</text>
-    <text x="544" y="76" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Fixed 50 pt timer strip · zero height jump</text>
+    <text x="544" y="25" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="500">Sudoers rule check (vnode)</text>
+    <text x="544" y="54" fill="#18181B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">~30 ns</text>
+    <text x="544" y="76" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">EVFILT_VNODE cache (&gt;1,000× vs disk)</text>
   </g>
 
   <!-- Bottom Row: 3 Architecture Highlights -->
@@ -39,8 +39,8 @@
     <text x="280" y="57" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">leaf views, and only while the panel is open.</text>
 
     <rect x="528" y="0" width="248" height="68" rx="12" fill="#FFFFFF" stroke="#E8EAEE"/>
-    <text x="544" y="25" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Async &amp; cached</text>
-    <text x="544" y="43" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Login Items run off the main thread; app</text>
-    <text x="544" y="57" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">icon &amp; owl glyphs stay cached in memory.</text>
+    <text x="544" y="25" fill="#18181B" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="600">Cached &amp; model-checked</text>
+    <text x="544" y="43" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">Static owl/icon caches, async Login Items,</text>
+    <text x="544" y="57" fill="#71717A" font-family="-apple-system, sans-serif" font-size="11">&amp; 3.04M-state multi-core BFS verification.</text>
   </g>
 </svg>
