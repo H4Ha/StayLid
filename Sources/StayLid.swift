@@ -1266,7 +1266,7 @@ struct HomePage: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(height: 56).contentShape(Rectangle())
                     }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
-                        .help(L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
+                        .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                         .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                         .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
 

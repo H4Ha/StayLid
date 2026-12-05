@@ -26,6 +26,7 @@
 
 4. Key Features
    - Keep MacBook awake with the lid closed, while dimming the built-in display
+   - macOS Lock Screen still applies after idle so your desktop stays protected while tasks keep running
    - Instant wake & brightness restore when opening the lid
    - Auto-off timers: presets (30m–8h), custom duration (1m–24h), or a clock time (+15m/+30m quick extend)
    - Menu bar countdown badge, customizable Global Shortcut (default ⌃⌥⌘L), & keyboard-first panel (hold ⌘ for hints)
@@ -62,6 +63,7 @@
 
 4. 主要功能
    - 合盖后保持 MacBook 运行，自动关闭内建屏幕背光，开盖秒亮
+   - 闲置后仍会按 macOS 锁定屏幕设置自动锁屏，后台任务全程不中断，同时保护桌面隐私
    - 定时关闭：快捷预设（30m–8h）、自定义任意时长（1m–24h）或指定关闭时刻（支持一键 +15m/+30m 续时）
    - 菜单栏倒计时角标、可自定义全局快捷键（默认 ⌃⌥⌘L）与面板键盘操作（长按 ⌘ 查看快捷键提示）
    - 安全与电源保护：低电量暂停（5%–80% 或「仅插电」模式）与过热暂停（系统温度达到「过热」时自动暂停）
