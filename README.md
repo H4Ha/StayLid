@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Screen Off, staylid CLI, and Custom Timer with Until Lid Opens">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
   </picture>
 </p>
 
@@ -178,7 +178,7 @@ Press and hold `⌘` while the panel is open to see live keycap hints. You can r
 | `1` – `5` | Start `30m`, `1h`, `2h`, `4h`, or `8h` timer |
 | `T` | Expand or collapse the inline custom timer drawer |
 | `D` | Dim the built-in display now while staying awake |
-| `O` | Turn on in one-shot "Until lid opens" mode |
+| `O` | Turn on in one-shot "Until Lid Reopens" mode |
 | `⌘,` / `Esc` | Open Settings / close panel |
 
 ### Opt-In URL Automation (`staylid://`)
@@ -212,6 +212,7 @@ Disabled by default for security. Enable **URL Automation** in Settings to trigg
 | **Menu bar click (main thread)** | **`~3–5 ms`** | A single pre-warmed `StatusPanel` opens on mouse-down; `SMAppService.mainApp.status` runs asynchronously on a background serial queue with cached state |
 | **Lid & sleep state read** | **`~0.005 ms`** | Reads `IOPMrootDomain` (`SleepDisabled` and `AppleClamshellState`) directly in-process via IOKit instead of spawning `pmset -g` (`~82 ms`, kept only as an off-main-thread fallback); verified >100× faster on every `./scripts/test.sh` run |
 | **Sudoers rule check** | **`~30 ns`** (cache hit) | Kernel `EVFILT_VNODE` watcher on `/etc/sudoers.d` invalidates an in-memory cache on change — **>1,000× faster** than disk `stat`/`open` |
+| **Pure reducer & hot paths** | **`16.2 ns/step`**, **`200 B`** state | Compact bit-packed state (`200 B`), O(1) Gregorian non-DST `DailySchedule` bracket cache (`~134–153 ns` vs `~34–197 μs`), zero-alloc stack UTF-8 `formatRemaining` (`~18 ns`, `93×` faster), and fast UTF-8 `URLCommand.parse` |
 | **Icon & glyph rendering** | **`~0 ms`** after load | Static in-memory caches for `AppIcon.icns`, 18 pt menu bar owl, and 24 pt hero owl avoid repeated disk decoding or rasterization |
 | **Adaptive background timers** | **`1–540` timer wakes / 8 h** | With the panel closed, active timers stop ticking at 1 Hz. With the menu bar badge on, it wakes once per displayed minute change plus 1 Hz in the final 60 s (~540 wakes over 8 h instead of 28,800; verified by regression S84). With the badge off, it schedules a single wakeup at expiry. Daily Schedule likewise wakes only at window boundaries. The separate 15 s state sync (~1,920 wakes / 8 h) is unchanged |
 | **Live resource footprint** | **`~34 MB`, `0.0%` CPU** | Measured via `top` on Apple M1 (panel closed): main app `~34 MB` physical footprint (RSS roughly `9–18 MB` under normal pressure; measured on v1.1.0), `0.0%` CPU, `0.0` Energy Impact, `~1` idle wakeup per 15 s; on-demand `--watchdog` child (only while active) uses `~1.7 MB` footprint, `0.0%` CPU, and `0` idle wakeups |
@@ -239,11 +240,11 @@ Disabled by default for security. Enable **URL Automation** in Settings to trigg
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
 - **101** deterministic regression checks (`S1`–`S101`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
-- **25,000** seeded random traces (**949,527** state transitions) + **70,000** pure-helper property checks across **33** step invariants (`I1`–`I33`)
-- **3,449,042** abstract core states (**313,958,742** transitions) explored via multi-core bit-packed BFS over a canonical finite abstraction (CLI leases, daily schedules, one-shot Until-Open arming and lid history, manual blackout, lock-on-lid-close, and unplug reminders are covered by the regression suite, property fuzzer, and shell checks rather than BFS)
+- **25,000** seeded random traces (**950,089** state transitions) + **112,507** pure-helper & bug-regression property checks (`B1`–`B34`, including differential oracles for `DailySchedule`, `URLCommand.parse`, and `formatRemaining`) across **44** step invariants (`I1`–`I44`)
+- **3,655,972** abstract core states (**262,115,516** transitions) explored via multi-core bit-packed BFS across three layers in **~5.8 s** total: **3A** v1.0.2 domain (**130,434** states), **3B** v1.1 thermal/AC-Only/relaunch domain (**2,992,322** states), and **3C** v1.2.0 composition domain covering Daily Schedule, CLI leases, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**533,216** states / **14,661,584** transitions, `stuck=0`)
 - **27** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
-These are automated tests over a finite abstraction — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for the 33 invariants, exact coverage boundaries, and defect log.
+These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 44 invariants, exact coverage boundaries, and defect log.
 
 ### Known Limits & Safety Notes
 
@@ -291,10 +292,10 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, 70k helper props & multi-core BFS
+│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B34 props & 3A/3B/3C multi-core BFS
 │       └── shell_checks.swift         # 27 shell, CLI socket, PIDWatcher, watchdog, vnode & IOKit checks
 ├── docs/
-│   ├── VERIFICATION.md                # 33 invariants, coverage boundaries & defect log
+│   ├── VERIFICATION.md                # 44 invariants, 3A/3B/3C coverage boundaries & defect log
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg

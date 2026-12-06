@@ -2452,9 +2452,10 @@ struct HomePage: View {
                     let glyphCol = (!b.onBattery && b.isCharging) ? Pal.awake.fill : (low ? Pal.battery.ink : Pal.secondary)
                     HStack(spacing: 4) {
                         BatteryGlyph(percent: b.percent, onBattery: b.onBattery, isCharging: b.isCharging, color: glyphCol)
-                        Text("\(b.percent)%").font(.system(size: 11).monospacedDigit()).foregroundColor(low ? Pal.battery.ink : Pal.secondary)
-                        if b.onBattery, let m = b.minutesRemaining { Text(Pal.compactMinutes(m)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.tertiary) }
-                    }.fixedSize().accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
+                        let pctText = Text("\(b.percent)%").foregroundColor(low ? Pal.battery.ink : Pal.secondary)
+                        let batLabel = (b.onBattery ? b.minutesRemaining.map { pctText + Text(" \(Pal.compactMinutes($0))").foregroundColor(Pal.tertiary) } : nil) ?? pctText
+                        batLabel.font(.system(size: 11).monospacedDigit()).lineLimit(1).fixedSize()
+                    }.compositingGroup().accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
                     Rectangle().fill(Pal.hairline).frame(width: 1, height: 9).padding(.horizontal, 1).accessibility(hidden: true)
                     Button(action: { ui.nav(.settings, forward: true) }) {
                         let t = s.batteryThreshold, txt = t == 0 ? L("No Guard", "不限电量") : (s.isAcOnly ? L("AC Only", "仅插电") : L("Pause ≤\(t)%", "≤\(t)% 暂停")), near = b.onBattery && t > 0 && (s.isAcOnly || b.percent <= t + 5)
@@ -2465,10 +2466,12 @@ struct HomePage: View {
                     }.buttonStyle(Press(kind: .plain, radius: 10)).padding(.leading, -5).help(L("Low-battery pause — change in Settings", "低电量暂停 — 在设置中调整")).accessibility(hint: Text(L("Opens Settings", "打开设置")))
                 }
                 Spacer(minLength: 0)
-                if hot {
-                    Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
-                }
-            }.frame(height: 20).padding(.top, 8).padding(.horizontal, 16).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+                ZStack {
+                    if hot {
+                        Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
+                    }
+                }.animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+            }.frame(height: 20).padding(.top, 8).padding(.horizontal, 16)
         }
     }
 

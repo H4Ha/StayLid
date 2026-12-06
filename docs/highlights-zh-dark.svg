@@ -82,7 +82,7 @@
     <text x="278" y="38" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5">仅面板打开时刷新 5 个小叶视图，其余静止。</text>
 
     <rect x="528" y="0" width="248" height="52" rx="10" fill="#1A202D" stroke="#2B3345"/>
-    <text x="542" y="21" fill="#F0F4FA" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600">345 万抽象状态多核检验</text>
-    <text x="542" y="38" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5">3.14 亿次转移，101 项回归，27 项壳层校验。</text>
+    <text x="542" y="21" fill="#F0F4FA" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600">365 万抽象状态多核检验</text>
+    <text x="542" y="38" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="10.5">2.62 亿次转移，44 条不变量，101 项回归。</text>
   </g>
 </svg>
