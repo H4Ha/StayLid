@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Dim Pill, staylid CLI, and Custom Timer with Until Lid Opens">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Screen Off, staylid CLI, and Custom Timer with Until Lid Opens">
   </picture>
 </p>
 
@@ -121,8 +121,8 @@ The repository ships a fail-closed Homebrew Cask template at [`packaging/homebre
 
 ### Control, Blackout & Timers
 - **Native Non-Activating Panel**: Pre-warmed translucent `316 pt` Control-Center popover that opens on mouse-down above full-screen apps without stealing focus from your editor or terminal. Right-click (or `⌥`-click) the menu bar owl to toggle directly.
-- **Dim Now (Open-Lid Blackout)**: Press **Dim** (or `D` while the panel is open) to turn the built-in display completely black without closing the lid — ideal for overnight builds or dark-room audio. Uses `CGEventSource.secondsSinceLastEventType` (requiring **no Input Monitoring permission**), so any key press or trackpad movement restores brightness automatically.
-- **Until Lid Opens (One-Shot Mode)**: One-click **Until lid opens** (or `O` hotkey) arms a single clamshell session that stays awake once closed and automatically disables StayLid the next time you open the lid. Never resurrects across reboots.
+- **Turn Off Screen Now (Open-Lid Blackout)**: Press **Turn Off Screen Now** (or `D` while the panel is open) to turn the built-in display completely black without closing the lid — ideal for overnight builds or dark-room audio. A one-time confirmation explains that your Mac stays awake and any key press or trackpad movement restores brightness right away, using `CGEventSource.secondsSinceLastEventType` (requiring **no Input Monitoring permission**).
+- **Until Lid Opens (One-Shot Mode)**: One-click **Until Lid Opens** (or `O` hotkey) arms a single clamshell session that stays awake once closed and automatically disables StayLid the next time you open the lid. Never resurrects across reboots.
 - **Indefinite Awake, Auto-Off Timers & Last Session**: Stay awake indefinitely, pick a preset (`30m`, `1h`, `2h`, `4h`, `8h`), or expand the inline drawer for any custom duration (`1m – 24h`, adaptive `5m / 15m / 30m` stepping with `⌥`-click `1m` fine stepping) or target time (`Until Time`, keyboard-editable and midnight/DST-aware). Active timers show a live progress ring, `+15m` / `+30m` quick extend, and an optional menu bar badge (`1h29m`); when off, Home quietly shows your last session duration and end reason.
 - **Daily Schedule**: Configure an automatic daily, weekday, or weekend window (including overnight wrap and DST-aware transitions) with an optional **Only While Plugged In** guard and zero-polling `DispatchSourceTimer` boundary wakeups. Manually turning StayLid off suppresses the rest of the current window without breaking tomorrow's schedule.
 
@@ -159,7 +159,7 @@ Leases are reference-counted: multiple concurrent `staylid run` / `watch` tasks 
 
 ### Convenience & Clean Lifecycle
 - **Reboot & Upgrade Auto-Restore**: Restores normal sleep before macOS restarts, logs out, or replaces the app during an upgrade, then re-enables restorable manual user sessions on next launch (respecting expired timers and battery/thermal guards; one-shot, schedule-only, and CLI-only sessions never resurrect as permanent manual holds). Turn on **Launch at Login** on macOS 13+ so this runs automatically; on macOS 11–12, add StayLid to Login Items manually.
-- **Bilingual Interface**: Automatically matches macOS system language, with an instant `Auto / EN / 中文` switcher in Settings (`⌘,`).
+- **Appearance & Bilingual Interface**: Automatically follows macOS system appearance and language, with instant `Auto / Light / Dark` and `Auto / EN / 中文` switchers in Settings (`⌘,`).
 - **One-Click Clean Uninstall**: Located at the bottom of Settings; confirms normal sleep is restored, removes the sudoers rule (with admin authorization) and managed CLI symlink, clears preferences and logs, and moves the app to Trash.
 
 ---

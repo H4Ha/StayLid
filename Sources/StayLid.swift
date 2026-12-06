@@ -20,6 +20,21 @@ enum AppLanguage: String, CaseIterable {
     }
     static var resolved: AppLanguage { current != .system ? current : ((Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true) ? .zh : .en) }
 }
+enum AppAppearance: String, CaseIterable {
+    case system, light, dark
+    static let key = "appAppearance"
+    static var current: AppAppearance {
+        get { UserDefaults.standard.string(forKey: key).flatMap(Self.init) ?? .system }
+        set { if newValue == .system { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue.rawValue, forKey: key) } }
+    }
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
 func L(_ en: String, _ zh: String) -> String { AppLanguage.resolved == .zh ? zh : en }
 
 enum Alerts {
@@ -1085,7 +1100,7 @@ final class TickClock: ObservableObject { @Published var now = Date() }
 // MARK: - AppStore
 
 final class AppStore: NSObject, ObservableObject {
-    @Published var state = StayLidState(); @Published var language = AppLanguage.current
+    @Published var state = StayLidState(); @Published var language = AppLanguage.current; @Published var appearance = AppAppearance.current
     @Published var loginItemStatus = 0; @Published var loginItemBusy = false
     @Published private(set) var hotkeyRegistered = false; @Published var shortcut: ShortcutSpec? = nil
     @Published private(set) var cliLeaseLabels: [String] = []; @Published private(set) var cliInstalledPath: String? = CLIInstaller.installedPath
@@ -1205,7 +1220,7 @@ final class AppStore: NSObject, ObservableObject {
         case .off: if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) }
         case .toggle: toggleFromUser()
         case .timer(let m): startTimer(duration: TimeInterval(m * 60))
-        case .dim: dimScreenNow()
+        case .dim: dimScreenNow(confirmFirstTime: false)
         case .untilOpen: enableUntilLidOpens()
         }
         if !urlQueue.isEmpty { DispatchQueue.main.async { [weak self] in self?.drainURLQueue() } }
@@ -1377,8 +1392,18 @@ final class AppStore: NSObject, ObservableObject {
         guard !manualEnable.isOpen, !state.terminating else { return }
         if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { enableWithChecks(timerDuration: nil, autoOffOnLidOpen: true) }
     }
-    func dimScreenNow() {
-        guard !manualEnable.isOpen, !state.terminating, backlight.available else { return }
+    func dimScreenNow(confirmFirstTime: Bool = true) {
+        guard !manualEnable.isOpen, !state.terminating, !state.isBusy, Alerts.modalDepth == 0, backlight.available else { return }
+        if confirmFirstTime && !defaults.bool(forKey: "manualDimConfirmed") {
+            let (resp, dontAsk) = Alerts.ask(
+                L("Turn Off Built-In Screen Now?", "立即熄灭内建屏幕？"),
+                L("Your Mac will stay awake and keep running while the built-in display goes completely black.\n\nMove your trackpad or press any key at any time to wake the screen right back up.", "电脑将继续保持运行不休眠，仅把内建屏幕完全熄灭。\n\n随时移动触控板或按任意键，屏幕都会立刻恢复亮起。"),
+                buttons: [L("Turn Off Screen", "确认熄屏"), L("Cancel", "取消")],
+                checkbox: (L("Don't show this tip again", "以后直接熄屏，不再提示"), true)
+            )
+            guard resp == .alertFirstButtonReturn, !state.terminating, !state.isBusy, backlight.available else { return }
+            if dontAsk { defaults.set(true, forKey: "manualDimConfirmed") }
+        }
         surface?.dismiss(animated: false)
         if state.isOn { dispatch(.requestManualDim) } else { enableWithChecks(timerDuration: nil, manualDim: true) }
     }
@@ -1493,6 +1518,7 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
     func setLanguage(_ lang: AppLanguage) { AppLanguage.current = lang; language = lang; lastIconState = nil; lastTip = nil; refreshStatusBar() }
+    func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode) }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
     func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; scheduleTimer?.cancel(); scheduleTimer = nil; manualDimMonitor.stop(); cliServer.stop(); workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
 
@@ -1720,6 +1746,7 @@ final class StatusPanelController {
 
     init(store: AppStore) {
         self.store = store; self.statusItem = store.statusItem; panel = StatusPanel(width: Pal.panelWidth)
+        panel.appearance = store.appearance.nsAppearance
         let vev = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: Pal.panelWidth, height: 228))
         vev.material = .popover; vev.blendingMode = .behindWindow; vev.state = .active; vev.maskImage = Self.roundedMask(Pal.windowRadius)
         hosting = FirstMouseHostingView(rootView: PanelRoot(store: store, ui: ui, clock: store.clock)); hosting.wantsLayer = true; hosting.frame = vev.bounds; hosting.autoresizingMask = [.width, .height]
@@ -1750,6 +1777,11 @@ final class StatusPanelController {
         guard generation == 0, !panel.isVisible else { return }
         hosting.layoutSubtreeIfNeeded(); panel.alphaValue = 0; panel.setFrame(NSRect(x: -10000, y: -10000, width: Pal.panelWidth, height: contentHeight), display: false)
         panel.orderFrontRegardless(); panel.displayIfNeeded(); panel.orderOut(nil); panel.alphaValue = 1
+    }
+    func applyAppearance(_ mode: AppAppearance) {
+        panel.appearance = mode.nsAppearance
+        panel.contentView?.needsDisplay = true
+        panel.contentView?.subviews.forEach { $0.needsDisplay = true }
     }
     func commitFieldEditing() -> Bool { panel.makeFirstResponder(nil) }
     func acceptsShortcutRecordingEvent(_ e: NSEvent) -> Bool { isShown && ui.recorderArmed && (e.window === panel || (e.type == .flagsChanged && e.window == nil && panel.isKeyWindow)) }
@@ -1863,7 +1895,7 @@ struct Card<C: View>: View {
         let shape = RoundedRectangle(cornerRadius: Pal.tileRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             if let t = title { Text(t).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary).padding(.horizontal, 4).accessibility(addTraits: .isHeader) }
-            VStack(spacing: 0) { content() }.padding(pad).padding(.bottom, pad == 0 ? -1 : 0)
+            VStack(spacing: 0) { content() }.padding(pad)
                 .background(ZStack { shape.fill(Pal.tile); if let t = tone { shape.fill(LinearGradient(gradient: Gradient(colors: [t.washTop, t.washBot]), startPoint: .topLeading, endPoint: .bottomTrailing)) }; if hover { shape.fill(Pal.controlHover.opacity(0.45)) } })
                 .overlay(Group { if !rimless { ZStack { shape.strokeBorder(LinearGradient(gradient: Gradient(stops: [.init(color: Pal.tileSheenTop, location: 0), .init(color: .clear, location: 0.4)]), startPoint: .top, endPoint: .bottom), lineWidth: 1); shape.strokeBorder(tone.map { hover ? $0.rimHover : $0.rim } ?? Pal.tileRim, lineWidth: 1) } } })
                 .clipShape(shape).shadow(color: Pal.tileLift, radius: 0.5, y: 0.5).animation(Motion.reduce ? nil : .easeOut(duration: 0.14), value: hover)
@@ -1881,8 +1913,12 @@ struct Press: ButtonStyle {
         private var bg: Color { switch kind { case .chip: return hover ? Pal.chipHover : Pal.chip; case .control, .circle: return hover ? Pal.controlHover : Pal.control; case .knob: return Pal.knob; case .primary: return cfg.isPressed ? Pal.ctaPress : (hover ? Pal.ctaHover : Pal.cta); case .plain: return hover ? Pal.controlHover : .clear; case .bare: return .clear; case .danger: return hover ? Pal.danger.opacity(0.08) : .clear } }
         var body: some View {
             cfg.label.contentShape(Rectangle()).foregroundColor(kind == .primary ? .white : (kind == .danger ? Pal.danger : Pal.primary))
-                .background(Group { if kind == .circle { Circle().fill(bg) } else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) } })
-                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled ? 1 : 0.42)
+                .background(Group {
+                    if kind == .circle { Circle().fill(bg) }
+                    else if kind != .bare && radius >= 10 { let s = Capsule(style: .circular); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
+                    else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
+                })
+                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled || kind == .bare ? 1 : 0.42)
                 .animation(Motion.reduce ? nil : .easeOut(duration: 0.08), value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover)
                 .onHover { hover = $0; hoverBind?.wrappedValue = $0 }.onChange(of: cfg.isPressed) { pressBind?.wrappedValue = $0 }
         }
@@ -1989,7 +2025,7 @@ struct Meter: View {
     var body: some View {
         HStack(spacing: 3.5) {
             if let s = symbol { Image(systemName: s).font(.system(size: 10.5, weight: .medium)) }
-            if !text.isEmpty { Text(text).font(.system(size: 11, weight: weight).monospacedDigit()).lineLimit(1) }
+            if !text.isEmpty { Text(text).font(.system(size: 11, weight: weight).monospacedDigit()).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
         }.foregroundColor(tint).accessibilityElement(children: .combine).accessibility(label: Text(a11y))
     }
 }
@@ -2083,60 +2119,81 @@ struct HeroModel {
     init(state s: StayLidState, visual: DisplayPhase, backlightWarning: Bool) {
         switch visual {
         case .on, .turningOff:
-            let sub = backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Display turns off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行")))
+            let sub = backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行")))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
         case .pausedThermal: self.init(tone: Pal.thermal, owl: .paused, symbol: "thermometer", title: L("Paused · Overheating", "过热已暂停"), subtitle: L("Resumes at Fair or lower", "降到「偏热」或更低后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false)
         case .pausedBattery:
             if s.isAcOnly { self.init(tone: Pal.battery, owl: .paused, symbol: "bolt.slash.fill", title: L("Paused · Unplugged", "未接电源已暂停"), subtitle: L("Resumes when plugged in", "接通电源后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false) }
             else { self.init(tone: Pal.battery, owl: .paused, symbol: "battery.25", title: L("Paused · Low Battery", "低电量已暂停"), subtitle: L("Resumes on power or at ≥\(s.batteryResumePercent)%", "接通电源或电量 ≥\(s.batteryResumePercent)% 时恢复"), resumeLabel: L("Resume Now", "立即恢复"), resumePrimary: true) }
-        case .off: self.init(tone: Pal.neutral, owl: .off, symbol: nil, title: L("Off", "已关闭"), subtitle: L("Normal macOS sleep behavior", "系统默认正常休眠"), resumeLabel: nil, resumePrimary: false)
+        case .off: self.init(tone: Pal.neutral, owl: .off, symbol: nil, title: L("Off", "已关闭"), subtitle: L("Normal macOS sleep", "合盖正常休眠"), resumeLabel: nil, resumePrimary: false)
         }
     }
     private init(tone: Tone, owl: OwlIcon.State, symbol: String?, title: String, subtitle: String, resumeLabel: String?, resumePrimary: Bool) { self.tone = tone; self.owl = owl; self.symbol = symbol; self.title = title; self.subtitle = subtitle; self.resumeLabel = resumeLabel; self.resumePrimary = resumePrimary }
 }
 
+/// The owl on a tone-filled disc with an optional circular timer progress ring.
 struct StateDisc: View {
-    let model: HeroModel, clock: TickClock, state: StayLidState, showBusy: Bool, hover: Bool, pressed: Bool
+    let model: HeroModel, clock: TickClock, state: StayLidState, showBusy: Bool
     var body: some View {
         ZStack {
             if state.deadline != nil {
                 Ticking(clock: clock) { now in
-                    let frac = state.timerFractionRemaining(now: now.timeIntervalSince1970) ?? 0, ringFill = state.isPaused ? model.tone.fill : Pal.awake.fill, ang = Angle.degrees(max(0, min(1, frac)) * 360 - 90)
+                    let frac = state.timerFractionRemaining(now: now.timeIntervalSince1970) ?? 0
+                    let ringFill = state.isPaused ? model.tone.fill : Pal.awake.fill
+                    let ang = Angle.degrees(max(0, min(1, frac)) * 360 - 90)
                     ZStack {
-                        Circle().stroke(ringFill.opacity(0.18), lineWidth: 3)
-                        Circle().trim(from: 0, to: CGFloat(frac)).stroke(AngularGradient(gradient: Gradient(colors: [ringFill.opacity(0.65), ringFill]), center: .center, startAngle: .degrees(0), endAngle: .degrees(max(1, frac * 360))), style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
-                        if state.isOn && frac > 0.02 { Circle().fill(Color.white.opacity(0.95)).frame(width: 1.8, height: 1.8).offset(x: cos(CGFloat(ang.radians)) * 26, y: sin(CGFloat(ang.radians)) * 26) }
-                    }.frame(width: 52, height: 52).accessibility(label: Text(L("Timer progress", "定时进度"))).accessibility(value: Text("\(Int(frac * 100))%"))
+                        Circle().stroke(ringFill.opacity(0.18), lineWidth: 2.5)
+                        Circle().trim(from: 0, to: CGFloat(frac))
+                            .stroke(AngularGradient(gradient: Gradient(colors: [ringFill.opacity(0.65), ringFill]), center: .center, startAngle: .degrees(0), endAngle: .degrees(max(1, frac * 360))), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        if state.isOn && frac > 0.02 {
+                            Circle().fill(Color.white.opacity(0.95)).frame(width: 1.8, height: 1.8)
+                                .offset(x: cos(CGFloat(ang.radians)) * 24, y: sin(CGFloat(ang.radians)) * 24)
+                        }
+                    }.frame(width: 48, height: 48).accessibility(label: Text(L("Timer progress", "定时进度"))).accessibility(value: Text("\(Int(frac * 100))%"))
                 }
             }
             ZStack {
                 Circle().fill(showBusy ? model.tone.fill.opacity(0.65) : model.tone.fill)
-                    .overlay(Circle().fill(LinearGradient(gradient: Gradient(colors: [Color.white.opacity(model.owl == .off ? 0 : 0.20), .clear]), startPoint: .top, endPoint: .center)))
-                    .overlay(Circle().strokeBorder(LinearGradient(gradient: Gradient(colors: [Color.white.opacity(model.owl == .off ? 0 : 0.32), .clear]), startPoint: .top, endPoint: .bottom), lineWidth: 0.75))
+                    .overlay(Circle().fill(LinearGradient(gradient: Gradient(colors: [Color.white.opacity(model.owl == .off ? 0 : 0.18), .clear]), startPoint: .top, endPoint: .center)))
                     .overlay(Circle().strokeBorder(model.tone.lightDiscRim ? Color.black.opacity(0.10) : (model.owl == .off ? Pal.hairline : .clear), lineWidth: 0.5))
-                    .frame(width: 44, height: 44).shadow(color: model.tone.glow, radius: model.tone.glowR, y: model.tone.glowY)
+                    .frame(width: 40, height: 40).shadow(color: model.tone.glow, radius: model.tone.glowR * 0.5, y: model.tone.glowY * 0.6)
                 ZStack {
                     ForEach(OwlIcon.State.allCases, id: \.self) { st in
                         let active = model.owl == st
-                        Image(nsImage: OwlIcon.glyph(st)).resizable().interpolation(.high).renderingMode(.template).frame(width: 24, height: 24).foregroundColor(model.tone.onFill)
-                            .scaleEffect(active || Motion.reduce ? 1 : 0.88).offset(y: active || Motion.reduce ? 0 : (st == .on ? 1.2 : -0.8)).opacity(active ? 1 : 0)
+                        Image(nsImage: OwlIcon.glyph(st)).resizable().interpolation(.high).renderingMode(.template).frame(width: 22, height: 22).foregroundColor(model.tone.onFill)
+                            .scaleEffect(active || Motion.reduce ? 1 : 0.88).offset(y: active || Motion.reduce ? 0 : (st == .on ? 1.1 : -0.7)).opacity(active ? 1 : 0)
                     }
                 }.opacity(showBusy ? 0.35 : 1)
                 if let sym = model.symbol, !showBusy {
-                    ZStack { Circle().fill(Color.black).frame(width: 22, height: 22).blendMode(.destinationOut); Circle().fill(model.tone.fill).frame(width: 18, height: 18); Image(systemName: sym).font(.system(size: 9, weight: .bold)).foregroundColor(model.tone.onFill) }
-                        .offset(x: 16, y: 16).transition(Motion.reduce ? .opacity : AnyTransition.scale(scale: 0.6).combined(with: .opacity))
+                    ZStack { Circle().fill(Color.black).frame(width: 19, height: 19).blendMode(.destinationOut); Circle().fill(model.tone.fill).frame(width: 15.5, height: 15.5); Image(systemName: sym).font(.system(size: 8, weight: .bold)).foregroundColor(model.tone.onFill) }
+                        .offset(x: 14.5, y: 14.5).transition(Motion.reduce ? .opacity : AnyTransition.scale(scale: 0.6).combined(with: .opacity))
                 }
-            }.compositingGroup().brightness(hover && !pressed ? 0.03 : 0).scaleEffect(Motion.reduce ? 1 : (pressed ? 0.96 : 1)).animation(Motion.pressSpring, value: pressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover).animation(Motion.badgeIn, value: model.symbol)
-            if showBusy { ProgressView().scaleEffect(0.55).frame(width: 16, height: 16) }
-        }.frame(width: 56, height: 56).accessibility(hidden: true)
+            }.compositingGroup().animation(Motion.badgeIn, value: model.symbol)
+            if showBusy { ProgressView().scaleEffect(0.5).frame(width: 16, height: 16) }
+        }.frame(width: 50, height: 50).accessibility(hidden: true)
+    }
+}
+
+/// The one on/off affordance on Home. Brand green (not the system accent) because it mirrors the owl disc's state colour.
+struct HeroSwitch: View {
+    let isOn: Bool, pressed: Bool
+    var body: some View {
+        ZStack(alignment: isOn ? .trailing : .leading) {
+            Capsule().fill(isOn ? Pal.awake.fill : Color.primary.opacity(0.18))
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(isOn ? 0 : (Pal.highContrast ? 0.45 : 0.08)), lineWidth: Pal.highContrast ? 1 : 0.5))
+                .frame(width: 38, height: 22)
+            Capsule().fill(Color.white).shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.8)
+                .frame(width: (pressed && !Motion.reduce) ? 21 : 18, height: 18).padding(2)
+        }.animation(Motion.reduce ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: isOn).animation(Motion.pressSpring, value: pressed).accessibility(hidden: true)
     }
 }
 
 struct PanelRoot: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI; let clock: TickClock
     var body: some View {
-        let _ = store.language
+        let _ = store.language; let _ = store.appearance
         let stack = ZStack(alignment: .top) {
             switch ui.page {
             case .home: HomePage(store: store, ui: ui, clock: clock).background(PageHeightProbe(page: .home, activePage: ui.page) { ui.reportHeight($0, for: .home) }).transition(Motion.pageTransition(forward: ui.navForward))
@@ -2151,6 +2208,8 @@ struct PanelRoot: View {
     }
 }
 
+/// Home follows the same grammar as Settings: section header (x = 16) above an inset-grouped tile (content x = 24),
+/// one control per job, and colour used only where it carries state (owl disc, switch, timer progress).
 struct HomePage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI; let clock: TickClock
     @State private var heroHover = false; @State private var heroPressed = false; @State private var showBusy = false; @State private var busyWork: DispatchWorkItem?
@@ -2160,175 +2219,225 @@ struct HomePage: View {
 
     var body: some View {
         let s = store.state, model = HeroModel(state: s, visual: visual, backlightWarning: backlightWarning)
-        VStack(spacing: 0) {
-            Card(tone: model.tone, pad: 12, hover: heroHover) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Button(action: { store.toggleFromUser() }) {
-                        HStack(spacing: 12) {
-                            StateDisc(model: model, clock: clock, state: s, showBusy: showBusy, hover: heroHover, pressed: heroPressed)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.title).id(model.title).font(.system(size: 15, weight: .semibold)).foregroundColor(model.tone.ink).transition(.opacity)
-                                Text(model.subtitle).id(model.subtitle).font(.system(size: 12)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).transition(.opacity)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(height: 56).contentShape(Rectangle())
-                    }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
-                        .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
-                        .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
-                        .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
-
-                    HStack(spacing: 12) {
-                        if let b = s.battery {
-                            let low = b.onBattery && s.batteryThreshold > 0 && (s.isAcOnly || b.percent <= s.batteryThreshold)
-                            let glyphCol = (!b.onBattery && b.isCharging) ? Pal.awake.fill : (low ? Pal.battery.ink : Pal.secondary)
-                            HStack(spacing: 4) {
-                                BatteryGlyph(percent: b.percent, onBattery: b.onBattery, isCharging: b.isCharging, color: glyphCol)
-                                Text("\(b.percent)%").font(.system(size: 11).monospacedDigit()).foregroundColor(low ? Pal.battery.ink : Pal.secondary)
-                                if b.onBattery, let m = b.minutesRemaining { Text("· \(Pal.compactMinutes(m))").font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
-                            }.accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
-                            Button(action: { ui.nav(.settings, forward: true) }) {
-                                let t = s.batteryThreshold, txt = t == 0 ? L("Off", "关") : (s.isAcOnly ? L("AC Only", "仅插电") : "≤\(t)%"), near = b.onBattery && t > 0 && (s.isAcOnly || b.percent <= t + 5)
-                                Meter(symbol: t == 0 ? "shield" : (s.isAcOnly ? "bolt.fill" : "shield.lefthalf.fill"), text: txt, tint: near ? Pal.battery.ink : Pal.secondary, a11y: L("Low-battery pause: \(txt)", "低电量暂停：\(txt)")).padding(.horizontal, 5).frame(height: 20)
-                            }.buttonStyle(Press(kind: .plain, radius: 10)).padding(.leading, -5).accessibility(hint: Text(L("Opens Settings", "打开设置")))
-                        }
-                        if s.thermal.rawValue >= ThermalLevel.fair.rawValue {
-                            Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
-                        }
-                        Spacer(minLength: 0)
-                        if s.isOn && s.lidClosed != true && store.backlight.available {
-                            Button(action: { store.dimScreenNow() }) {
-                                HStack(spacing: 3.5) {
-                                    Image(systemName: "moon.fill").font(.system(size: 9.5, weight: .semibold))
-                                    Text(L("Dim", "息屏")).font(.system(size: 11, weight: .semibold))
-                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 8).frame(height: 21)
-                                    .background(Capsule().fill(Pal.awake.fill.opacity(0.13)))
-                                    .overlay(Capsule().strokeBorder(Pal.awake.fill.opacity(0.24), lineWidth: 0.75))
-                            }.buttonStyle(Press(kind: .plain, radius: 10.5)).disabled(s.isBusy).keyHint("D", ui.showKeyHints)
-                                .help(L("Turn off the built-in display now while staying awake (D). Move mouse or press any key to wake.", "立即熄灭内建屏幕并保持运行（D）。移动鼠标或按任意键即恢复亮度。"))
-                        }
-                    }.frame(height: 21).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
-
-                    if !store.cliLeaseLabels.isEmpty {
-                        let leaseText = store.cliLeaseLabels.count == 1
-                            ? L("CLI holding for \(store.cliLeaseLabels[0])", "命令行保持运行：\(store.cliLeaseLabels[0])")
-                            : L("CLI holding for \(store.cliLeaseLabels.count) tasks", "命令行保持运行：\(store.cliLeaseLabels.count) 个任务")
-                        HStack(spacing: 6) {
-                            Circle().fill(Pal.awake.fill).frame(width: 5, height: 5)
-                            Image(systemName: "terminal").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.awake.ink)
-                            Text(leaseText).font(.system(size: 11, weight: .medium)).foregroundColor(Pal.awake.ink).lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength: 0)
-                        }.padding(.horizontal, 8).frame(height: 24)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.11)))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Pal.awake.fill.opacity(0.22), lineWidth: 0.75))
-                    }
-
-                    if s.isOn && backlightWarning {
-                        HStack(alignment: .top, spacing: 6) { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundColor(Pal.battery.ink); Text(L("Cannot control display brightness; screen may stay on with lid closed", "无法控制屏幕亮度，合盖后屏幕可能不灭")).font(.system(size: 11)).foregroundColor(Pal.battery.ink).lineLimit(2).fixedSize(horizontal: false, vertical: true) }.accessibilityElement(children: .combine)
-                    }
-                    if let resume = model.resumeLabel {
-                        HStack(spacing: 8) {
-                            Button(action: { if s.isPaused { store.toggleFromUser() } }) { Text(resume).font(.system(size: 12, weight: model.resumePrimary ? .semibold : .medium)).frame(maxWidth: .infinity).frame(height: 28) }.buttonStyle(Press(kind: model.resumePrimary ? .primary : .control))
-                            Button(action: { if s.isPaused { store.dispatch(.cancelSafetyPause) } }) { Text(L("Stay Off", "保持关闭")).font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity).frame(height: 28) }.buttonStyle(Press(kind: .control)).help(L("Cancels auto-resume and keeps StayLid off", "取消自动恢复，保持关闭"))
-                        }
-                    }
-                }
-            }.animation(Motion.toneCross, value: visual).keyHint(L("Space", "空格"), ui.showKeyHints).padding(.top, 12).padding(.horizontal, 12)
-
-            // Fixed-height 52pt Timer Strip
-            VStack(alignment: .leading, spacing: s.deadline != nil ? 6 : 8) {
-                if let dl = s.deadline {
-                    HStack {
-                        Text(s.isPaused ? L("Counting while paused", "暂停期间照常计时") : L("Auto-Off Timer", "定时关闭")).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary); Spacer(minLength: 4)
-                        Ticking(clock: clock) { Text(untilText(dl, now: $0)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
-                    }.frame(height: 16)
-                    HStack(spacing: 6) {
-                        Ticking(clock: clock) { now in
-                            let rem = max(0, dl - now.timeIntervalSince1970)
-                            Text(StayLidCore.formatRemaining(rem)).font(.system(size: 24, weight: .semibold, design: .rounded).monospacedDigit()).foregroundColor(s.isPaused ? model.tone.ink : Pal.primary).fixedSize(horizontal: true, vertical: false).accessibility(label: Text(L("Time remaining", "剩余时间"))).accessibility(value: Text(Pal.spokenDuration(rem)))
-                        }; Spacer(minLength: 4)
-                        if s.isOn {
-                            ForEach([(900.0, "+15m", L("Add 15 minutes", "增加 15 分钟")), (1800.0, "+30m", L("Add 30 minutes", "增加 30 分钟"))], id: \.0) { sec, lbl, a11y in
-                                Button(action: { store.dispatch(.extendTimer(seconds: sec)) }) { Text(lbl).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit()).frame(width: 46, height: 28) }.buttonStyle(Press(kind: .chip)).accessibility(label: Text(a11y))
-                            }
-                        }
-                        Button(action: { store.dispatch(.cancelTimer) }) { Text(s.isOn ? L("Cancel", "取消") : L("Cancel Timer", "取消定时")).font(.system(size: 12, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, s.isOn ? 7 : 10).frame(height: 28) }.buttonStyle(Press(kind: .plain)).accessibility(label: Text(L("Cancel Timer", "取消定时")))
-                    }.frame(height: 30)
-                } else {
-                    HStack {
-                        Text(s.isOn || s.isPaused ? L("Auto-Off Timer", "定时关闭") : L("Keep Awake For", "开启时长")).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary); Spacer(minLength: 4)
-                        if s.isOn && s.autoOffOnLidOpen {
-                            Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
-                                HStack(spacing: 3) {
-                                    Text(L("Off on lid open", "开盖自动关")).font(.system(size: 10.5, weight: .semibold))
-                                    Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
-                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 6).frame(height: 18).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                            }.buttonStyle(PlainButtonStyle()).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）"))
-                        } else if !s.isOn && !s.isPaused {
-                            Button(action: { store.enableUntilLidOpens() }) {
-                                HStack(spacing: 3.5) {
-                                    Image(systemName: "laptopcomputer").font(.system(size: 9.5, weight: .medium))
-                                    Text(L("Until lid opens", "开盖自动关")).font(.system(size: 10.5, weight: .medium))
-                                }.foregroundColor(Pal.secondary).padding(.horizontal, 7).frame(height: 20)
-                            }.buttonStyle(Press(kind: .chip, radius: 10)).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
-                                .help(L("Stay awake while closed, then turn off automatically when you open the lid (O)", "合盖期间保持运行，下次开盖时自动关闭（O）"))
-                        } else if s.isOn, let st = s.sessionStartedAt {
-                            Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
-                        }
-                    }.frame(height: 20)
-                    HStack(spacing: 6) {
-                        ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
-                            let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
-                            Button(action: { store.startTimer(duration: TimeInterval(mins * 60)); ui.closeDrawer() }) { Text(lbl).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit()).frame(maxWidth: .infinity).frame(height: 28) }
-                                .buttonStyle(Press(kind: .chip)).disabled(s.isBusy).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
-                        }
-                        Button(action: { ui.toggleDrawer() }) { Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .semibold)).foregroundColor(ui.drawerOpen ? Pal.primary : Pal.secondary).frame(width: 32, height: 28) }
-                            .buttonStyle(Press(kind: ui.drawerOpen ? .knob : .chip)).keyHint("T", ui.showKeyHints).help(L("Custom timer (T)", "自定义定时（T）")).accessibility(label: Text(L("Custom timer", "自定义定时"))).accessibility(value: Text(ui.drawerOpen ? L("Expanded", "已展开") : L("Collapsed", "已收起")))
-                    }.frame(height: 28)
-                }
-            }.padding(.top, 12).padding(.horizontal, 12).onChange(of: s.deadline != nil) { if $0 { ui.closeDrawer() } }
-
-            if ui.drawerOpen && s.deadline == nil {
-                Card(pad: 12, rimless: true) {
-                    VStack(spacing: 12) {
-                        Segmented(items: [(0, L("Duration", "按时长")), (1, L("Until Time", "到指定时刻"))], selection: ui.customMode, height: 26) { m in withAnimation(Motion.morphAnim) { ui.customMode = m } }
-                        if ui.customMode == 0 {
-                            Stepper3(dec: { ui.customMinutes = StayLidCore.stepCustomMinutes(ui.customMinutes, up: false, fine: NSEvent.modifierFlags.contains(.option)) }, inc: { ui.customMinutes = StayLidCore.stepCustomMinutes(ui.customMinutes, up: true, fine: NSEvent.modifierFlags.contains(.option)) }, canDec: ui.customMinutes > 1, canInc: ui.customMinutes < 1440, big: true, decA11y: L("Shorter", "缩短"), incA11y: L("Longer", "延长"), help: L("⌥-click: 1 minute", "按住 ⌥ 点按：1 分钟")) { durationReadout(ui.customMinutes) }.frame(height: 36)
-                        } else {
-                            Stepper3(dec: { guard store.surface?.commitFieldEditing() != false else { return }; ui.untilMinuteOfDay = StayLidCore.stepClockMinute(ui.untilMinuteOfDay, up: false, fine: NSEvent.modifierFlags.contains(.option)) }, inc: { guard store.surface?.commitFieldEditing() != false else { return }; ui.untilMinuteOfDay = StayLidCore.stepClockMinute(ui.untilMinuteOfDay, up: true, fine: NSEvent.modifierFlags.contains(.option)) }, canDec: true, canInc: true, big: true, decA11y: L("Earlier", "提前"), incA11y: L("Later", "推后"), help: L("⌥-click: 1 minute", "按住 ⌥ 点按：1 分钟")) { UntilTimeField(minuteOfDay: $ui.untilMinuteOfDay).frame(width: 146, height: 34) }.frame(height: 36)
-                        }
-                        HStack {
-                            Ticking(clock: clock) { Text(drawerSummary($0)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true) }
-                            Spacer(minLength: 6)
-                            if s.isOn && !s.autoOffOnLidOpen {
-                                Button(action: { store.enableUntilLidOpens(); ui.closeDrawer() }) {
-                                    Text(L("Until Open", "开盖关")).font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 28)
-                                }.buttonStyle(Press(kind: .control)).help(L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）"))
-                            }
-                            let btn = Button(action: {
-                                if ui.customMode == 0 { store.startTimer(duration: StayLidCore.clampedCustomDuration(hours: 0, minutes: ui.customMinutes)) }
-                                else { guard store.surface?.commitFieldEditing() != false else { return }; store.startTimer(duration: 0, deadline: StayLidCore.deadlineForClockTime(hour: ui.untilMinuteOfDay / 60, minute: ui.untilMinuteOfDay % 60, now: Date())) }
-                                ui.closeDrawer()
-                            }) { Text(L("Start Timer", "开始定时")).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14).frame(height: 28) }.buttonStyle(Press(kind: .primary)).disabled(s.isBusy).keyHint("↩", ui.showKeyHints && ui.customMode == 0)
-                            if ui.customMode == 0 { btn.keyboardShortcut(.defaultAction) } else { btn }
-                        }
-                    }
-                }.padding(.top, 10).padding(.horizontal, 12).transition(Motion.reduce ? .opacity : AnyTransition.opacity.combined(with: .offset(y: -4)))
-            }
-
+        VStack(alignment: .leading, spacing: 0) {
+            statusTile(s, model).padding(.top, 12).padding(.horizontal, 12)
+            powerLine(s)
+            timerSection(s, model).padding(.top, 14).padding(.horizontal, 12)
             if !s.isOn && !s.isPaused && !ui.drawerOpen, let last = s.lastSession {
                 HStack(spacing: 5) {
-                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 10, weight: .medium)).foregroundColor(Pal.secondary.opacity(0.75))
-                    Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).foregroundColor(Pal.secondary.opacity(0.85)).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 10, weight: .medium)).accessibility(hidden: true)
+                    Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
-                }.padding(.top, 9).padding(.horizontal, 14)
+                }.foregroundColor(Pal.tertiary).padding(.top, 8).padding(.horizontal, 16).accessibilityElement(children: .combine)
             }
-
-            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 12).padding(.horizontal, 12)
+            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 14).padding(.horizontal, 12)
             HStack {
                 Button(action: { ui.nav(.settings, forward: true) }) { HStack(spacing: 5) { Image(systemName: "gearshape").font(.system(size: 12)).accessibility(hidden: true); Text(L("Settings", "设置")).font(.system(size: 12, weight: .medium)) }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 28) }.buttonStyle(Press(kind: .plain)).keyHint("⌘,", ui.showKeyHints)
                 Spacer()
                 Button(action: { store.quitApp() }) { HStack(spacing: 5) { Image(systemName: "power").font(.system(size: 12)).accessibility(hidden: true); Text(L("Quit", "退出")).font(.system(size: 12, weight: .medium)) }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 28) }.buttonStyle(Press(kind: .plain)).keyHint("⌘Q", ui.showKeyHints)
-            }.frame(height: 32).padding(.horizontal, 6).padding(.bottom, 4)
+            }.frame(height: 36).padding(.horizontal, 10).padding(.vertical, 2)
         }
+    }
+
+    // MARK: Status tile — state, the single switch, and actions that only exist while on
+
+    @ViewBuilder private func statusTile(_ s: StayLidState, _ model: HeroModel) -> some View {
+        let switchShown = model.resumeLabel == nil, switchOn = visual == .on || visual == .turningOn
+        let canDim = s.isOn && s.lidClosed != true && store.backlight.available
+        Card(pad: 0) {
+            Button(action: { if !store.state.isBusy { store.toggleFromUser() } }) {
+                HStack(spacing: 10) {
+                    StateDisc(model: model, clock: clock, state: s, showBusy: showBusy)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.title).id(model.title).font(.system(size: 14, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1).transition(.opacity).keyHint(L("Space", "空格"), ui.showKeyHints && switchShown)
+                        Text(model.subtitle).id(model.subtitle).font(.system(size: 12)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true).transition(.opacity)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    if switchShown { HeroSwitch(isOn: switchOn, pressed: heroPressed && !s.isBusy).opacity(showBusy ? 0.5 : 1) }
+                }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 66).contentShape(Rectangle())
+                    .background(Pal.controlHover.opacity(heroHover && !s.isBusy ? 0.5 : 0))
+            }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
+                .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
+                .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
+                .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
+
+            if let resume = model.resumeLabel {
+                HStack(spacing: 8) {
+                    Button(action: { if s.isPaused { store.toggleFromUser() } }) { Text(resume).font(.system(size: 12, weight: model.resumePrimary ? .semibold : .medium)).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }.buttonStyle(Press(kind: model.resumePrimary ? .primary : .control)).keyHint(L("Space", "空格"), ui.showKeyHints)
+                    Button(action: { if s.isPaused { store.dispatch(.cancelSafetyPause) } }) { Text(L("Stay Off", "保持关闭")).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }.buttonStyle(Press(kind: .control)).help(L("Cancels auto-resume and keeps StayLid off", "取消自动恢复，保持关闭"))
+                }.padding(.horizontal, 14).padding(.bottom, 14)
+            }
+            if !store.cliLeaseLabels.isEmpty {
+                let leaseText = store.cliLeaseLabels.count == 1
+                    ? L("CLI holding for \(store.cliLeaseLabels[0])", "命令行保持运行：\(store.cliLeaseLabels[0])")
+                    : L("CLI holding for \(store.cliLeaseLabels.count) tasks", "命令行保持运行：\(store.cliLeaseLabels.count) 个任务")
+                tileDivider
+                HStack(spacing: 10) {
+                    rowGlyph("terminal", fill: Pal.awake.fill.opacity(0.14), ink: Pal.awake.ink)
+                    Text(leaseText).font(.system(size: 12.5)).foregroundColor(Pal.primary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 12).frame(height: 44).accessibilityElement(children: .combine)
+            }
+            if s.isOn && backlightWarning {
+                tileDivider
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundColor(Pal.battery.ink).frame(width: 50, height: 15)
+                    Text(L("Cannot control display brightness; screen may stay on with lid closed", "无法控制屏幕亮度，合盖后屏幕可能不灭")).font(.system(size: 11.5)).foregroundColor(Pal.battery.ink).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 12).padding(.vertical, 12).accessibilityElement(children: .combine)
+            }
+            if canDim {
+                tileDivider
+                Button(action: { store.dimScreenNow() }) {
+                    HStack(spacing: 10) {
+                        rowGlyph("display", fill: Pal.control, ink: Pal.primary.opacity(0.75))
+                        Text(L("Turn Off Screen Now", "立即熄灭屏幕")).font(.system(size: 13)).foregroundColor(Pal.primary).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true).keyHint("D", ui.showKeyHints)
+                    }.padding(.horizontal, 12).frame(height: 46).contentShape(Rectangle())
+                }.buttonStyle(Press(kind: .plain, radius: 0)).disabled(s.isBusy)
+                    .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
+                    .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
+                    .transition(.opacity)
+            }
+        }.animation(Motion.toneCross, value: visual)
+    }
+
+    private var tileDivider: some View { Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 72) }
+    private func rowGlyph(_ symbol: String, fill: Color, ink: Color) -> some View {
+        ZStack { Circle().fill(fill); Image(systemName: symbol).font(.system(size: 11, weight: .medium)).foregroundColor(ink) }.frame(width: 28, height: 28).frame(width: 50).accessibility(hidden: true)
+    }
+
+    // MARK: Power line — passive battery / guard / thermal context, one quiet caption under the status tile
+
+    @ViewBuilder private func powerLine(_ s: StayLidState) -> some View {
+        let hot = s.thermal.rawValue >= ThermalLevel.fair.rawValue
+        if s.battery != nil || hot {
+            HStack(spacing: 6) {
+                if let b = s.battery {
+                    let low = b.onBattery && s.batteryThreshold > 0 && (s.isAcOnly || b.percent <= s.batteryThreshold)
+                    let glyphCol = (!b.onBattery && b.isCharging) ? Pal.awake.fill : (low ? Pal.battery.ink : Pal.secondary)
+                    HStack(spacing: 4) {
+                        BatteryGlyph(percent: b.percent, onBattery: b.onBattery, isCharging: b.isCharging, color: glyphCol)
+                        Text("\(b.percent)%").font(.system(size: 11).monospacedDigit()).foregroundColor(low ? Pal.battery.ink : Pal.secondary)
+                        if b.onBattery, let m = b.minutesRemaining { Text(Pal.compactMinutes(m)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.tertiary) }
+                    }.fixedSize().accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
+                    Text("·").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true)
+                    Button(action: { ui.nav(.settings, forward: true) }) {
+                        let t = s.batteryThreshold, txt = t == 0 ? L("No Guard", "不限电量") : (s.isAcOnly ? L("AC Only", "仅插电") : L("Pause ≤\(t)%", "≤\(t)% 暂停")), near = b.onBattery && t > 0 && (s.isAcOnly || b.percent <= t + 5)
+                        HStack(spacing: 3) {
+                            Text(txt).font(.system(size: 11).monospacedDigit()).foregroundColor(near ? Pal.battery.ink : Pal.secondary).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundColor(Pal.tertiary)
+                        }.padding(.horizontal, 5).frame(height: 20).accessibilityElement(children: .ignore).accessibility(label: Text(L("Low-battery pause: \(txt)", "低电量暂停：\(txt)")))
+                    }.buttonStyle(Press(kind: .plain, radius: 10)).padding(.leading, -5).help(L("Low-battery pause — change in Settings", "低电量暂停 — 在设置中调整")).accessibility(hint: Text(L("Opens Settings", "打开设置")))
+                }
+                Spacer(minLength: 0)
+                if hot {
+                    Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
+                }
+            }.frame(height: 20).padding(.top, 8).padding(.horizontal, 16).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+        }
+    }
+
+    // MARK: Timer section — header + one tile holding presets, the custom drawer, or the live countdown
+
+    @ViewBuilder private func timerSection(_ s: StayLidState, _ model: HeroModel) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(s.deadline != nil ? (s.isPaused ? L("Counting while paused", "暂停期间照常计时") : L("Auto-Off Timer", "定时关闭")) : (s.isOn || s.isPaused ? L("Auto-Off Timer", "定时关闭") : L("Start with Timer", "定时开启")))
+                    .font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary).accessibility(addTraits: .isHeader)
+                Spacer(minLength: 4)
+                if let dl = s.deadline {
+                    Ticking(clock: clock) { Text(untilText(dl, now: $0)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
+                } else if s.isOn, let st = s.sessionStartedAt {
+                    Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
+                }
+            }.frame(height: 16).padding(.horizontal, 4)
+            Card(pad: 0) {
+                if let dl = s.deadline { countdown(dl, s, model) }
+                else {
+                    presets(s)
+                    if ui.drawerOpen {
+                        Rectangle().fill(Pal.hairline).frame(height: 1)
+                        drawer(s).transition(Motion.reduce ? .opacity : AnyTransition.opacity.combined(with: .offset(y: -4)))
+                    }
+                }
+            }
+        }.onChange(of: s.deadline != nil) { if $0 { ui.closeDrawer() } }
+    }
+
+    @ViewBuilder private func countdown(_ dl: TimeInterval, _ s: StayLidState, _ model: HeroModel) -> some View {
+        HStack(spacing: 6) {
+            Ticking(clock: clock) { now in
+                let rem = max(0, dl - now.timeIntervalSince1970)
+                Text(StayLidCore.formatRemaining(rem)).font(.system(size: 22, weight: .semibold, design: .rounded).monospacedDigit()).foregroundColor(s.isPaused ? model.tone.ink : Pal.primary).fixedSize(horizontal: true, vertical: false).accessibility(label: Text(L("Time remaining", "剩余时间"))).accessibility(value: Text(Pal.spokenDuration(rem)))
+            }
+            Spacer(minLength: 4)
+            if s.isOn {
+                ForEach([(900.0, "+15m", L("Add 15 minutes", "增加 15 分钟")), (1800.0, "+30m", L("Add 30 minutes", "增加 30 分钟"))], id: \.0) { sec, lbl, a11y in
+                    Button(action: { store.dispatch(.extendTimer(seconds: sec)) }) { Text(lbl).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit()).frame(width: 48, height: 28) }.buttonStyle(Press(kind: .control, radius: 7)).accessibility(label: Text(a11y))
+                }
+            }
+            Button(action: { store.dispatch(.cancelTimer) }) { Text(s.isOn ? L("Clear", "取消") : L("Cancel Timer", "取消定时")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundColor(Pal.secondary).padding(.horizontal, 7).frame(height: 28) }.buttonStyle(Press(kind: .plain, radius: 7)).padding(.trailing, -4).help(L("Cancel timer and keep StayLid on", "仅取消定时，StayLid 继续保持运行")).accessibility(label: Text(L("Cancel Timer", "取消定时")))
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+    }
+
+    @ViewBuilder private func presets(_ s: StayLidState) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
+                    let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
+                    Button(action: { store.startTimer(duration: TimeInterval(mins * 60)); ui.closeDrawer() }) { Text(lbl).font(.system(size: 12.5, weight: .semibold, design: .rounded).monospacedDigit()).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }
+                        .buttonStyle(Press(kind: .control, radius: 7)).disabled(s.isBusy).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
+                }
+            }
+            HStack(spacing: 0) {
+                if s.isOn && s.autoOffOnLidOpen {
+                    Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
+                            Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
+                        }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）")).accessibility(label: Text(L("Cancel auto-off on lid open", "取消开盖自动关闭")))
+                } else if !s.isPaused {
+                    Button(action: { store.enableUntilLidOpens(); ui.closeDrawer() }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
+                            Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
+                    }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
+                        .help(s.isOn ? L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）") : L("Turn StayLid on now, and turn it off automatically next time you open the lid (O)", "单次开启：合盖期间保持运行，下次开盖时自动关闭（O）"))
+                }
+                Spacer(minLength: 6)
+                Button(action: { ui.toggleDrawer() }) {
+                    HStack(spacing: 4) {
+                        Text(L("Custom", "自定义")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).rotationEffect(.degrees(ui.drawerOpen ? 180 : 0)).accessibility(hidden: true)
+                    }.foregroundColor(ui.drawerOpen ? Pal.primary : Pal.secondary).padding(.horizontal, 8).frame(height: 24)
+                }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.trailing, -8).keyHint("T", ui.showKeyHints).help(L("Custom timer (T)", "自定义定时（T）")).accessibility(label: Text(L("Custom timer", "自定义定时"))).accessibility(value: Text(ui.drawerOpen ? L("Expanded", "已展开") : L("Collapsed", "已收起")))
+            }.frame(height: 24)
+        }.padding(12)
+    }
+
+    @ViewBuilder private func drawer(_ s: StayLidState) -> some View {
+        VStack(spacing: 14) {
+            Segmented(items: [(0, L("Duration", "按时长")), (1, L("Until Time", "到指定时刻"))], selection: ui.customMode, height: 26) { m in withAnimation(Motion.morphAnim) { ui.customMode = m } }
+            if ui.customMode == 0 {
+                Stepper3(dec: { ui.customMinutes = StayLidCore.stepCustomMinutes(ui.customMinutes, up: false, fine: NSEvent.modifierFlags.contains(.option)) }, inc: { ui.customMinutes = StayLidCore.stepCustomMinutes(ui.customMinutes, up: true, fine: NSEvent.modifierFlags.contains(.option)) }, canDec: ui.customMinutes > 1, canInc: ui.customMinutes < 1440, big: true, decA11y: L("Shorter", "缩短"), incA11y: L("Longer", "延长"), help: L("⌥-click: 1 minute", "按住 ⌥ 点按：1 分钟")) { durationReadout(ui.customMinutes) }.frame(height: 38)
+            } else {
+                Stepper3(dec: { guard store.surface?.commitFieldEditing() != false else { return }; ui.untilMinuteOfDay = StayLidCore.stepClockMinute(ui.untilMinuteOfDay, up: false, fine: NSEvent.modifierFlags.contains(.option)) }, inc: { guard store.surface?.commitFieldEditing() != false else { return }; ui.untilMinuteOfDay = StayLidCore.stepClockMinute(ui.untilMinuteOfDay, up: true, fine: NSEvent.modifierFlags.contains(.option)) }, canDec: true, canInc: true, big: true, decA11y: L("Earlier", "提前"), incA11y: L("Later", "推后"), help: L("⌥-click: 1 minute", "按住 ⌥ 点按：1 分钟")) { UntilTimeField(minuteOfDay: $ui.untilMinuteOfDay).frame(width: 146, height: 34) }.frame(height: 38)
+            }
+            HStack {
+                Ticking(clock: clock) { Text(drawerSummary($0)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true) }
+                Spacer(minLength: 6)
+                let btn = Button(action: {
+                    if ui.customMode == 0 { store.startTimer(duration: StayLidCore.clampedCustomDuration(hours: 0, minutes: ui.customMinutes)) }
+                    else { guard store.surface?.commitFieldEditing() != false else { return }; store.startTimer(duration: 0, deadline: StayLidCore.deadlineForClockTime(hour: ui.untilMinuteOfDay / 60, minute: ui.untilMinuteOfDay % 60, now: Date())) }
+                    ui.closeDrawer()
+                }) { Text(s.isOn || s.isPaused ? L("Set Timer", "设定定时") : L("Start Timer", "定时开启")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 14).frame(height: 28) }.buttonStyle(Press(kind: .primary)).disabled(s.isBusy).keyHint("↩", ui.showKeyHints && ui.customMode == 0)
+                if ui.customMode == 0 { btn.keyboardShortcut(.defaultAction) } else { btn }
+            }
+        }.padding(.horizontal, 12).padding(.vertical, 14)
     }
 
     @ViewBuilder private func durationReadout(_ total: Int) -> some View {
@@ -2400,11 +2509,11 @@ struct SettingsPage: View {
                     .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal))
                     .help(L("Pauses StayLid at Critical thermal pressure and resumes automatically once it drops to Fair or lower.", "系统温度达到「过热」时暂停 StayLid，降到「偏热」或更低后自动恢复。"))
                 Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { store.dispatch(.setUnplugReminder($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), divider: ScreenLocker.available))
+                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), tone: Pal.battery, divider: ScreenLocker.available))
                     .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
                 if ScreenLocker.available {
                     Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), divider: false))
+                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, divider: false))
                         .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
                 }
             }.padding(.horizontal, 12)
@@ -2440,30 +2549,35 @@ struct SettingsPage: View {
                     }
                 }
                 VStack(spacing: 0) {
+                    let isInstalledCLI = store.cliInstalledPath != nil
                     let isUserLocalCLI = store.cliInstalledPath == CLIInstaller.userLocalPath
-                    Row(symbol: "terminal", tone: Pal.awake, on: store.cliInstalledPath != nil, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }, divider: !isUserLocalCLI) {
-                        if store.cliInstalledPath != nil {
-                            Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
-                                Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 22, height: 22)
-                            }.buttonStyle(Press(kind: .plain, radius: 6)).help(copiedCLI ? L("Copied", "已复制") : L("Copy 'staylid run -- '", "复制命令前缀"))
-                        }
-                        Button(action: { withAnimation(Motion.morphAnim) { if store.cliInstalledPath != nil { store.uninstallCLI() } else { store.installCLI() } } }) {
-                            Text(store.cliInstalledPath != nil ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                    Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Run staylid run -- <cmd> in Terminal", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
+                        Button(action: { withAnimation(Motion.morphAnim) { if isInstalledCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
+                            Text(isInstalledCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                         }.buttonStyle(Press(kind: .chip, radius: 11))
                     }.help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
-                    if isUserLocalCLI {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(#"export PATH="$HOME/.local/bin:$PATH""#)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(Pal.tertiary)
-                                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 7)
-                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                    if isInstalledCLI {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text("staylid run -- <cmd>").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
+                                Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
+                                    Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
+                                }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedCLI ? L("Copied", "已复制") : L("Copy 'staylid run -- '", "复制命令前缀")).accessibility(label: Text(L("Copy CLI command prefix", "复制命令行前缀")))
+                                Spacer()
+                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
+                            if isUserLocalCLI {
+                                Text(#"export PATH="$HOME/.local/bin:$PATH""#)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(Pal.secondary)
+                                    .padding(.leading, 44).padding(.trailing, 12)
+                            }
+                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
                         }.transition(.opacity)
                     }
                 }
                 VStack(spacing: 0) {
                     Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
-                        .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), divider: false))
+                        .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
                         .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
                     if store.urlAutomationEnabled {
                         HStack(spacing: 6) {
@@ -2491,7 +2605,8 @@ struct SettingsPage: View {
                         }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Open Users & Groups in System Preferences", "打开系统偏好设置中的「用户与群组」"))
                     }
                 }
-                Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 132) }
+                Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { store.setAppearance($0) }.frame(width: 146) }
+                Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 146) }
             }.padding(.horizontal, 12)
 
             Card {
@@ -2549,6 +2664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleGetURL(_:withReply:)), forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
     }
     func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.appearance = AppAppearance.current.nsAppearance
         Log.write("=== Launch StayLid v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") / macOS \(ProcessInfo.processInfo.operatingSystemVersionString) ===")
         guard checkLocation(), replaceOtherInstances() else { NSApp.terminate(nil); return }
         let nc = UNUserNotificationCenter.current()
