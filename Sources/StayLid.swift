@@ -1925,7 +1925,7 @@ final class StatusPanelController {
                     c.duration = Motion.layoutDur
                     c.timingFunction = Motion.layoutCurve
                     c.allowsImplicitAnimation = true
-                    s.panel.animator().setFrame(f, display: false)
+                    s.panel.animator().setFrame(f, display: true)
                 }, completionHandler: { [weak self] in
                     guard let s = self, s.generation == gen, s.isShown else { return }
                     s.panel.invalidateShadow()
@@ -1933,7 +1933,7 @@ final class StatusPanelController {
             } else {
                 NSAnimationContext.runAnimationGroup { c in
                     c.duration = 0
-                    s.panel.animator().setFrame(f, display: false)
+                    s.panel.animator().setFrame(f, display: true)
                 }
                 s.panel.invalidateShadow()
             }
@@ -1975,15 +1975,19 @@ final class StatusPanelController {
 
 // MARK: - Reusable Primitives (Claude Opus 5.5 Slim Blueprint)
 
-private struct PageHeightProbe: NSViewRepresentable {
-    let page: PanelPage; let activePage: PanelPage; let onMeasure: (CGFloat) -> Void
-    func makeNSView(context: Context) -> ProbeView { let v = ProbeView(); v.update(page, activePage, onMeasure); return v }
-    func updateNSView(_ v: ProbeView, context: Context) { v.update(page, activePage, onMeasure) }
-    final class ProbeView: NSView {
-        private var page: PanelPage = .home, active: PanelPage = .home, onMeasure: ((CGFloat) -> Void)?, last: CGFloat = 0
-        func update(_ p: PanelPage, _ a: PanelPage, _ cb: @escaping (CGFloat) -> Void) { if active != p && a == p { last = 0 }; page = p; active = a; onMeasure = cb; report() }
-        override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); report() }; override func layout() { super.layout(); report() }; override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); report() }
-        private func report() { guard page == active, bounds.height >= 180, abs(bounds.height - last) > 0.5 else { return }; last = bounds.height; onMeasure?(bounds.height) }
+private struct PageHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > value { value = next }
+    }
+}
+
+private extension View {
+    func measurePageHeight(_ page: PanelPage, active: PanelPage) -> some View {
+        background(GeometryReader { g in
+            Color.clear.preference(key: PageHeightKey.self, value: (page == active && g.size.height >= 180) ? g.size.height : 0)
+        })
     }
 }
 
@@ -2237,7 +2241,12 @@ struct HeroModel {
     init(state s: StayLidState, visual: DisplayPhase, backlightWarning: Bool) {
         switch visual {
         case .on, .turningOff:
-            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed, ends on reopen", "已合盖，再开盖后结束单次会话") : L("Close lid, ends on reopen", "待合盖，再开盖后结束单次会话")) : nil
+            let hasOtherOwner = s.cliLeaseCount > 0 || s.scheduleHeldWindowID != nil
+            let oneShotSub: String? = s.autoOffOnLidOpen ? (
+                hasOtherOwner
+                    ? (s.lidClosedSeenWhileArmed ? L("Closed, one-shot ends on reopen", "已合盖，再开盖后取消单次") : L("One-shot ends on reopen", "合盖后保持，再开盖取消单次"))
+                    : (s.lidClosedSeenWhileArmed ? L("Lid closed, off on reopen", "已合盖，再开盖后关闭") : L("Stays on until lid reopens", "合盖后保持，再开盖关闭"))
+            ) : nil
             let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed (external display)", "已合盖（外接显示器）") : (s.backlightDimmed ? L("Lid closed, display off", "已合盖，屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
@@ -2315,11 +2324,13 @@ struct PanelRoot: View {
         let _ = store.language; let _ = store.appearance
         let stack = ZStack(alignment: .top) {
             switch ui.page {
-            case .home: HomePage(store: store, ui: ui, clock: clock).background(PageHeightProbe(page: .home, activePage: ui.page) { ui.reportHeight($0, for: .home) }).transition(Motion.pageTransition(forward: ui.navForward))
-            case .settings: SettingsPage(store: store, ui: ui).background(PageHeightProbe(page: .settings, activePage: ui.page) { ui.reportHeight($0, for: .settings) }).transition(Motion.pageTransition(forward: ui.navForward))
-            case .about: AboutPage(store: store, ui: ui).background(PageHeightProbe(page: .about, activePage: ui.page) { ui.reportHeight($0, for: .about) }).transition(Motion.pageTransition(forward: ui.navForward))
+            case .home: HomePage(store: store, ui: ui, clock: clock).measurePageHeight(.home, active: ui.page).transition(Motion.pageTransition(forward: ui.navForward))
+            case .settings: SettingsPage(store: store, ui: ui).measurePageHeight(.settings, active: ui.page).transition(Motion.pageTransition(forward: ui.navForward))
+            case .about: AboutPage(store: store, ui: ui).measurePageHeight(.about, active: ui.page).transition(Motion.pageTransition(forward: ui.navForward))
             }
-        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).id(ui.a11yEpoch)
+        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true)
+            .onPreferenceChange(PageHeightKey.self) { h in if h >= 180 { ui.reportHeight(h, for: ui.page) } }
+            .id(ui.a11yEpoch)
         ScrollView(.vertical, showsIndicators: false) { stack }
             .frame(width: Pal.panelWidth, alignment: .top)
             .frame(maxHeight: .infinity, alignment: .top)
@@ -2520,10 +2531,10 @@ struct HomePage: View {
                     Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(s.lidClosedSeenWhileArmed ? L("Ends on Reopen", "再开盖即结束") : L("Ends on Reopen", "待合盖，开盖后结束")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot armed: closes lid → stays awake → ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on. Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时结束本次单次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行。点击取消（O）。")).accessibility(label: Text(L("Cancel auto-off on lid reopen", "取消单次合盖自动关闭")))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot active: stays awake while closed, then turns off when you reopen the lid (an active schedule or CLI task can keep StayLid on). Click to cancel (O).", "已开启单次合盖：下次合盖期间保持运行，再开盖时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）。点击取消（O）。")).accessibility(label: Text(L("Cancel This Close Only", "取消单次合盖")))
                 } else if !s.isPaused {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
@@ -2531,7 +2542,7 @@ struct HomePage: View {
                             Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
-                        .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。"))
+                        .help(s.isOn ? L("Stays awake the next time you close the lid, then turns off automatically when you reopen it (an active schedule or CLI task can keep StayLid on) (O).", "本次合盖期间保持运行，等你下次再打开盖子时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）（O）。") : L("Turns StayLid on for your next lid close, then turns off automatically when you reopen it (an active schedule or CLI task can keep StayLid on) (O).", "开启并在下次合盖期间保持运行，再打开盖子时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）（O）。"))
                 }
                 Spacer(minLength: 6)
                 Button(action: { ui.toggleDrawer() }) {
@@ -2618,6 +2629,12 @@ struct SettingsPage: View {
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
+        let dayButtons: [(Int, String, String)] = [
+            (1, L("Mo", "一"), L("Monday", "星期一")), (2, L("Tu", "二"), L("Tuesday", "星期二")),
+            (3, L("We", "三"), L("Wednesday", "星期三")), (4, L("Th", "四"), L("Thursday", "星期四")),
+            (5, L("Fr", "五"), L("Friday", "星期五")), (6, L("Sa", "六"), L("Saturday", "星期六")),
+            (0, L("Su", "日"), L("Sunday", "星期日"))
+        ]
         VStack(alignment: .leading, spacing: 10) {
             PageHeader(title: L("Settings", "设置"), showHints: ui.showKeyHints) { ui.nav(.home, forward: false) }
             Card(title: L("Safety & Power", "安全与电源")) {
@@ -2648,7 +2665,7 @@ struct SettingsPage: View {
                     Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.layoutAnim) { store.updateSchedule(next) } }))
                         .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Auto on/off on a daily window", "按固定时间段自动开启与关闭"), divider: !s.schedule.enabled))
                         .zIndex(1)
-                        .help(L("Automatically turn StayLid on and off on a daily, weekday, or weekend window.", "按每天、工作日或周末的固定时间段自动开启与关闭 StayLid。"))
+                        .help(L("Automatically turn StayLid on and off on a daily, weekday, weekend, or custom weekly schedule.", "按每天、工作日、周末或自定义星期几的固定时间段自动开启与关闭 StayLid。"))
                     if s.schedule.enabled {
                         VStack(spacing: 8) {
                             HStack(spacing: 8) {
@@ -2668,6 +2685,23 @@ struct SettingsPage: View {
                             }.padding(.top, 2).padding(.horizontal, 12)
                             Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
                                 var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
+                            }.padding(.horizontal, 12)
+                            HStack(spacing: 4) {
+                                ForEach(dayButtons, id: \.0) { bit, lbl, a11y in
+                                    let on = (s.schedule.clampedMask & (1 << bit)) != 0
+                                    Button(action: {
+                                        let toggled = s.schedule.clampedMask ^ (1 << bit)
+                                        guard toggled != 0 else { return }
+                                        var n = s.schedule; n.weekdayMask = toggled; store.updateSchedule(n)
+                                    }) {
+                                        Text(lbl).font(.system(size: 11, weight: on ? .semibold : .medium))
+                                            .foregroundColor(on ? .white : Pal.secondary)
+                                            .frame(maxWidth: .infinity).frame(height: 24)
+                                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Pal.awake.fill : Pal.control))
+                                            .contentShape(Rectangle())
+                                    }.buttonStyle(PlainButtonStyle()).animation(Motion.knobSpring, value: on)
+                                        .accessibility(label: Text(a11y)).accessibility(addTraits: on ? .isSelected : [])
+                                }
                             }.padding(.horizontal, 12)
                             Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
                                 .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
