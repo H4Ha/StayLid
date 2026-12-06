@@ -1,15 +1,16 @@
 // ============================================================
-//  StayLid v1.1 Model-Check & Property-Based Test Engine
+//  StayLid v1.2.2 Model-Check & Property-Based Test Engine
 //  (Compiled directly with Sources/StayLidCore.swift)
 //
-//  1. Deterministic regression scenarios S1–S81 (virtual clock)
-//  2. Property-based tests covering all 22 historical & newly found bugs (B1–B22)
-//     across 25,000 randomized traces + 40,000 pure-helper property checks
+//  1. Deterministic regression scenarios S1–S101 (virtual clock)
+//  2. Property-based tests covering all 40 historical & newly found bugs (B1–B40)
+//     and 50 invariants (I1–I50) across 25,000 randomized traces + 125,000+ helper checks
 //  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
 //     the reducer state:
 //     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
 //     - 3B: v1.1 domain (Thermal Guard + AC-Only + persisted-launch seeds) +
 //           bounded SafeOff reachability check
+//     - 3C: v1.2 composition domain (Schedule + CLI + One-Shot + Manual Dim + Wake)
 // ============================================================
 
 import Dispatch
@@ -1127,6 +1128,18 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         }
         // I44: no dangling awake owner while completely off, unpaused, idle, not restoring, and not terminating
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.wantsAwake { return 44 }
+        // I45: lidClosedSeenWhileArmed only exists while one-shot is armed or pending enable
+        if after.lidClosedSeenWhileArmed && !after.autoOffOnLidOpen && !after.pendingAutoOffOnEnable { return 45 }
+        // I46: pending timer enable fields only exist while op is .enabling
+        if (after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil) && !after.isEnabling { return 46 }
+        // I47: timerRetryAt only exists while on with an active deadline and not terminating
+        if after.timerRetryAt != nil && (!after.isOn || after.deadline == nil || after.terminating) { return 47 }
+        // I48: pendingRestore never coexists with isOn, isBusy, or terminating
+        if after.pendingRestore != nil && (after.isOn || after.isBusy || after.terminating) { return 48 }
+        // I49: pendingDimAt only exists while canDimNow is true
+        if after.pendingDimAt != nil && !after.canDimNow { return 49 }
+        // I50: sessionStartedAt never leaks when off or terminating, and autoOffOnLidOpen never exists without userHeld
+        if (after.sessionStartedAt != nil && (!after.isOn || after.terminating)) || (after.autoOffOnLidOpen && !after.userHeld) { return 50 }
     } else {
         // I30: uninstalled clears all v1.2 state
         if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
@@ -1586,6 +1599,201 @@ func runPropertyTests(traceCount: Int = 25_000) {
         guard !s4.isOn && !s4.wantsAwake && !s4.shouldRestoreOnLaunch && s4.deadline == nil else { propertyFailure = "B34e3 VIOLATED: CLI session left StayLid on or kept stale deadline after lease ended"; return }
         helperChecks += 8
     }
+    // B35: 7-day DailySchedule weekdayMask clamping & nextBoundaryDelay monotonicity/upper bound
+    do {
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        for rawMask in [-1, 0, 128, 255, 1, 0b0111110, 0b1000001, 0b1111111] {
+            let s = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: rawMask, acOnly: false)
+            guard s.weekdayMask == (rawMask & 0x7F) else { propertyFailure = "B35 weekdayMask clamping mismatch for \(rawMask)"; return }
+            if (rawMask & 0x7F) == 0 {
+                guard !s.isValid && s.nextBoundaryDelay(at: Date(timeIntervalSinceReferenceDate: 800_000_000), calendar: cal) == nil else {
+                    propertyFailure = "B35 empty weekdayMask should be invalid"; return
+                }
+            }
+            helperChecks += 1
+        }
+        for _ in 0..<1_000 {
+            let mask = 1 + rng.int(127)
+            let start = rng.int(1440), end = (start + 1 + rng.int(1439)) % 1440
+            let s = DailySchedule(enabled: true, startMinute: start, endMinute: end, weekdayMask: mask, acOnly: rng.bool())
+            let dt = Date(timeIntervalSinceReferenceDate: 757_382_400 + Double(rng.int(31_536_000)))
+            guard let d = s.nextBoundaryDelay(at: dt, calendar: cal), d > 0 && d <= 7 * 86_400 + 7_200 else {
+                propertyFailure = "B35 nextBoundaryDelay out of bounds for mask=\(mask)"; return
+            }
+            helperChecks += 1
+        }
+    }
+    // B36: Differential oracle — deadlineForClockTime fast Gregorian path matches Calendar.nextDate across DST & non-DST zones
+    do {
+        let tzIDs = ["America/Los_Angeles", "America/New_York", "Europe/London", "Australia/Lord_Howe", "Asia/Tokyo", "UTC"]
+        let cals: [Calendar] = tzIDs.compactMap { id in
+            guard let tz = TimeZone(identifier: id) else { return nil }
+            var c = Calendar(identifier: .gregorian); c.timeZone = tz; return c
+        }
+        // DST transition anchors + leap day + fractional seconds + out-of-range hour/minute clamping
+        let anchors: [TimeInterval] = [
+            763_178_400, // 2025-03-09 US spring forward
+            783_741_600, // 2025-11-02 US fall back
+            803_251_800, // 2026-06-15 summer
+            857_174_400, // 2028-02-29 leap day
+        ]
+        for cal in cals {
+            for base in anchors {
+                for frac in [0.0, 0.25, 0.5, 0.999] {
+                    let dt = Date(timeIntervalSinceReferenceDate: base + frac)
+                    for (h, m) in [(-5, 0), (0, 0), (1, 30), (2, 15), (14, 30), (23, 59), (25, 75)] {
+                        let fast = StayLidCore.deadlineForClockTime(hour: h, minute: m, now: dt, calendar: cal)
+                        let ref = StayLidCore.deadlineForClockTimeReference(hour: h, minute: m, now: dt, calendar: cal)
+                        guard abs(fast.timeIntervalSince(ref)) < 1e-6 else {
+                            propertyFailure = "B36 deadlineForClockTime mismatch tz=\(cal.timeZone.identifier) h=\(h) m=\(m) dt=\(dt): fast=\(fast) ref=\(ref)"; return
+                        }
+                        helperChecks += 1
+                    }
+                }
+            }
+        }
+        for _ in 0..<2_000 {
+            let cal = cals[rng.int(cals.count)]
+            let dt = Date(timeIntervalSinceReferenceDate: 757_382_400 + Double(rng.int(63_072_000)) + Double(rng.int(1000)) / 1000.0)
+            let h = rng.int(26) - 1, m = rng.int(64) - 2
+            let fast = StayLidCore.deadlineForClockTime(hour: h, minute: m, now: dt, calendar: cal)
+            let ref = StayLidCore.deadlineForClockTimeReference(hour: h, minute: m, now: dt, calendar: cal)
+            guard abs(fast.timeIntervalSince(ref)) < 1e-6 else {
+                propertyFailure = "B36 random deadlineForClockTime mismatch tz=\(cal.timeZone.identifier) h=\(h) m=\(m)"; return
+            }
+            helperChecks += 1
+        }
+    }
+    // B37: Differential oracles — parseDurationMinutes, sanitizeLeaseLabel, formatCompactBadge
+    do {
+        let durCases = [
+            "", "   \t\n ", "0", "-5", "+5", "+0", "+", "+1h", "1", "90", "1440", "99999",
+            "99999999999999999999", "99999999999999999999h", "0h0m", "1h0m", "0h1m",
+            " 2h30m ", "1H15M", "1h30", "h", "m", "1hm", "1h 30m", "1x", "abc",
+            "\u{00A0}30m", "1\u{0660}m", "\u{0662}h\u{0663}\u{0660}m", "  \u{2000}45  ",
+            "+1234567890123456789012345", "1h2h3m4m"
+        ]
+        for s in durCases {
+            guard StayLidCore.parseDurationMinutes(s) == StayLidCore.parseDurationMinutesReference(s) else {
+                propertyFailure = "B37a parseDurationMinutes mismatch for \(s.debugDescription)"; return
+            }
+            helperChecks += 1
+        }
+        let durChars: [Character] = ["0", "1", "5", "9", "h", "H", "m", "M", " ", "\t", "\n", "+", "-", "x", "\u{00A0}"]
+        for _ in 0..<2_000 {
+            let n = rng.int(10)
+            var s = ""; s.reserveCapacity(n)
+            for _ in 0..<n { s.append(durChars[rng.int(durChars.count)]) }
+            guard StayLidCore.parseDurationMinutes(s) == StayLidCore.parseDurationMinutesReference(s) else {
+                propertyFailure = "B37a random parseDurationMinutes mismatch for \(s.debugDescription)"; return
+            }
+            helperChecks += 1
+        }
+
+        let lblCases = [
+            "", "   ", "\t\n\r\u{0000}\u{001F}\u{007F}", "  xcodebuild  ",
+            String(repeating: "a", count: 30) + "   b",
+            String(repeating: "a", count: 30) + "     ",
+            String(repeating: "a", count: 32) + "xyz",
+            "a\u{0000}b\u{0007}c\n d",
+            "构建测试任务 🚀🔥 — 很长的中文和Emoji标签不会被截断成非法UTF8",
+            "\u{00A0}  中文 \u{000B} 标签  \u{00A0}",
+            "e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}"
+        ]
+        for s in lblCases {
+            let fast = StayLidCore.sanitizeLeaseLabel(s)
+            let ref = StayLidCore.sanitizeLeaseLabelReference(s)
+            guard fast == ref && fast.utf8.count <= 32 && !fast.isEmpty else {
+                propertyFailure = "B37b sanitizeLeaseLabel mismatch for \(s.debugDescription): fast=\(fast.debugDescription) ref=\(ref.debugDescription)"; return
+            }
+            helperChecks += 1
+        }
+        let lblChars: [Character] = ["a", "Z", "0", " ", "\t", "\n", "\u{0000}", "\u{007F}", "-", "_", "中", "🚀"]
+        for _ in 0..<2_000 {
+            let n = rng.int(48)
+            var s = ""; s.reserveCapacity(n)
+            for _ in 0..<n { s.append(lblChars[rng.int(lblChars.count)]) }
+            let fast = StayLidCore.sanitizeLeaseLabel(s)
+            let ref = StayLidCore.sanitizeLeaseLabelReference(s)
+            guard fast == ref && fast.utf8.count <= 32 && !fast.isEmpty else {
+                propertyFailure = "B37b random sanitizeLeaseLabel mismatch for \(s.debugDescription)"; return
+            }
+            helperChecks += 1
+        }
+
+        func refCompactBadge(_ seconds: TimeInterval) -> String {
+            let t = seconds > 0 ? (Int(exactly: seconds.rounded(.up)) ?? Int.max) : 0
+            if t >= 3600 { let h = t / 3600, m = (t % 3600) / 60; return m > 0 ? "\(h)h\(m)m" : "\(h)h" }
+            return t >= 60 ? "\(t / 60)m" : "\(t)s"
+        }
+        for sec in [-10.0, 0.0, 0.1, 1.0, 59.0, 59.1, 60.0, 60.1, 3599.0, 3599.5, 3600.0, 3601.0, 3660.0, 86400.0, .nan, -.infinity, .infinity, 1e30] as [TimeInterval] {
+            guard StayLidCore.formatCompactBadge(sec) == refCompactBadge(sec) else {
+                propertyFailure = "B37c formatCompactBadge mismatch for \(sec)"; return
+            }
+            helperChecks += 1
+        }
+        for _ in 0..<1_000 {
+            let sec = Double(rng.int(200_000)) - 5.0 + Double(rng.int(1000)) / 1000.0
+            guard StayLidCore.formatCompactBadge(sec) == refCompactBadge(sec) else {
+                propertyFailure = "B37c random formatCompactBadge mismatch for \(sec)"; return
+            }
+            helperChecks += 1
+        }
+    }
+    // B38 (I45): Paused-session one-shot enable failure never leaks lidClosedSeenWhileArmed
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.pauseReason = rng.bool() ? .battery : .thermal
+        s.shouldRestoreOnLaunch = true; s.userHeld = true
+        s.battery = BatteryReading(onBattery: true, percent: 15); s.batteryThreshold = 20
+        s.lidClosed = false
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .requestEnable(safetyConsent: true, timerDuration: nil, thermalConsent: true, autoOffOnLidOpen: true), now: 5000, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .lidChanged(closed: true, clamshellCausesSleep: true), now: 5001, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: 5002, sink: &fx)
+        guard !s.lidClosedSeenWhileArmed && !s.autoOffOnLidOpen && !s.pendingAutoOffOnEnable else {
+            propertyFailure = "B38 VIOLATED: failed one-shot enable while paused leaked lidClosedSeenWhileArmed"; return
+        }
+        helperChecks += 1
+    }
+    // B39 (I47): Canceling timer (via cancelTimer or one-shot lid open) during in-flight .disabling(.timer) never leaks timerRetryAt or emits timerOffFailed on failure
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.deadline = 5000; s.timerTotalDuration = 60
+        s.battery = BatteryReading(onBattery: false, percent: 100)
+        let useOneShot = rng.bool()
+        if useOneShot { s.autoOffOnLidOpen = true; s.lidClosed = true; s.lidClosedSeenWhileArmed = true }
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .timerTick, now: 5000, sink: &fx)
+        if useOneShot {
+            StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: 5001, sink: &fx)
+        } else {
+            StayLidCore.reduceInto(&s, event: .cancelTimer, now: 5001, sink: &fx)
+        }
+        let failFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5002)
+        guard s.timerRetryAt == nil && !failFx.contains(.notify(.timerOffFailed)) else {
+            propertyFailure = "B39 VIOLATED: failed timer disable after cancel/lid-open leaked timerRetryAt or timerOffFailed"; return
+        }
+        helperChecks += 1
+    }
+    // B40 (I49): pendingDimAt never persists when !canDimNow across lidChanged/lidTick/wake/displayWake/backlightDimResult
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.lidClosed = true; s.clamshellCausesSleep = true
+        s.battery = BatteryReading(onBattery: false, percent: 100); s.pendingDimAt = 5000.5
+        var fx = EffectMask()
+        switch rng.int(5) {
+        case 0: StayLidCore.reduceInto(&s, event: .lidChanged(closed: true, clamshellCausesSleep: false), now: 5000.2, sink: &fx)
+        case 1: StayLidCore.reduceInto(&s, event: .lidTick(lidClosed: true, clamshellCausesSleep: false), now: 5000.2, sink: &fx)
+        case 2: StayLidCore.reduceInto(&s, event: .wake(sleepDisabled: true, battery: s.battery, thermal: .nominal, lidClosed: false, ruleAvailable: true), now: 5000.2, sink: &fx)
+        case 3: StayLidCore.reduceInto(&s, event: .displayWake(lidClosed: false), now: 5000.2, sink: &fx)
+        default: StayLidCore.reduceInto(&s, event: .backlightDimResult(ok: true), now: 5000.2, sink: &fx)
+        }
+        guard s.pendingDimAt == nil || s.canDimNow else {
+            propertyFailure = "B40 VIOLATED: stale pendingDimAt persisted while !canDimNow"; return
+        }
+        helperChecks += 1
+    }
 }
 
 // MARK: - Part 3: Multi-Core Bit-Packed BFS Model Check (Canonical Abstraction)
@@ -1805,6 +2013,14 @@ struct ShardPtrBox: @unchecked Sendable {
     let ptr: UnsafeMutablePointer<FlatUInt64Set>
 }
 
+final class BFSShardWorkerBox {
+    var trans = 0, live = 0, stuck = 0, ce: String? = nil
+    var shards: [ContiguousArray<UInt64>]
+    init(shardCount: Int, cap: Int) {
+        shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a }
+    }
+}
+
 /// Multi-core level-synchronous BFS over representative reducer states.
 /// Uses thread-local shard buffers (zero false sharing, zero ARC, zero COW in inner loop)
 /// and parallel per-shard deduplication between BFS levels.
@@ -1851,15 +2067,8 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
         }
     }
 
-    final class WorkerBox {
-        var trans = 0, live = 0, stuck = 0, ce: String? = nil
-        var shards: [ContiguousArray<UInt64>]
-        init(shardCount: Int, cap: Int) {
-            shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a }
-        }
-    }
-    let workerBoxes = (0..<workers).map { _ in WorkerBox(shardCount: shardCount, cap: includeThermalAndAcOnly ? 4096 : 1024) }
-    let nextShards = (0..<shardCount).map { _ -> WorkerBox in WorkerBox(shardCount: 1, cap: includeThermalAndAcOnly ? 16_384 : 4096) }
+    let workerBoxes = (0..<workers).map { _ in BFSShardWorkerBox(shardCount: shardCount, cap: includeThermalAndAcOnly ? 4096 : 1024) }
+    let nextShards = (0..<shardCount).map { _ -> BFSShardWorkerBox in BFSShardWorkerBox(shardCount: 1, cap: includeThermalAndAcOnly ? 16_384 : 4096) }
 
     while !frontier.isEmpty && res.visitedStates < maxStates {
         let levelCount = frontier.count
@@ -2306,13 +2515,8 @@ func runV120FormalVerifier(maxStates: Int = 1_500_000) -> FormalResult {
         }
     }
 
-    final class WBox {
-        var trans = 0, live = 0, stuck = 0, ce: String? = nil
-        var shards: [ContiguousArray<UInt64>]
-        init(shardCount: Int, cap: Int) { shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a } }
-    }
-    let wBoxes = (0..<workers).map { _ in WBox(shardCount: shardCount, cap: 2048) }
-    let nextShards = (0..<shardCount).map { _ in WBox(shardCount: 1, cap: 8192) }
+    let wBoxes = (0..<workers).map { _ in BFSShardWorkerBox(shardCount: shardCount, cap: 2048) }
+    let nextShards = (0..<shardCount).map { _ in BFSShardWorkerBox(shardCount: 1, cap: 8192) }
 
     while !frontier.isEmpty && res.visitedStates < maxStates {
         let levelCount = frontier.count
@@ -2482,10 +2686,10 @@ let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.2.0 Verification Report ===")
+print("=== StayLid v1.2.2 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B34, I1–I44): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B40, I1–I50): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,

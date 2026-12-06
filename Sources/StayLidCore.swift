@@ -59,7 +59,7 @@ struct DailySchedule: Equatable, Hashable {
     }
 
     static let maskEveryDay = 0b1111111, maskWeekdays = 0b0111110, maskWeekends = 0b1000001
-    private static let appleEpochOffset: Int64 = 978_307_200 // 2001-01-01 - 1970-01-01
+    static let appleEpochOffset: Int64 = 978_307_200 // 2001-01-01 - 1970-01-01
     @inline(__always) var clampedStart: Int { Int(_start) }
     @inline(__always) var clampedEnd: Int { Int(_end) }
     @inline(__always) var clampedMask: Int { Int(_mask) & 0x7F }
@@ -111,12 +111,13 @@ struct DailySchedule: Equatable, Hashable {
 
     /// O(1) Gregorian fast path when no DST/offset transition exists inside `[date - 2d, date + horizonDays]`.
     @inline(__always)
-    private func fastGregorianLocal(at date: Date, calendar: Calendar, horizonDays: Int) -> (dayIndex: Int64, nowRefSec: Double, offset: Int64)? {
+    static func fastGregorianLocal(at date: Date, calendar: Calendar, horizonDays: Int) -> (dayIndex: Int64, nowRefSec: Double, offset: Int64)? {
         guard calendar.identifier == .gregorian else { return nil }
         let refSec = date.timeIntervalSinceReferenceDate
-        guard let offset = Self.dstCache.lookup(tz: calendar.timeZone, refSec: refSec, horizonDays: horizonDays),
+        guard refSec.isFinite && abs(refSec) < 1e11 else { return nil }
+        guard let offset = dstCache.lookup(tz: calendar.timeZone, refSec: refSec, horizonDays: horizonDays),
               offset.isMultiple(of: 60) else { return nil }
-        let unixSec = Int64(floor(refSec)) + Self.appleEpochOffset
+        let unixSec = Int64(floor(refSec)) + appleEpochOffset
         let localSec = unixSec + offset
         let dayIdx = localSec >= 0 ? (localSec / 86_400) : ((localSec - 86_399) / 86_400)
         return (dayIdx, refSec, offset)
@@ -174,7 +175,7 @@ struct DailySchedule: Equatable, Hashable {
     /// Returns a stable DST-safe window occurrence ID if `date` falls inside an active window.
     func activeWindowID(at date: Date, calendar: Calendar = .current) -> Int? {
         guard isValid else { return nil }
-        if let f = fastGregorianLocal(at: date, calendar: calendar, horizonDays: 2) {
+        if let f = Self.fastGregorianLocal(at: date, calendar: calendar, horizonDays: 2) {
             let mask = clampedMask, startSec = Int64(clampedStart * 60)
             let endSec = Int64((clampedStart > clampedEnd ? 1440 : 0) * 60 + clampedEnd * 60)
             for dayOffset in (-1 as Int64)...0 {
@@ -194,7 +195,7 @@ struct DailySchedule: Equatable, Hashable {
     /// Seconds until the next schedule boundary (start or end of a window), for zero-polling timer scheduling.
     func nextBoundaryDelay(at date: Date, calendar: Calendar = .current) -> TimeInterval? {
         guard isValid else { return nil }
-        if let f = fastGregorianLocal(at: date, calendar: calendar, horizonDays: 10) {
+        if let f = Self.fastGregorianLocal(at: date, calendar: calendar, horizonDays: 10) {
             let mask = clampedMask, startSec = Int64(clampedStart * 60)
             let endSec = Int64((clampedStart > clampedEnd ? 1440 : 0) * 60 + clampedEnd * 60)
             var best = Double.infinity
@@ -659,70 +660,174 @@ struct ShortcutSpec: Equatable, Hashable {
 
 enum StayLidCore {
     @inline(__always) static func clampBatteryThreshold(_ pct: Int) -> Int { pct == StayLidState.acOnlyThreshold ? StayLidState.acOnlyThreshold : max(0, min(80, pct)) }
-    static func deadlineForClockTime(hour: Int, minute: Int, now: Date, calendar: Calendar = .current) -> Date {
+    /// Reference Calendar.nextDate implementation (kept for DST weeks & non-Gregorian calendars).
+    static func deadlineForClockTimeReference(hour: Int, minute: Int, now: Date, calendar: Calendar = .current) -> Date {
         let time = DateComponents(hour: max(0, min(23, hour)), minute: max(0, min(59, minute)), second: 0)
         return calendar.nextDate(after: now, matching: time, matchingPolicy: .nextTimePreservingSmallerComponents, repeatedTimePolicy: .first, direction: .forward) ?? now.addingTimeInterval(3600)
     }
+    static func deadlineForClockTime(hour: Int, minute: Int, now: Date, calendar: Calendar = .current) -> Date {
+        let h = max(0, min(23, hour)), m = max(0, min(59, minute))
+        if let f = DailySchedule.fastGregorianLocal(at: now, calendar: calendar, horizonDays: 2) {
+            let dayStartUnix = f.dayIndex * 86_400 - f.offset
+            let todayCand = Double(dayStartUnix - DailySchedule.appleEpochOffset + Int64(h * 3600 + m * 60))
+            return Date(timeIntervalSinceReferenceDate: todayCand > f.nowRefSec ? todayCand : todayCand + 86_400)
+        }
+        return deadlineForClockTimeReference(hour: h, minute: m, now: now, calendar: calendar)
+    }
     static func clampedCustomDuration(hours: Int, minutes: Int) -> TimeInterval { TimeInterval(max(1, min(1440, max(0, hours) * 60 + max(0, minutes))) * 60) }
-    static func parseDurationMinutes(_ raw: String) -> Int? {
+    static func parseDurationMinutesReference(_ raw: String) -> Int? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !s.isEmpty else { return nil }
         if let mins = Int(s), mins >= 1 { return min(1440, mins) }
         var total = 0, num = 0, hasDigit = false, usedUnit = false
         for ch in s {
             if let d = ch.wholeNumberValue { num = min(100_000, num * 10 + d); hasDigit = true }
-            else if ch == "h" && hasDigit { total += num * 60; num = 0; hasDigit = false; usedUnit = true }
-            else if ch == "m" && hasDigit { total += num; num = 0; hasDigit = false; usedUnit = true }
+            else if ch == "h" && hasDigit { total = min(100_000, total + num * 60); num = 0; hasDigit = false; usedUnit = true }
+            else if ch == "m" && hasDigit { total = min(100_000, total + num); num = 0; hasDigit = false; usedUnit = true }
             else { return nil }
         }
         guard usedUnit && !hasDigit && total >= 1 else { return nil }
         return min(1440, total)
     }
-    static func sanitizeLeaseLabel(_ raw: String) -> String {
+    static func parseDurationMinutes(_ raw: String) -> Int? {
+        if let outer = raw.utf8.withContiguousStorageIfAvailable({ buf -> Int?? in
+            var lo = 0, hi = buf.count
+            while lo < hi {
+                let b = buf[lo]
+                if b >= 0x80 { return nil }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { lo &+= 1 } else { break }
+            }
+            while hi > lo {
+                let b = buf[hi &- 1]
+                if b >= 0x80 { return nil }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { hi &-= 1 } else { break }
+            }
+            guard lo < hi else { return .some(nil) }
+            if buf[lo] == 0x2B {
+                var i = lo &+ 1, val = 0
+                guard i < hi else { return .some(nil) }
+                while i < hi {
+                    let b = buf[i]
+                    if b >= 0x80 { return nil }
+                    guard b >= 48 && b <= 57 else { return .some(nil) }
+                    let (m, ov1) = val.multipliedReportingOverflow(by: 10)
+                    let (a, ov2) = m.addingReportingOverflow(Int(b &- 48))
+                    guard !ov1 && !ov2 else { return .some(nil) }
+                    val = a; i &+= 1
+                }
+                return val >= 1 ? .some(min(1440, val)) : .some(nil)
+            }
+            var plainVal = 0, plainOverflow = false
+            var total = 0, num = 0, hasDigit = false, usedUnit = false
+            var i = lo
+            while i < hi {
+                let b = buf[i]
+                if b >= 0x80 { return nil }
+                if b >= 48 && b <= 57 {
+                    let d = Int(b &- 48)
+                    num = min(100_000, num * 10 + d); hasDigit = true
+                    if !usedUnit && !plainOverflow {
+                        let (m, ov1) = plainVal.multipliedReportingOverflow(by: 10)
+                        let (a, ov2) = m.addingReportingOverflow(d)
+                        if ov1 || ov2 { plainOverflow = true } else { plainVal = a }
+                    }
+                } else if (b == 104 || b == 72) && hasDigit {
+                    total = min(100_000, total + num * 60); num = 0; hasDigit = false; usedUnit = true
+                } else if (b == 109 || b == 77) && hasDigit {
+                    total = min(100_000, total + num); num = 0; hasDigit = false; usedUnit = true
+                } else { return .some(nil) }
+                i &+= 1
+            }
+            if !usedUnit { return (!plainOverflow && hasDigit && plainVal >= 1) ? .some(min(1440, plainVal)) : .some(nil) }
+            return (!hasDigit && total >= 1) ? .some(min(1440, total)) : .some(nil)
+        }), let fast = outer { return fast }
+        return parseDurationMinutesReference(raw)
+    }
+    static func sanitizeLeaseLabelReference(_ raw: String) -> String {
         let scalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         let clean = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
         var result = ""
         var remaining = 32
         for character in clean {
-            let size = String(character).utf8.count
+            let size = character.utf8.count
             guard size <= remaining else { break }
             result.append(character)
             remaining -= size
         }
         return result.isEmpty ? "task" : result
     }
+    static func sanitizeLeaseLabel(_ raw: String) -> String {
+        if let outer = raw.utf8.withContiguousStorageIfAvailable({ buf -> String? in
+            var storage: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+            return withUnsafeMutableBytes(of: &storage) { rawPtr -> String? in
+                let p = rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                var len = 0, trimmedLen = 0, sawNonSpaceAfter32 = false
+                for b in buf {
+                    if b >= 0x80 { return nil }
+                    if b < 0x20 || b == 0x7F { continue }
+                    if len == 0 && b == 0x20 { continue }
+                    if len < 32 {
+                        p[len] = b; len &+= 1
+                        if b != 0x20 { trimmedLen = len }
+                    } else if b != 0x20 {
+                        sawNonSpaceAfter32 = true
+                    }
+                }
+                let finalLen = sawNonSpaceAfter32 ? len : trimmedLen
+                return finalLen == 0 ? "task" : String(decoding: UnsafeBufferPointer(start: p, count: finalLen), as: UTF8.self)
+            }
+        }), let fast = outer { return fast }
+        return sanitizeLeaseLabelReference(raw)
+    }
+    @inline(__always)
+    private static func writeASCIIInt(_ v: Int, into p: UnsafeMutablePointer<UInt8>, at i: inout Int) {
+        var n = v
+        var tmp: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0)
+        withUnsafeMutableBytes(of: &tmp) { tr in
+            let tp = tr.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var k = 0
+            repeat { tp[k] = 48 &+ UInt8(n % 10); n /= 10; k &+= 1 } while n > 0
+            while k > 0 { k &-= 1; p[i] = tp[k]; i &+= 1 }
+        }
+    }
     @inline(__always)
     static func formatRemaining(_ seconds: TimeInterval) -> String {
         let t = seconds > 0 ? (Int(exactly: seconds.rounded(.up)) ?? Int.max) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         guard h < 10_000_000 else { return "\(h):\(m < 10 ? "0" : "")\(m):\(s < 10 ? "0" : "")\(s)" }
-        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var buf: (UInt64, UInt64) = (0, 0)
         return withUnsafeMutableBytes(of: &buf) { raw in
             let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
             var i = 0
-            @inline(__always) func writeInt(_ v: Int) {
-                var n = v
-                var tmp: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0)
-                withUnsafeMutableBytes(of: &tmp) { tr in
-                    let tp = tr.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    var k = 0
-                    repeat { tp[k] = 48 &+ UInt8(n % 10); n /= 10; k &+= 1 } while n > 0
-                    while k > 0 { k &-= 1; p[i] = tp[k]; i &+= 1 }
-                }
-            }
             if h > 0 {
-                writeInt(h); p[i] = 58; i &+= 1
+                writeASCIIInt(h, into: p, at: &i); p[i] = 58; i &+= 1
                 p[i] = 48 &+ UInt8(m / 10); p[i &+ 1] = 48 &+ UInt8(m % 10); p[i &+ 2] = 58; i &+= 3
             } else {
-                writeInt(m); p[i] = 58; i &+= 1
+                writeASCIIInt(m, into: p, at: &i); p[i] = 58; i &+= 1
             }
             p[i] = 48 &+ UInt8(s / 10); p[i &+ 1] = 48 &+ UInt8(s % 10); i &+= 2
             return String(decoding: UnsafeBufferPointer(start: p, count: i), as: UTF8.self)
         }
     }
+    @inline(__always)
     static func formatCompactBadge(_ seconds: TimeInterval) -> String {
-        let t = max(0, Int(seconds.rounded(.up)))
-        if t >= 3600 { let h = t / 3600, m = (t % 3600) / 60; return m > 0 ? "\(h)h\(m)m" : "\(h)h" }
-        return t >= 60 ? "\(t / 60)m" : "\(t)s"
+        let t = seconds > 0 ? (Int(exactly: seconds.rounded(.up)) ?? Int.max) : 0
+        let h = t / 3600
+        guard h < 10_000_000 else { let m = (t % 3600) / 60; return m > 0 ? "\(h)h\(m)m" : "\(h)h" }
+        var buf: (UInt64, UInt64) = (0, 0)
+        return withUnsafeMutableBytes(of: &buf) { raw in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var i = 0
+            if t >= 3600 {
+                writeASCIIInt(h, into: p, at: &i); p[i] = 104; i &+= 1
+                let m = (t % 3600) / 60
+                if m > 0 { writeASCIIInt(m, into: p, at: &i); p[i] = 109; i &+= 1 }
+            } else if t >= 60 {
+                writeASCIIInt(t / 60, into: p, at: &i); p[i] = 109; i &+= 1
+            } else {
+                writeASCIIInt(t, into: p, at: &i); p[i] = 115; i &+= 1
+            }
+            return String(decoding: UnsafeBufferPointer(start: p, count: i), as: UTF8.self)
+        }
     }
     static func nextTimerWakeDelay(remaining: TimeInterval, retryRemaining: TimeInterval? = nil, panelVisible: Bool, showBadgeInMenuBar: Bool) -> TimeInterval {
         if panelVisible { return 1.0 }
@@ -845,7 +950,7 @@ enum StayLidCore {
                 if s.manualDimActive { s.manualDimActive = false } // hand off to clamshell dimming
                 if s.isOn && !s.terminating {
                     if openToClosed && s.lockOnLidClose { sink.emit(.lockScreen) }
-                    s.dimFailures = 0; if !s.backlightDimmed { s.pendingDimAt = now + StayLidState.lidDebounceSeconds }
+                    s.dimFailures = 0; if s.canDimNow { s.pendingDimAt = now + StayLidState.lidDebounceSeconds }
                 }
             } else {
                 s.manualDimActive = false
@@ -855,6 +960,7 @@ enum StayLidCore {
         case .lidDebounceFired: guard let due = s.pendingDimAt, now >= due else { return }; s.pendingDimAt = nil; if s.canDimNow { sink.emit(.dimBacklight) }
         case .lidTick(let lid, let causes):
             s.lidClosed = lid; s.clamshellCausesSleep = causes
+            if !s.canDimNow { s.pendingDimAt = nil }
             if lid == true && s.manualDimActive { s.manualDimActive = false }
             s.observeOneShotLid(lid, sink: &sink)
             if let due = s.pendingDimAt, now >= due { s.pendingDimAt = nil; if s.canDimNow { sink.emit(.dimBacklight) }; return }
@@ -863,7 +969,7 @@ enum StayLidCore {
             if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }
         case .backlightDimResult(let ok):
             if ok {
-                s.backlightDimmed = true; s.dimFailures = 0
+                s.backlightDimmed = true; s.dimFailures = 0; s.pendingDimAt = nil
                 if s.terminating { s.manualDimActive = false; sink.emit(.restoreBacklight(wakeDisplay: s.lidClosed != true)) }
                 else {
                     s.lidWatcherActive = true
@@ -916,6 +1022,7 @@ enum StayLidCore {
             let unownedReason = s.unownedEnableReason; s.unownedEnableReason = nil
             s.pendingTimerDurationOnEnable = nil; s.pendingTimerDeadlineOnEnable = nil
             s.pendingAutoOffOnEnable = false; s.pendingManualDimOnEnable = false
+            if !(ok && wantOneShot) && !s.autoOffOnLidOpen { s.lidClosedSeenWhileArmed = false }
             guard !s.terminating else { return }
             if ok {
                 s.isOn = true; s.pauseReason = nil; s.sessionStartedAt = now
@@ -1006,7 +1113,11 @@ enum StayLidCore {
                 var alerted = false
                 switch reason {
                 case .user: sink.emit(.alert(.disableFailed)); alerted = true
-                case .timer: if s.timerRetryAt == nil { sink.emit(.notify(.timerOffFailed)) }; s.timerRetryAt = now + StayLidState.timerRetrySeconds
+                case .timer:
+                    if s.timerExpired(at: now) {
+                        if s.timerRetryAt == nil { sink.emit(.notify(.timerOffFailed)) }
+                        s.timerRetryAt = now + StayLidState.timerRetrySeconds
+                    } else { s.timerRetryAt = nil }
                 case .battery: s.batteryArmed = true
                 case .thermal: s.thermalArmed = true
                 case .lidOpened, .schedule, .cli:
@@ -1025,6 +1136,7 @@ enum StayLidCore {
             let adoptPausedOneShot = (on == true && s.isPaused && s.autoOffOnLidOpen && !s.isBusy && !s.terminating)
             let wakeWindowID = scheduleWindowID ?? s.currentScheduleWindowID
             s.lidClosed = lid; s.battery = bat; s.thermal = therm; s.ruleAvailable = rule; s.manualDimActive = false
+            if !s.canDimNow { s.pendingDimAt = nil }
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             if !adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if s.schedule.isValid && s.isPaused && !s.isBusy && !s.terminating && s.scheduleHeldWindowID != nil {
@@ -1039,6 +1151,7 @@ enum StayLidCore {
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false
+            if !s.canDimNow { s.pendingDimAt = nil }
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             s.observeOneShotLid(lid, sink: &sink)
             if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }

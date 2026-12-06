@@ -196,7 +196,6 @@ enum Privileged {
         if watched { cachedFlags = f } else { stopRuleWatchers() }
         return f
     }
-    static var ownRuleInstalled: Bool { ruleFlags().own }
     static var legacyRulePresent: Bool { ruleFlags().legacy }
     static var anyRuleAvailable: Bool { let f = ruleFlags(); return f.own || f.legacy }
 
@@ -846,13 +845,17 @@ enum CLIInstaller {
         return out
     }
 
+    private static func formatSymlinkIdentity(link: stat, parent: stat) -> String {
+        "\(link.st_dev):\(link.st_ino):\(link.st_birthtimespec.tv_sec):\(link.st_birthtimespec.tv_nsec):\(parent.st_dev):\(parent.st_ino)"
+    }
+
     private static func fileIdentityString(symlinkAt path: String) -> String? {
         var linkStat = stat()
         guard Darwin.lstat(path, &linkStat) == 0, (linkStat.st_mode & S_IFMT) == S_IFLNK else { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         var parentStat = stat()
         guard Darwin.fstatat(AT_FDCWD, parent, &parentStat, 0) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR else { return nil }
-        return "\(linkStat.st_dev):\(linkStat.st_ino):\(linkStat.st_birthtimespec.tv_sec):\(linkStat.st_birthtimespec.tv_nsec):\(parentStat.st_dev):\(parentStat.st_ino)"
+        return formatSymlinkIdentity(link: linkStat, parent: parentStat)
     }
 
     private static func isRegularExecutable(atResolvedPath path: String) -> Bool {
@@ -885,7 +888,7 @@ enum CLIInstaller {
         return true
     }
 
-    private static func isValidShellShebang(_ firstLine: String) -> Bool {
+    static func isValidShellShebang(_ firstLine: String) -> Bool {
         guard firstLine.hasPrefix("#!") else { return false }
         let spec = firstLine.dropFirst(2)
         let parts = spec.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
@@ -899,9 +902,10 @@ enum CLIInstaller {
         }
     }
 
-    private static func parseWrapperTarget(_ script: String) -> String? {
-        let lines = script.split(separator: "\n", omittingEmptySubsequences: false).map {
-            $0.hasSuffix("\r") ? String($0.dropLast()) : String($0)
+    static func parseWrapperTarget(_ script: String) -> String? {
+        let lines = script.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map {
+            let s = String($0)
+            return s.hasSuffix("\r") ? String(s.dropLast()) : s
         }
         guard let first = lines.first, isValidShellShebang(first) else { return nil }
         let body = lines.dropFirst().map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
@@ -995,11 +999,6 @@ enum CLIInstaller {
         return .notInstalled
     }
 
-    static var installedPath: String? {
-        if case .managed(let path) = detectState() { return path }
-        return nil
-    }
-
     @discardableResult
     static func install(
         defaults: UserDefaults = UserDefaults.standard,
@@ -1069,7 +1068,7 @@ enum CLIInstaller {
               (linkStat.st_mode & S_IFMT) == S_IFLNK,
               readlinkAt(dirFD: dirFD, name: name) == destination
         else { return }
-        let currentIdentity = "\(linkStat.st_dev):\(linkStat.st_ino):\(linkStat.st_birthtimespec.tv_sec):\(linkStat.st_birthtimespec.tv_nsec):\(parentStat.st_dev):\(parentStat.st_ino)"
+        let currentIdentity = formatSymlinkIdentity(link: linkStat, parent: parentStat)
         guard currentIdentity == storedIdentity, Darwin.unlinkat(dirFD, name, 0) == 0 else { return }
         defaults.removeObject(forKey: managedPathKey)
         defaults.removeObject(forKey: managedDestinationKey)
@@ -1188,6 +1187,11 @@ enum CLIClient {
         """
     }
 
+    private static func runOneShot(_ cmd: String, launchIfNeeded: Bool = true, requireOK: Bool = true, failMessage: String = "Could not connect to StayLid.") -> Never {
+        guard let reply = sendOneShot(cmd, launchIfNeeded: launchIfNeeded) else { fputs("\(failMessage)\n", stderr); exit(1) }
+        print(reply); exit(!requireOK || reply.hasPrefix("OK") ? 0 : 1)
+    }
+
     static func main(arguments: [String] = CommandLine.arguments) -> Never {
         let args = Array(arguments.dropFirst())
         guard let sub = args.first?.lowercased() else { print(usage()); exit(0) }
@@ -1199,10 +1203,7 @@ enum CLIClient {
                 ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
             print("StayLid \(v)"); exit(0)
         case "status":
-            guard let reply = sendOneShot("STATUS", launchIfNeeded: false) else {
-                fputs("StayLid is not running.\n", stderr); exit(1)
-            }
-            print(reply); exit(0)
+            runOneShot("STATUS", launchIfNeeded: false, requireOK: false, failMessage: "StayLid is not running.")
         case "on":
             var cmd = "ON"
             if args.count >= 2 {
@@ -1211,17 +1212,13 @@ enum CLIClient {
                 else if let mins = StayLidCore.parseDurationMinutes(arg) { cmd = "ON \(mins)" }
                 else { fputs("Invalid duration: \(arg) (examples: 30m, 2h, 90, --until-open)\n", stderr); exit(2) }
             }
-            guard let reply = sendOneShot(cmd) else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+            runOneShot(cmd)
         case "off":
-            guard let reply = sendOneShot("OFF", launchIfNeeded: false) else { fputs("StayLid is not running.\n", stderr); exit(1) }
-            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+            runOneShot("OFF", launchIfNeeded: false, failMessage: "StayLid is not running.")
         case "toggle":
-            guard let reply = sendOneShot("TOGGLE") else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+            runOneShot("TOGGLE")
         case "dim":
-            guard let reply = sendOneShot("DIM") else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+            runOneShot("DIM")
         case "--lease-parent":
             let parent = getppid()
             guard args.count == 3, pid_t(args[1]) == parent,
@@ -2303,17 +2300,16 @@ final class StatusPanelController {
         guard suppressedAt > 0 else { return false }; let cur = NSApp.currentEvent?.eventNumber, saved = suppressedEventNum, age = CACurrentMediaTime() - suppressedAt; clearSuppressedToggle()
         return (saved != nil && saved != 0 && cur != nil && cur != 0) ? (saved == cur) : (age < 0.25)
     }
+    private func setInstant(_ body: () -> Void) {
+        NSAnimationContext.runAnimationGroup { c in c.duration = 0; body() }
+    }
     func show() {
         guard !isShown, Alerts.modalDepth == 0 else { return }
         clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; pendingResizeHeight = nil; panel.ignoresMouseEvents = false
         let (f, scr) = resolvePanelFrame(height: contentHeight)
         shownTop = f.maxY; shownX = f.minX; shownScreen = scr; requestedFrame = f
         let anim = !Motion.reduce
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = 0
-            panel.animator().alphaValue = anim ? 0 : 1
-            panel.animator().setFrame(f, display: false)
-        }
+        setInstant { panel.animator().alphaValue = anim ? 0 : 1; panel.animator().setFrame(f, display: false) }
         panel.makeKeyAndOrderFront(nil); guard generation == gen, isShown else { return }
         if anim {
             NSAnimationContext.runAnimationGroup { c in
@@ -2334,17 +2330,11 @@ final class StatusPanelController {
         let finish = { [weak self] in
             guard let s = self, s.generation == gen else { return }
             s.panel.orderOut(nil)
-            NSAnimationContext.runAnimationGroup { c in
-                c.duration = 0
-                s.panel.animator().alphaValue = 1
-            }
+            s.setInstant { s.panel.animator().alphaValue = 1 }
             s.ui.resetForNextOpen(); s.closing = false
         }
         let closingFrame = panel.frame
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = 0
-            panel.animator().setFrame(closingFrame, display: false)
-        }
+        setInstant { panel.animator().setFrame(closingFrame, display: false) }
         if animated && !Motion.reduce {
             NSAnimationContext.runAnimationGroup({ c in
                 c.duration = 0.10
@@ -2379,10 +2369,7 @@ final class StatusPanelController {
                     s.panel.invalidateShadow()
                 })
             } else {
-                NSAnimationContext.runAnimationGroup { c in
-                    c.duration = 0
-                    s.panel.animator().setFrame(f, display: true)
-                }
+                s.setInstant { s.panel.animator().setFrame(f, display: true) }
                 s.panel.invalidateShadow()
             }
         }

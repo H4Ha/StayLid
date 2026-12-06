@@ -468,6 +468,93 @@ enum ShellChecks {
             sCheck("Notifications configures bilingual unplug category with lock-screen preview placeholder", catOK)
         }
 
+        // 17. Property tests for v1.2.1 / v1.2.2 shell bugs (shebang/wrapper parser, symlink inode identity, PanelUI/Notifications invariants)
+        do {
+            // 33: CLIInstaller shebang & wrapper parser property fuzz (POSIX shells, Unicode whitespace, CRLF, quoting)
+            let validShebangs = [
+                "#!/bin/sh", "#!/bin/bash", "#!/bin/zsh",
+                "#! /bin/sh ", "#!\t/usr/bin/env\tsh", "#!/usr/bin/env bash", "#!/usr/bin/env   zsh"
+            ]
+            let invalidShebangs = [
+                "", "/bin/sh", "#!", "#!/bin/sh -e", "#!/usr/bin/python3", "#!/usr/bin/env python3",
+                "#!/usr/bin/env -S sh", "#!/usr/bin/env sh -x", "#!/bin/sh\u{00A0}", "#!\u{00A0}/bin/sh",
+                "#!/usr/bin/env\u{00A0}sh", "#!/usr/bin/env\u{2000}bash"
+            ]
+            var parseOK = validShebangs.allSatisfy { CLIInstaller.isValidShellShebang($0) }
+                && invalidShebangs.allSatisfy { !CLIInstaller.isValidShellShebang($0) }
+            for sh in validShebangs {
+                let targetQuoted = "/Applications/My StayLid.app/Contents/MacOS/StayLid"
+                let targetPlain = "/Applications/StayLid.app/Contents/MacOS/StayLid"
+                for eol in ["\n", "\r\n"] {
+                    for args in ["\"$@\"", "'$@'", "$@"] {
+                        let s1 = "\(sh)\(eol)# comment\(eol)\(eol)exec \"\(targetQuoted)\" \(args)\(eol)"
+                        let s2 = "\(sh)\(eol)exec '\(targetQuoted)' \(args)\(eol)"
+                        let s3 = "\(sh)\(eol)exec \(targetPlain) \(args)\(eol)"
+                        if CLIInstaller.parseWrapperTarget(s1) != targetQuoted { parseOK = false }
+                        if CLIInstaller.parseWrapperTarget(s2) != targetQuoted { parseOK = false }
+                        if CLIInstaller.parseWrapperTarget(s3) != targetPlain { parseOK = false }
+                    }
+                }
+            }
+            let badWrappers = [
+                "#!/bin/sh\n# comment only\n",
+                "#!/bin/sh\nexec relative/StayLid \"$@\"\n",
+                "#!/bin/sh\nexec /Applications/My StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
+                "#!/bin/sh\necho hi\nexec /Applications/StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
+                "#!/bin/sh\nexec /Applications/StayLid.app/Contents/MacOS/StayLid\n",
+                "#!/usr/bin/env\u{00A0}sh\nexec /Applications/StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
+                "#!/bin/sh\nexec \"\" \"$@\"\n"
+            ]
+            if badWrappers.contains(where: { CLIInstaller.parseWrapperTarget($0) != nil }) { parseOK = false }
+            sCheck("CLIInstaller shebang & wrapper parser fuzz enforces POSIX shells and strict exec grammar", parseOK)
+
+            // 34: Recreated symlink at identical path + destination (new inode/birthtime) is NEVER treated as .managed or unlinked
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("staylid-cli-inode-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let appDir = tmp.appendingPathComponent("StayLid.app/Contents/MacOS", isDirectory: true)
+            let binDir = tmp.appendingPathComponent("bin", isDirectory: true)
+            let fakeExe = appDir.appendingPathComponent("StayLid").path
+            let linkPath = binDir.appendingPathComponent("staylid").path
+            let fallbackPath = binDir.appendingPathComponent("staylid-fb").path
+            var inodeOK = true
+            do {
+                try fm.createDirectory(at: appDir, withIntermediateDirectories: true)
+                try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+                try "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.staylid.app</string><key>CFBundleExecutable</key><string>StayLid</string></dict></plist>"
+                    .write(to: tmp.appendingPathComponent("StayLid.app/Contents/Info.plist"), atomically: true, encoding: .utf8)
+                try "#!/bin/sh\nexit 0\n".write(toFile: fakeExe, atomically: true, encoding: .utf8)
+                guard chmod(fakeExe, 0o755) == 0 else { throw NSError(domain: "chmod", code: 1) }
+                let defs = _MemDefaults(suiteName: nil)!
+                let ins = CLIInstaller.install(defaults: defs, preferredPath: linkPath, fallbackPath: fallbackPath, searchPaths: [linkPath], currentExecutable: fakeExe)
+                guard ins.path == linkPath && ins.error == nil else { throw NSError(domain: "install", code: 1) }
+                // Replace the managed symlink with a fresh symlink at the exact same path & destination (different inode/birthtime)
+                try fm.removeItem(atPath: linkPath)
+                try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: fakeExe)
+                let detected = CLIInstaller.detectState(defaults: defs, managedCandidates: [linkPath, fallbackPath], searchPaths: [linkPath], currentExecutable: fakeExe)
+                CLIInstaller.uninstall(defaults: defs, managedCandidates: [linkPath, fallbackPath])
+                let survived = (try? fm.destinationOfSymbolicLink(atPath: linkPath)) == fakeExe
+                inodeOK = (detected == .external(path: linkPath)) && survived
+            } catch {
+                inodeOK = false
+            }
+            sCheck("CLIInstaller refuses to classify or unlink a recreated symlink with same path/target but new inode", inodeOK)
+
+            // 35: PanelUI navigation/reopen state invariants & exhaustive Notifications.mapStatus mapping
+            let ui = PanelUI()
+            ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
+            ui.nav(.settings, forward: true)
+            let navOK = ui.page == .settings && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
+            ui.resetForNextOpen()
+            let resetOK = ui.page == .home && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            let mapOK = Notifications.mapStatus(.authorized) == .authorized
+                && Notifications.mapStatus(.provisional) == .authorized
+                && Notifications.mapStatus(.denied) == .denied
+                && Notifications.mapStatus(.notDetermined) == .notDetermined
+            sCheck("PanelUI nav/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && resetOK && mapOK)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

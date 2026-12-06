@@ -255,11 +255,11 @@ Disabled by default for security. Enable **URL Automation** in Settings to trigg
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
 - **101** deterministic regression checks (`S1`–`S101`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
-- **25,000** seeded random traces (**950,089** state transitions) + **112,507** pure-helper & bug-regression property checks (`B1`–`B34`, including differential oracles for `DailySchedule`, `URLCommand.parse`, and `formatRemaining`) across **44** step invariants (`I1`–`I44`)
-- **3,655,972** abstract core states (**262,115,516** transitions) explored via multi-core bit-packed BFS across three layers in **~5.8 s** total: **3A** v1.0.2 domain (**130,434** states), **3B** v1.1 thermal/AC-Only/relaunch domain (**2,992,322** states), and **3C** v1.2.0 composition domain covering Daily Schedule, CLI leases, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**533,216** states / **14,661,584** transitions, `stuck=0`)
-- **32** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, CLI install detection & prompt, notification policy & lock-screen category, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
+- **25,000** seeded random traces (**950,089** state transitions) + **122,748** pure-helper & bug-regression property checks (`B1`–`B40`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **50** step invariants (`I1`–`I50`)
+- **1,784,932** abstract core states (**123,484,076** transitions) explored via multi-core bit-packed BFS across three layers in **~2.8 s** total: **3A** v1.0.2 domain (**62,882** states, ~149× faster than v1.0.2), **3B** v1.1 thermal/AC-Only/relaunch domain (**1,388,482** states), and **3C** v1.2 composition domain covering Daily Schedule, CLI leases, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**333,568** states / **9,179,888** transitions, `stuck=0`)
+- **35** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
-These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 44 invariants, exact coverage boundaries, and defect log.
+These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 50 invariants, exact coverage boundaries, and defect log.
 
 ### Known Limits & Safety Notes
 
@@ -306,11 +306,11 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B34 props & 3A/3B/3C multi-core BFS
-│       └── shell_checks.swift         # 32 shell, CLI socket, CLI detect, notifications, watchdog & IOKit checks
+│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B40 props & 3A/3B/3C multi-core BFS
+│       └── shell_checks.swift         # 35 shell, CLI socket, CLI detect/fuzz, notifications, watchdog & IOKit checks
 ├── docs/
 │   ├── AGENTS.md                      # CLI lease, status & URL automation guide for AI agents
-│   ├── VERIFICATION.md                # 44 invariants, 3A/3B/3C coverage boundaries & defect log
+│   ├── VERIFICATION.md                # 50 invariants, 3A/3B/3C coverage boundaries & defect log
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg
