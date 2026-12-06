@@ -2388,7 +2388,7 @@ struct HomePage: View {
                 }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 66).contentShape(Rectangle())
                     .background(Pal.controlHover.opacity(heroHover && !s.isBusy ? 0.5 : 0))
             }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
-                .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
+                .help(s.isOn ? L("Click or press Space to turn off. Your macOS Lock Screen idle settings still apply while tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                 .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                 .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
                 .zIndex(1)
@@ -2655,7 +2655,7 @@ struct SettingsPage: View {
                     .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
                 if ScreenLocker.available {
                     Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, divider: false))
+                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, subtitle: s.lockOnLidClose ? L("Locks immediately when lid closes", "合盖瞬间立刻锁屏") : L("Follows macOS Lock Screen timer", "按系统设置自动锁屏"), divider: false))
                         .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
                 }
             }.padding(.horizontal, 12)
