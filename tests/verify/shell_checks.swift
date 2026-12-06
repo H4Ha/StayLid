@@ -566,15 +566,20 @@ enum ShellChecks {
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
             ui.nav(.settings, forward: false)
             let navOK = ui.page == .settings && ui.settingsTab == .power && !ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
-            ui.recorderArmed = true
             ui.selectSettingsTab(.general)
-            let tabOK = ui.settingsTab == .general && !ui.recorderArmed
+            let generalTabOK = ui.settingsTab == .general
+            ui.recorderArmed = true
+            ui.selectSettingsTab(.automation)
+            let disarmOnTabSwitchOK = ui.settingsTab == .automation && !ui.recorderArmed
+            ui.selectSettingsTab(.general)
             ui.nav(.about, forward: true)
             ui.nav(.settings, forward: false)
             let keepTabFromAboutOK = ui.page == .settings && ui.settingsTab == .general
             ui.nav(.home, forward: false)
             let resetTabOnHomeOK = ui.page == .home && ui.settingsTab == .power
+            ui.nav(.settings, forward: true)
             ui.selectSettingsTab(.automation)
+            let reenterAutoOK = ui.page == .settings && ui.settingsTab == .automation
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
             ui.resetForNextOpen()
             let resetOK = ui.page == .home && ui.settingsTab == .power && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
@@ -582,7 +587,7 @@ enum ShellChecks {
                 && Notifications.mapStatus(.provisional) == .authorized
                 && Notifications.mapStatus(.denied) == .denied
                 && Notifications.mapStatus(.notDetermined) == .notDetermined
-            sCheck("PanelUI nav/tab/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && tabOK && keepTabFromAboutOK && resetTabOnHomeOK && resetOK && mapOK)
+            sCheck("PanelUI nav/tab/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && generalTabOK && disarmOnTabSwitchOK && keepTabFromAboutOK && resetTabOnHomeOK && reenterAutoOK && resetOK && mapOK)
         }
 
         // 18. Property tests for v1.2.3 (CLIProtocol.readLine MSG_PEEK/Pipe fuzz & HeroModel truthfulness)

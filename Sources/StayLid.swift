@@ -2262,7 +2262,7 @@ enum Motion {
 // MARK: - Panel (AppKit)
 
 enum PanelPage: Equatable { case home, settings, about }
-enum SettingsTab: Int, Equatable, CaseIterable { case power, automation, general }
+enum SettingsTab: Int, Hashable, CaseIterable { case power, automation, general }
 
 final class PanelUI: ObservableObject {
     @Published var page: PanelPage = .home; @Published var settingsTab: SettingsTab = .power; @Published var navForward = true; @Published var drawerOpen = false; @Published var customMode = 0
@@ -2493,24 +2493,29 @@ final class StatusPanelController {
 
 // MARK: - Reusable Primitives (Claude Opus 5.5 Slim Blueprint)
 
+private enum PageHeightSource: Hashable {
+    case home
+    case settings(SettingsTab)
+    case about
+}
+
 private struct PageHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > value { value = next }
+    static var defaultValue: [PageHeightSource: CGFloat] = [:]
+    static func reduce(value: inout [PageHeightSource: CGFloat], nextValue: () -> [PageHeightSource: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: max)
     }
 }
 
 private extension View {
-    func measurePageHeight(_ page: PanelPage, active: PanelPage) -> some View {
+    func measurePageHeight(_ source: PageHeightSource) -> some View {
         background(GeometryReader { g in
-            Color.clear.preference(key: PageHeightKey.self, value: (page == active && g.size.height >= 180) ? g.size.height : 0)
+            Color.clear.preference(key: PageHeightKey.self, value: g.size.height >= 180 ? [source: g.size.height] : [:])
         })
     }
-    func measureSettingsTabHeight(_ tab: SettingsTab, activePage: PanelPage, activeTab: SettingsTab) -> some View {
+    func measureSettingsTabHeight(_ tab: SettingsTab) -> some View {
         background(GeometryReader { g in
             let h = g.frame(in: .named("settingsPage")).maxY
-            Color.clear.preference(key: PageHeightKey.self, value: (activePage == .settings && activeTab == tab && h >= 180) ? h : 0)
+            Color.clear.preference(key: PageHeightKey.self, value: h >= 180 ? [.settings(tab): h] : [:])
         })
     }
 }
@@ -2849,16 +2854,29 @@ struct HeroSwitch: View {
 
 struct PanelRoot: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI; let clock: TickClock
+    private var activeHeightSource: PageHeightSource {
+        switch ui.page {
+        case .home: return .home
+        case .settings: return .settings(ui.settingsTab)
+        case .about: return .about
+        }
+    }
     var body: some View {
         let _ = store.language; let _ = store.appearance
+        let source = activeHeightSource
         let stack = ZStack(alignment: .top) {
             switch ui.page {
-            case .home: HomePage(store: store, ui: ui, clock: clock).measurePageHeight(.home, active: ui.page).transition(Motion.pageTransition(forward: ui.navForward))
+            case .home: HomePage(store: store, ui: ui, clock: clock).measurePageHeight(.home).transition(Motion.pageTransition(forward: ui.navForward))
             case .settings: SettingsPage(store: store, ui: ui).transition(Motion.pageTransition(forward: ui.navForward))
-            case .about: AboutPage(store: store, ui: ui).measurePageHeight(.about, active: ui.page).transition(Motion.pageTransition(forward: ui.navForward))
+            case .about: AboutPage(store: store, ui: ui).measurePageHeight(.about).transition(Motion.pageTransition(forward: ui.navForward))
             }
         }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true)
-            .onPreferenceChange(PageHeightKey.self) { h in if h >= 180 { ui.reportHeight(h, for: ui.page) } }
+            .transformPreference(PageHeightKey.self) { values in
+                values = values[source].map { [source: $0] } ?? [:]
+            }
+            .onPreferenceChange(PageHeightKey.self) { values in
+                if let h = values[activeHeightSource], h >= 180 { ui.reportHeight(h, for: ui.page) }
+            }
             .id(ui.a11yEpoch)
         ScrollView(.vertical, showsIndicators: false) { stack }
             .frame(width: Pal.panelWidth, alignment: .top)
@@ -3278,7 +3296,7 @@ struct SettingsPage: View {
                         }
                     }
                 }.padding(.horizontal, 12).padding(.bottom, 10)
-                    .measureSettingsTabHeight(.power, activePage: ui.page, activeTab: ui.settingsTab)
+                    .measureSettingsTabHeight(.power)
                     .transition(.opacity)
                 case .automation:
                 Card {
@@ -3377,7 +3395,7 @@ struct SettingsPage: View {
                         }
                     }
                 }.padding(.horizontal, 12).padding(.bottom, 10)
-                    .measureSettingsTabHeight(.automation, activePage: ui.page, activeTab: ui.settingsTab)
+                    .measureSettingsTabHeight(.automation)
                     .transition(.opacity)
                 case .general:
                 VStack(spacing: 10) {
@@ -3405,7 +3423,7 @@ struct SettingsPage: View {
                         Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
                     }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
                 }
-                .measureSettingsTabHeight(.general, activePage: ui.page, activeTab: ui.settingsTab)
+                .measureSettingsTabHeight(.general)
                 .transition(.opacity)
                 }
             }

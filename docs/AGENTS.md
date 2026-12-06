@@ -8,7 +8,7 @@ This document tells AI coding agents and automation assistants (Claude Code, Cod
 
 ## 1. Locate the `staylid` CLI
 
-Check whether `staylid` is on `PATH` (installed automatically into Homebrew's `bin` directory by `brew tap h4ha/staylid && brew install --cask staylid`, or linked via Settings → **staylid CLI** into `/usr/local/bin/staylid` or `~/.local/bin/staylid`), or fall back to the app bundle executable:
+Check whether `staylid` is on `PATH` (installed automatically into Homebrew's `bin` directory by `brew tap h4ha/staylid && brew install --cask staylid`, or linked via Settings → **Automation** → **staylid CLI** into `/usr/local/bin/staylid` or `~/.local/bin/staylid`), or fall back to the app bundle executable:
 
 ```bash
 STAYLID="$(command -v staylid || echo /Applications/StayLid.app/Contents/MacOS/StayLid)"
