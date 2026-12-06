@@ -487,7 +487,8 @@ enum CLIProtocol {
             guard ready > 0 else { return nil }
 
             if usePeek {
-                let want = min(chunk.count, maxBytes - bytes.count + 1)
+                let room = maxBytes - bytes.count
+                let want = min(chunk.count - 1, room) + 1
                 let n = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!, want, MSG_PEEK) }
                 if n < 0 {
                     if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
@@ -498,14 +499,17 @@ enum CLIProtocol {
                 var nl = -1
                 for i in 0..<n { if chunk[i] == 10 { nl = i; break } }
                 let toConsume = nl >= 0 ? nl + 1 : n
-                if nl < 0 && bytes.count + n > maxBytes { return nil }
                 var consumed = 0
                 while consumed < toConsume {
                     let r = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!.advanced(by: consumed), toConsume - consumed, 0) }
-                    if r < 0 && errno == EINTR { continue }
+                    if r < 0 && errno == EINTR {
+                        guard DispatchTime.now().uptimeNanoseconds < deadline else { return nil }
+                        continue
+                    }
                     guard r > 0 else { return nil }
                     consumed += r
                 }
+                if nl < 0 && n > room { return nil }
                 if nl >= 0 {
                     if bytes.isEmpty {
                         var end = nl
@@ -3130,7 +3134,7 @@ struct HomePage: View {
 }
 
 private struct SettingsCalloutLink: View {
-    let icon: String?, text: String, actionLabel: String, tint: Color, fill: Color, hoverFill: Color, border: Color?, height: CGFloat, radius: CGFloat, helpText: String, a11yLabel: String, action: () -> Void
+    let icon: String?, text: String, actionLabel: String, tint: Color, fill: Color, hoverFill: Color, border: Color?, hoverBorder: Color?, height: CGFloat, radius: CGFloat, helpText: String, a11yLabel: String, action: () -> Void
     @State private var hovered = false
     var body: some View {
         Button(action: action) {
@@ -3147,7 +3151,7 @@ private struct SettingsCalloutLink: View {
             }
             .padding(.horizontal, 9).frame(height: height)
             .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(hovered ? hoverFill : fill))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(border ?? .clear, lineWidth: border == nil ? 0 : 0.75))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder((hovered ? hoverBorder : border) ?? .clear, lineWidth: (border == nil && hoverBorder == nil) ? 0 : 0.75))
             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hovered)
         }
@@ -3200,7 +3204,7 @@ struct SettingsPage: View {
                         VStack(spacing: 0) {
                             SettingsCalloutLink(
                                 icon: "exclamationmark.triangle.fill", text: L("Notifications off", "系统通知已关闭"), actionLabel: L("Enable", "前往开启"),
-                                tint: Pal.battery.ink, fill: Pal.battery.fill.opacity(0.13), hoverFill: Pal.battery.fill.opacity(0.21), border: Pal.battery.fill.opacity(0.28),
+                                tint: Pal.battery.ink, fill: Pal.battery.fill.opacity(0.13), hoverFill: Pal.battery.fill.opacity(0.21), border: Pal.battery.fill.opacity(0.22), hoverBorder: Pal.battery.fill.opacity(0.34),
                                 height: 28, radius: 7,
                                 helpText: L("Open macOS Notification Settings to allow StayLid alerts.", "打开 macOS「系统设置 → 通知」以允许 StayLid 发送提醒。"),
                                 a11yLabel: L("Notifications off. Open macOS Notification Settings", "系统通知已关闭，点击打开 macOS 通知设置"),
@@ -3234,7 +3238,7 @@ struct SettingsPage: View {
                     if !s.keepDisplayAwakeWhileOpen {
                         SettingsCalloutLink(
                             icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
-                            tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil,
+                            tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
                             height: 24, radius: 6,
                             helpText: L("Open macOS Lock Screen settings to change when the display turns off while idle.", "打开 macOS「系统设置 → 锁定屏幕」以调整闲置关闭显示器的等待时间。"),
                             a11yLabel: L("Adjust idle display timer in macOS Lock Screen settings", "打开 macOS 锁定屏幕设置以调整闲置息屏时间"),

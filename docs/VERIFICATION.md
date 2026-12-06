@@ -72,12 +72,12 @@ Because `packCanonical` and `packV120` abstract continuous timestamps into `{non
 | **I50** | `sessionStartedAt` is never non-nil when `!isOn || terminating`, and `autoOffOnLidOpen` never exists without `userHeld` | Consistency |
 | **I51** | `displayAssertionHeld` is `true` only while `shouldHoldDisplayAssertion` (`isOn && !terminating && !uninstalled && keepDisplayAwakeWhileOpen && lidClosed != true && !manualDimActive && !backlightDimmed`) is `true`, and any stale `displayAssertionResult(true)` immediately emits `releaseDisplayAssertion` | Safety |
 | **I52** | A single reducer step never emits contradictory effect pairs (`setSleepDisabled(true/false)`, `acquire/releaseIdleAssertion`, `acquire/releaseDisplayAssertion`, or `dimBacklight` + `restoreBacklight`) | Consistency |
-| **I53** | While `terminating == true`, no active, busy, watcher (`powerWatcherActive`/`lidWatcherActive`), assertion (`idleAssertionHeld`/`displayAssertionHeld`), or pending timer/restore state remains | Safety |
+| **I53** | While `terminating == true`, `!isOn`, `!isBusy`, `!idleAssertionHeld`, `!displayAssertionHeld`, `!powerWatcherActive`, `!lidWatcherActive`, `pendingDimAt == nil`, `pendingRestore == nil`, and `timerRetryAt == nil` (a persisted `deadline` may remain after a non-interactive exit) | Safety |
 | **I54** | `timerTotalDuration` is never negative and is `0` whenever `deadline == nil` | Consistency |
 | **I55** | `scheduleHeldWindowID` is never non-nil while `terminating == true` | Consistency |
 | **I56** | `dimFailures` stays within `0...maxDimFailures` and is `0` whenever `!isOn || terminating` | Bounds |
 | **I57** | `lastSession.durationSeconds` is never negative | Bounds |
-| **I58** | While already `terminating` and remaining `terminating`, no wake/acquire/dim/sleep/lock effects (`setSleepDisabled(true)`, `acquireIdleAssertion`, `acquireDisplayAssertion`, `dimBacklight`, `sleepNow`, `lockScreen`) are emitted | Safety |
+| **I58** | While already `terminating` and remaining `terminating`, no `setSleepDisabled(true)`, assertion acquisition, dim, sleep-now, or lock effects (`setSleepDisabled(true)`, `acquireIdleAssertion`, `acquireDisplayAssertion`, `dimBacklight`, `sleepNow`, `lockScreen`) are emitted | Safety |
 
 ---
 

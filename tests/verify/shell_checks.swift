@@ -579,6 +579,16 @@ enum ShellChecks {
         // 18. Property tests for v1.2.3 (CLIProtocol.readLine MSG_PEEK/Pipe fuzz & HeroModel truthfulness)
         do {
             // 36: CLIProtocol.readLine MSG_PEEK socket streaming/pipelining/boundary/UTF-8 & Pipe ENOTSOCK fallback
+            func writeAll(_ fd: Int32, _ data: [UInt8]) -> Bool {
+                var off = 0
+                while off < data.count {
+                    let n = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: off), data.count - off) }
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { return false }
+                    off += n
+                }
+                return true
+            }
             var rlOK = true
             var sv: [Int32] = [-1, -1]
             if socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 {
@@ -586,21 +596,31 @@ enum ShellChecks {
                 _ = CLIProtocol.configureSocket(sv[0]); _ = CLIProtocol.configureSocket(sv[1])
                 // Pipelined multi-line burst in a single write (verifies zero over-read past '\n' and CRLF stripping)
                 let burst = Array("LINE1\nLINE2\r\nOK status=active battery=100%\n".utf8)
-                _ = burst.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, burst.count) }
+                if !writeAll(sv[0], burst) { rlOK = false }
                 if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "LINE1" { rlOK = false }
                 if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "LINE2" { rlOK = false }
                 if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "OK status=active battery=100%" { rlOK = false }
-                // Exact maxBytes boundary (512 bytes passes; 513 bytes fails closed)
+                // Exact maxBytes boundaries: 512+LF passes, 511+CRLF passes, CR/LF split across 256-byte chunk boundary passes
                 let exact512 = String(repeating: "a", count: 512)
-                let raw512 = Array((exact512 + "\n").utf8)
-                _ = raw512.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, raw512.count) }
+                if !writeAll(sv[0], Array((exact512 + "\n").utf8)) { rlOK = false }
                 if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != exact512 { rlOK = false }
-                // Invalid UTF-8, embedded CR, empty line, and >maxBytes must all return nil
-                for bad: [UInt8] in [[10], [13, 10], Array("a\rb\n".utf8), [0xFF, 0xFE, 10], Array((String(repeating: "x", count: 65) + "\n").utf8)] {
+                let exact511 = String(repeating: "c", count: 511)
+                if !writeAll(sv[0], Array((exact511 + "\r\n").utf8)) { rlOK = false }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != exact511 { rlOK = false }
+                let split255 = String(repeating: "b", count: 255)
+                if !writeAll(sv[0], Array((split255 + "\r\n").utf8)) { rlOK = false }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != split255 { rlOK = false }
+                // Invalid UTF-8, embedded CR, empty line, 512+CRLF (>maxBytes), and >maxBytes must all return nil
+                let badLines: [[UInt8]] = [
+                    [10], [13, 10], Array("a\rb\n".utf8), [0xFF, 0xFE, 10],
+                    Array((String(repeating: "x", count: 65) + "\n").utf8),
+                    Array((String(repeating: "y", count: 64) + "\r\n").utf8)
+                ]
+                for bad in badLines {
                     var bsv: [Int32] = [-1, -1]
                     if socketpair(AF_UNIX, SOCK_STREAM, 0, &bsv) == 0 {
                         _ = CLIProtocol.configureSocket(bsv[1])
-                        _ = bad.withUnsafeBytes { Darwin.write(bsv[0], $0.baseAddress!, bad.count) }
+                        if !writeAll(bsv[0], bad) { rlOK = false }
                         if CLIProtocol.readLine(fd: bsv[1], maxBytes: 64, timeoutMs: 200) != nil { rlOK = false }
                         close(bsv[0]); close(bsv[1])
                     } else { rlOK = false }
@@ -609,7 +629,7 @@ enum ShellChecks {
             // Pipe fallback (ENOTSOCK on recv MSG_PEEK falls back cleanly to 1-byte read)
             let p = Pipe()
             let pipeMsg = Array("OK\nSECOND\r\n".utf8)
-            _ = pipeMsg.withUnsafeBytes { Darwin.write(p.fileHandleForWriting.fileDescriptor, $0.baseAddress!, pipeMsg.count) }
+            if !writeAll(p.fileHandleForWriting.fileDescriptor, pipeMsg) { rlOK = false }
             if CLIProtocol.readLine(fd: p.fileHandleForReading.fileDescriptor, maxBytes: 64, timeoutMs: 500) != "OK" { rlOK = false }
             if CLIProtocol.readLine(fd: p.fileHandleForReading.fileDescriptor, maxBytes: 64, timeoutMs: 500) != "SECOND" { rlOK = false }
             try? p.fileHandleForWriting.close(); try? p.fileHandleForReading.close()

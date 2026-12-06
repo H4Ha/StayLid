@@ -76,19 +76,15 @@ struct DailySchedule: Equatable, Hashable {
         @inline(__always)
         func lookup(tz: TimeZone, refSec: Double, horizonDays: Int) -> Int64? {
             let id = tz.identifier
-            // Synthetic TimeZone(secondsFromGMT:) instances all have "GMT*" identifiers and can share an
-            // identifier across different sub-minute offsets (e.g. +0s vs +20s); named IANA zones do not.
-            let isFixedGMT = id.hasPrefix("GMT")
-            let fixedOff: Int64 = isFixedGMT ? Int64(tz.secondsFromGMT(for: Date(timeIntervalSinceReferenceDate: refSec))) : 0
+            let date = Date(timeIntervalSinceReferenceDate: refSec)
+            let off = Int64(tz.secondsFromGMT(for: date))
             lock.lock()
-            if tzID == id && (!isFixedGMT || offset == fixedOff) && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
-                let cached = offset
+            if tzID == id && offset == off && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
                 lock.unlock()
-                return cached
+                return off
             }
             lock.unlock()
 
-            let off = isFixedGMT ? fixedOff : Int64(tz.secondsFromGMT(for: Date(timeIntervalSinceReferenceDate: refSec)))
             let probeStart = Date(timeIntervalSinceReferenceDate: refSec - 172_800)
             guard Int64(tz.secondsFromGMT(for: probeStart)) == off else { return nil }
             let horizonSec = Double(horizonDays) * 86_400

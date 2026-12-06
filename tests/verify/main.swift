@@ -1959,7 +1959,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let openFx = StayLidCore.reduce(&s, event: .lidChanged(closed: false, clamshellCausesSleep: s.clamshellCausesSleep), now: 5001)
         let dimFx = StayLidCore.reduce(&s, event: .backlightDimResult(ok: true), now: 5001)
         guard enFx.contains(.dimBacklight) && !enFx.contains(.acquireDisplayAssertion)
-            && !openFx.contains(.acquireDisplayAssertion) && s.manualDimActive && s.backlightDimmed
+            && !openFx.contains(.acquireDisplayAssertion) && !dimFx.contains(.acquireDisplayAssertion)
+            && s.manualDimActive && s.backlightDimmed
             && !s.displayAssertionHeld && !dimFx.contains(.restoreBacklight(wakeDisplay: true)) else {
             propertyFailure = "B42 VIOLATED: synchronous open-lid callback during manual-dim enable canceled blackout or acquired display assertion"; return
         }
@@ -2038,6 +2039,15 @@ func runPropertyTests(traceCount: Int = 25_000) {
         StayLidCore.reduceInto(&s, event: .backlightDimResult(ok: false), now: 5001, sink: &fx)
         guard s.dimFailures == 0 else {
             propertyFailure = "B46b VIOLATED: late backlightDimResult(false) while terminating incremented dimFailures"; return
+        }
+        // Also verify off/non-terminating ignores failure and active state caps at maxDimFailures
+        var sOff = StayLidState()
+        StayLidCore.reduceInto(&sOff, event: .backlightDimResult(ok: false), now: 5002, sink: &fx)
+        var sCap = StayLidState()
+        sCap.isOn = true; sCap.userHeld = true; sCap.dimFailures = StayLidState.maxDimFailures
+        StayLidCore.reduceInto(&sCap, event: .backlightDimResult(ok: false), now: 5002, sink: &fx)
+        guard sOff.dimFailures == 0 && sCap.dimFailures == StayLidState.maxDimFailures else {
+            propertyFailure = "B46c VIOLATED: dimFailures off-state guard or maxDimFailures cap failed"; return
         }
         helperChecks += 1
     }
