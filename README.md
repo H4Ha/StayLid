@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
-  <img src="https://img.shields.io/badge/version-v1.2.2-green" alt="version">
+  <img src="https://img.shields.io/badge/version-v1.2.3-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
@@ -46,7 +46,11 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
 **StayLid** is a pure-Swift macOS menu bar utility and CLI that keeps your MacBook awake when you close the lid, without needing an external monitor or power dongle. Close the screen, and StayLid turns the built-in backlight off via macOS's `DisplayServices` framework; open the lid, and your original brightness returns right away.
 
-Designed to feel like a native macOS Control Center module, StayLid opens instantly without stealing focus from your current app, supports open-lid blackout, one-shot "Until Lid Reopens", daily schedules, interactive unplug reminders, lock-on-lid-close, and task-scoped `staylid` CLI leases, while guarding your Mac against low battery and overheating with zero third-party dependencies and zero network traffic.
+Designed to feel like a native macOS Control Center module, StayLid opens instantly without stealing focus from your current app, supports open-lid blackout, optional open-lid Keep Display Awake, one-shot "Until Lid Reopens", daily schedules, interactive unplug reminders, lock-on-lid-close, and task-scoped `staylid` CLI leases, while guarding your Mac against low battery and overheating with zero third-party dependencies and zero network traffic.
+
+> [!NOTE]
+> **Why does my screen still turn off when the lid is open and idle?**
+> By default, StayLid prevents **system sleep** while respecting macOS's own **display sleep and Lock Screen** timer to save battery and protect your screen — your background builds, downloads, and services keep running uninterrupted. If you want the screen to stay on while the lid is open (for dashboards or monitoring), enable **Keep Display Awake** in **Settings → Safety & Power**, or click the **Lock Screen** shortcut right beneath it to adjust macOS's idle display timer.
 
 ---
 
@@ -138,6 +142,7 @@ The repository ships a fail-closed Homebrew Cask template at [`packaging/homebre
 ### Control, Blackout & Timers
 - **Native Non-Activating Panel**: Pre-warmed translucent `336 pt` Control-Center popover that opens on mouse-down above full-screen apps without stealing focus from your editor or terminal. Right-click (or `⌥`-click) the menu bar owl to toggle directly.
 - **Turn Off Screen Now (Open-Lid Blackout)**: Available on Home while StayLid is active, the lid is open, and built-in display brightness control is available — click **Turn Off Screen Now** (or press `D`) to turn the built-in display completely black without closing the lid, ideal for overnight builds or dark-room audio. A confirmation prompt explains that your Mac stays awake and any key press or trackpad movement restores brightness right away; future prompts are skipped once you confirm with **Don't show this tip again** selected. Uses `CGEventSource.secondsSinceLastEventType` (requiring **no Input Monitoring permission**).
+- **Keep Display Awake While Open (Optional)**: Off by default so macOS's idle display timer still saves power while background tasks keep running (with a one-click **Lock Screen** link right in Settings to adjust your idle timer). Turn on **Keep Display Awake** in **Settings → Safety & Power** to hold `PreventUserIdleDisplaySleep` while StayLid is active and the lid is open — automatically released whenever you close the lid, use **Turn Off Screen Now**, or turn StayLid off.
 - **Until Lid Reopens (One-Shot Mode)**: One-click **Until Lid Reopens** (or `O` hotkey) arms a single clamshell session — close the lid to stay awake, and the one-shot hold ends automatically the next time you reopen it. An active schedule or CLI task can keep StayLid on. Never resurrects across reboots.
 - **Indefinite Awake, Auto-Off Timers & Last Session**: Stay awake indefinitely, pick a preset (`30m`, `1h`, `2h`, `4h`, `8h`), or expand the inline drawer for any custom duration (`1m – 24h`, adaptive `5m / 15m / 30m` stepping with `⌥`-click `1m` fine stepping) or target time (`Until Time`, keyboard-editable and midnight/DST-aware). Active timers show a live progress ring, `+15m` / `+30m` quick extend, and an optional menu bar badge (`1h29m`); when off, Home quietly shows your last session duration and end reason.
 - **Daily Schedule**: Configure an automatic daily, weekday, weekend, or custom days-of-the-week window (including overnight wrap and DST-aware transitions) with an optional **Only While Plugged In** guard and zero-polling `DispatchSourceTimer` boundary wakeups. Manually turning StayLid off suppresses the rest of the current window without breaking tomorrow's schedule.
@@ -254,16 +259,16 @@ Disabled by default for security. Enable **URL Automation** in Settings to trigg
 
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
-- **101** deterministic regression checks (`S1`–`S101`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
-- **25,000** seeded random traces (**950,089** state transitions) + **123,590** pure-helper & bug-regression property checks (`B1`–`B40`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **50** step invariants (`I1`–`I50`)
+- **102** deterministic regression checks (`S1`–`S102`, including v1.2 DST, lease handoff, pause expiry, one-shot, and open-lid display assertion edge cases)
+- **25,000** seeded random traces (**948,425** state transitions) + **124,077** pure-helper & bug-regression property checks (`B1`–`B41`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **51** step invariants (`I1`–`I51`)
 - **1,784,932** abstract core states (**123,484,076** transitions) explored via multi-core bit-packed BFS across three layers in **~2.8 s** total: **3A** v1.0.2 domain (**62,882** states, ~149× faster than v1.0.2), **3B** v1.1 thermal/AC-Only/relaunch domain (**1,388,482** states), and **3C** v1.2 composition domain covering Daily Schedule, CLI leases, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**333,568** states / **9,179,888** transitions, `stuck=0`)
 - **35** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
-These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 50 invariants, exact coverage boundaries, and defect log.
+These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 51 invariants, exact coverage boundaries, and defect log.
 
 ### Known Limits & Safety Notes
 
-- **Lock Screen Still Applies After Idle**: StayLid prevents *system* sleep and immediately dims the built-in backlight when you close the lid, but deliberately does not block macOS's own **Display Sleep** or **Lock Screen** policy. Being asked for your password when you return after a while is normal — your background jobs kept running uninterrupted while your desktop stayed protected. If you prefer fewer prompts at home, lengthen the delay in **System Settings → Lock Screen** (or unlock with Touch ID / Apple Watch); if you want immediate locking the instant you close the lid, enable **Lock on Lid Close** in Settings.
+- **Idle Display Sleep & Lock Screen**: By default, StayLid prevents *system* sleep and immediately dims the built-in backlight when you close the lid, while letting macOS's own **Display Sleep** and **Lock Screen** policy apply when open and idle — your background jobs keep running uninterrupted while your screen stays protected. If you want the display to stay awake while the lid is open, turn on **Keep Display Awake** in **Settings → Safety & Power**, or adjust the delay in **System Settings → Lock Screen** (linked directly from Settings); if you want immediate locking the instant you close the lid, enable **Lock on Lid Close**.
 - **Watchdog Scope**: The on-demand `--watchdog` child restores normal sleep via `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` and restores dimmed brightness if the main StayLid process crashes or receives `kill -9`, provided the passwordless sudoers rule is intact. It cannot help if both processes are terminated together (for example `killall -9 StayLid`, since both share the process name) or during a kernel panic / forced power loss — in those cases reopen StayLid or run `sudo pmset -a disablesleep 0`. Your saved restorable user preference is kept for the next launch unless the timer expired or a battery/thermal guard applies.
 - **Low-Battery Override**: Low-battery protection runs only while StayLid is open; if you choose **Enable Anyway** at or below the threshold, protection stays bypassed until you plug in or charge above the threshold.
 - **Private macOS Frameworks**: Backlight dimming relies on Apple's private `DisplayServices` framework, and optional **Lock on Lid Close** relies on `SACLockScreenImmediate` in `login.framework`. If a future macOS release changes either API, StayLid still prevents sleep, shows a notice when brightness control is unavailable, and hides the lock toggle automatically if locking is unavailable.
@@ -306,11 +311,11 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B40 props & 3A/3B/3C multi-core BFS
+│       ├── main.swift                 # 102 regressions, 25k-trace fuzzer, B1–B41 props & 3A/3B/3C multi-core BFS
 │       └── shell_checks.swift         # 35 shell, CLI socket, CLI detect/fuzz, notifications, watchdog & IOKit checks
 ├── docs/
 │   ├── AGENTS.md                      # CLI lease, status & URL automation guide for AI agents
-│   ├── VERIFICATION.md                # 50 invariants, 3A/3B/3C coverage boundaries & defect log
+│   ├── VERIFICATION.md                # 51 invariants, 3A/3B/3C coverage boundaries & defect log
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg

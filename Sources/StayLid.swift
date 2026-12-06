@@ -1,4 +1,4 @@
-// StayLid v1.2.2 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.2.3 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
@@ -1486,7 +1486,7 @@ final class AppStore: NSObject, ObservableObject {
     weak var surface: StatusPanelController?; private(set) var panelVisible = false; var now = Date()
     private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), manualEnable = ManualEnableGate(), watchdog = WatchdogController()
     private let manualDimMonitor = ManualDimMonitor(), cliServer = CLIServer()
-    private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, scheduleTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
+    private var idleAssertion: IOPMAssertionID = 0, displayAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, scheduleTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
     private var appliedCliLeaseGeneration: UInt64 = 0
@@ -1503,6 +1503,7 @@ final class AppStore: NSObject, ObservableObject {
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
         state.unplugReminderEnabled = defaults.object(forKey: "unplugReminderEnabled") as? Bool ?? true
         state.lockOnLidClose = defaults.object(forKey: "lockOnLidClose") as? Bool ?? false
+        state.keepDisplayAwakeWhileOpen = defaults.object(forKey: "keepDisplayAwakeWhileOpen") as? Bool ?? false
         state.schedule = DailySchedule(
             enabled: defaults.object(forKey: "scheduleEnabled") as? Bool ?? false,
             startMinute: defaults.object(forKey: "scheduleStartMinute") as? Int ?? 540,
@@ -1562,7 +1563,11 @@ final class AppStore: NSObject, ObservableObject {
         ]
         if Privileged.legacyRulePresent { let d = defaults.double(forKey: "upgradeDeclinedAt"); if d == 0 || Date().timeIntervalSince1970 - d > 7 * 86400 { DispatchQueue.main.async { [weak self] in self?.offerSecurityUpgrade() } } }
     }
-    deinit { observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0); NotificationCenter.default.removeObserver($0) } }
+    deinit {
+        if idleAssertion != 0 { IOPMAssertionRelease(idleAssertion); idleAssertion = 0 }
+        if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0); NotificationCenter.default.removeObserver($0) }
+    }
 
     @discardableResult func updateShortcut(_ next: ShortcutSpec?) -> Bool {
         if let spec = next {
@@ -1657,6 +1662,7 @@ final class AppStore: NSObject, ObservableObject {
         else { defaults.removeObject(forKey: "autoOffDeadline"); defaults.removeObject(forKey: "autoOffTotalDuration") }
         defaults.set(state.batteryThreshold, forKey: "batteryThreshold"); defaults.set(state.thermalGuardEnabled, forKey: "thermalGuardEnabled")
         defaults.set(state.unplugReminderEnabled, forKey: "unplugReminderEnabled"); defaults.set(state.lockOnLidClose, forKey: "lockOnLidClose")
+        defaults.set(state.keepDisplayAwakeWhileOpen, forKey: "keepDisplayAwakeWhileOpen")
         defaults.set(state.schedule.enabled, forKey: "scheduleEnabled"); defaults.set(state.schedule.startMinute, forKey: "scheduleStartMinute")
         defaults.set(state.schedule.endMinute, forKey: "scheduleEndMinute"); defaults.set(state.schedule.weekdayMask, forKey: "scheduleWeekdayMask")
         defaults.set(state.schedule.acOnly, forKey: "scheduleAcOnly")
@@ -1748,6 +1754,11 @@ final class AppStore: NSObject, ObservableObject {
             let ok = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "StayLid" as CFString, &id) == kIOReturnSuccess && id != 0
             if ok { idleAssertion = id }; dispatch(.assertionResult(held: ok))
         case .releaseIdleAssertion: if idleAssertion != 0 { IOPMAssertionRelease(idleAssertion); idleAssertion = 0 }
+        case .acquireDisplayAssertion:
+            guard displayAssertion == 0 else { return }; var id: IOPMAssertionID = 0
+            let ok = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "StayLid Display" as CFString, &id) == kIOReturnSuccess && id != 0
+            if ok { displayAssertion = id }; dispatch(.displayAssertionResult(held: ok))
+        case .releaseDisplayAssertion: if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
         case .dimBacklight: dispatch(.backlightDimResult(ok: backlight.dim()))
         case .restoreBacklight(let wake): dispatch(.backlightRestoreResult(ok: backlight.restore(wakeDisplay: wake)))
         case .reassertBacklightSoon: DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if Power.lidClosed != true { self?.backlight.reassertLastRestore() } }
@@ -2009,6 +2020,15 @@ final class AppStore: NSObject, ObservableObject {
            let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"),
            NSWorkspace.shared.open(url) { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Notifications.prefPane"))
+    }
+    func openLockScreenSettings() {
+        surface?.dismiss(animated: false)
+        if #available(macOS 13.0, *),
+           let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
+           NSWorkspace.shared.open(url) { return }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery"),
+           NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/EnergySaver.prefPane"))
     }
     func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode) }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
@@ -2691,7 +2711,7 @@ struct HeroModel {
                     ? (s.lidClosedSeenWhileArmed ? L("Closed, one-shot ends on reopen", "已合盖，再开盖后取消单次") : L("One-shot ends on reopen", "合盖后保持，再开盖取消单次"))
                     : (s.lidClosedSeenWhileArmed ? L("Lid closed, off on reopen", "已合盖，再开盖后关闭") : L("Turns off on lid reopen", "合盖后保持，再开盖关闭"))
             ) : nil
-            let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed (external display)", "已合盖（外接显示器）") : (s.backlightDimmed ? L("Lid closed, display off", "已合盖，屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
+            let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed (external display)", "已合盖（外接显示器）") : (s.backlightDimmed ? L("Lid closed, display off", "已合盖，屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? (s.keepDisplayAwakeWhileOpen ? L("Display stays on while open", "开盖常亮，合盖自动熄屏") : L("Screen off when lid closes", "合盖后自动熄屏")) : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
         case .pausedThermal: self.init(tone: Pal.thermal, owl: .paused, symbol: "thermometer", title: L("Paused: Overheating", "过热已暂停"), subtitle: L("Resumes at Fair or lower", "降到「偏热」或更低后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false)
@@ -2832,7 +2852,7 @@ struct HomePage: View {
                 }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 66).contentShape(Rectangle())
                     .background(Pal.controlHover.opacity(heroHover && !s.isBusy ? 0.5 : 0))
             }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
-                .help(s.isOn ? L("Click or press Space to turn off. Your macOS Lock Screen idle settings still apply while tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
+                .help(s.isOn ? (s.keepDisplayAwakeWhileOpen ? L("Click or press Space to turn off. Display stays awake while the lid is open and turns off when closed.", "点击或按空格关闭。当前已开启开盖常亮，合盖后仍会自动熄屏。") : L("Click or press Space to turn off. Your macOS Lock Screen idle display timer still applies while background tasks keep running.", "点击或按空格关闭。闲置后屏幕仍按 macOS 锁定屏幕设置自动熄灭，后台任务不受影响。")) : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                 .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                 .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
                 .zIndex(1)
@@ -3069,10 +3089,10 @@ struct HomePage: View {
 
 struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
-    @State private var shortcutError: String? = nil; @State private var notifHover = false
+    @State private var shortcutError: String? = nil; @State private var notifHover = false; @State private var lockSettingsHover = false
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.3", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
@@ -3103,7 +3123,7 @@ struct SettingsPage: View {
                         withAnimation(Motion.layoutAnim) { store.dispatch(.setUnplugReminder(on)) }
                         if on { store.requestNotificationAuthIfNeeded() }
                     }))
-                        .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), tone: Pal.battery, divider: ScreenLocker.available && !notifDenied))
+                        .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), tone: Pal.battery, divider: !notifDenied))
                         .zIndex(1)
                         .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
                     if notifDenied {
@@ -3136,16 +3156,57 @@ struct SettingsPage: View {
                             .padding(.leading, 44).padding(.trailing, 12).padding(.top, -1).padding(.bottom, 8)
                             .help(L("Open macOS Notification Settings to allow StayLid alerts.", "打开 macOS「系统设置 → 通知」以允许 StayLid 发送提醒。"))
                             .accessibility(label: Text(L("Notifications off. Open macOS Notification Settings", "系统通知已关闭，点击打开 macOS 通知设置")))
-                            if ScreenLocker.available {
-                                Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
-                            }
+                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                         }.transition(Motion.drawerSlide)
                     }
                 }
                 if ScreenLocker.available {
                     Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, subtitle: s.lockOnLidClose ? L("Locks immediately when lid closes", "合盖瞬间立刻锁屏") : L("Follows macOS Lock Screen timer", "按系统设置自动锁屏"), divider: false))
+                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, subtitle: s.lockOnLidClose ? L("Locks immediately when lid closes", "合盖瞬间立刻锁屏") : L("Follows macOS Lock Screen timer", "按系统设置自动锁屏"), divider: true))
                         .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
+                }
+                VStack(spacing: 0) {
+                    Toggle(L("Keep Display Awake", "开盖时保持屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { on in
+                        withAnimation(Motion.layoutAnim) { store.dispatch(.setKeepDisplayAwakeWhileOpen(on)) }
+                    }))
+                        .toggleStyle(RowSwitch(
+                            symbol: "sun.max.fill",
+                            title: L("Keep Display Awake", "开盖时保持屏幕常亮"),
+                            tone: Pal.awake,
+                            subtitle: s.keepDisplayAwakeWhileOpen
+                                ? L("Stays on while open; off on lid close", "开盖不自动熄屏，合盖后正常熄屏")
+                                : L("Idle display follows macOS; tasks stay on", "闲置按系统息屏，后台任务不中断"),
+                            divider: false
+                        ))
+                        .zIndex(1)
+                        .help(L("By default, StayLid prevents system sleep while letting macOS turn off the display after idle. Turn this on to keep the display awake while the lid is open (paused when closed or using Turn Off Screen Now).", "默认情况下 StayLid 仅阻止整机休眠，闲置后屏幕仍按 macOS 设置自动熄灭且后台任务继续运行。开启后，开盖期间屏幕也不会自动熄灭（合盖或主动熄屏时自动暂停）。"))
+                    if !s.keepDisplayAwakeWhileOpen {
+                        Button(action: { store.openLockScreenSettings() }) {
+                            HStack(spacing: 5) {
+                                Text(L("Adjust idle display timer", "调整系统闲置息屏时间"))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Pal.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                HStack(spacing: 2) {
+                                    Text(L("Lock Screen", "锁定屏幕"))
+                                        .font(.system(size: 11, weight: .medium))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }.foregroundColor(Pal.secondary)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Pal.control.opacity(lockSettingsHover ? 1.0 : 0.65)))
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: lockSettingsHover)
+                        }
+                        .buttonStyle(Press(kind: .bare, hoverBind: $lockSettingsHover))
+                        .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8)
+                        .help(L("Open macOS Lock Screen settings to change when the display turns off while idle.", "打开 macOS「系统设置 → 锁定屏幕」以调整闲置关闭显示器的等待时间。"))
+                        .accessibility(label: Text(L("Adjust idle display timer in macOS Lock Screen settings", "打开 macOS 锁定屏幕设置以调整闲置息屏时间")))
+                        .transition(Motion.drawerSlide)
+                    }
                 }
             }.padding(.horizontal, 12)
 
@@ -3283,7 +3344,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.3"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)

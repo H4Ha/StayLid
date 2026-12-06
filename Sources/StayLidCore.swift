@@ -239,7 +239,7 @@ enum NotifyKind: Equatable, Hashable {
 enum AlertKind: Equatable, Hashable { case enableFailed, disableFailed, sleepStillDisabled, uninstallFailedSleep }
 enum StayLidEffect: Equatable {
     case setSleepDisabled(Bool), syncDisableSleepOnExit(interactive: Bool), sleepNow
-    case acquireIdleAssertion, releaseIdleAssertion, dimBacklight, restoreBacklight(wakeDisplay: Bool), reassertBacklightSoon
+    case acquireIdleAssertion, releaseIdleAssertion, acquireDisplayAssertion, releaseDisplayAssertion, dimBacklight, restoreBacklight(wakeDisplay: Bool), reassertBacklightSoon
     case lockScreen, dropCliLeases
     case notify(NotifyKind), alert(AlertKind), schedulePowerOffGrace(token: Int), persistState
 }
@@ -282,10 +282,10 @@ struct StayLidState: Equatable, Hashable {
     var lidClosed: Bool? = false
     var isOn = false, terminating = false, uninstalled = false, userQuit = false
     var shouldRestoreOnLaunch = false, thermalGuardEnabled = true
-    var idleAssertionHeld = false, lidWatcherActive = false, powerWatcherActive = false, backlightDimmed = false
+    var idleAssertionHeld = false, displayAssertionHeld = false, lidWatcherActive = false, powerWatcherActive = false, backlightDimmed = false
     var batteryArmed = true, thermalArmed = true, clamshellCausesSleep = true, ruleAvailable = true
     var manualDimActive = false, pendingManualDimOnEnable = false
-    var unplugReminderEnabled = true, lockOnLidClose = false
+    var unplugReminderEnabled = true, lockOnLidClose = false, keepDisplayAwakeWhileOpen = false
     var autoOffOnLidOpen = false, lidClosedSeenWhileArmed = false, pendingAutoOffOnEnable = false
     var userHeld = false
 
@@ -313,6 +313,7 @@ struct StayLidState: Equatable, Hashable {
     @inline(__always) var pausedForThermal: Bool { !isOn && pauseReason == .thermal }
     @inline(__always) var isAcOnly: Bool { batteryThreshold == Self.acOnlyThreshold }
     @inline(__always) var canDimNow: Bool { isOn && !terminating && lidClosed == true && clamshellCausesSleep && !backlightDimmed }
+    @inline(__always) var shouldHoldDisplayAssertion: Bool { isOn && !terminating && !uninstalled && keepDisplayAwakeWhileOpen && lidClosed != true && !manualDimActive && !backlightDimmed }
     @inline(__always) var batteryResumePercent: Int { isAcOnly ? 101 : min(100, batteryThreshold + Self.batteryHysteresis) }
     @inline(__always) var wantsAwake: Bool { userHeld || scheduleHeldWindowID != nil || cliLeaseCount > 0 }
     @inline(__always) var persistedPauseReason: PauseReason? { shouldRestoreOnLaunch ? pauseReason : nil }
@@ -392,15 +393,24 @@ struct StayLidState: Equatable, Hashable {
         if (fromPause == .battery || pauseReason == .battery) ? !isBatteryRecovered(allowImmediateResume: immediateBattery) : needsLowBatteryConsent() { return .battery }
         return nil
     }
-    @inline(__always) fileprivate mutating func startProtection<S: StayLidEffectSink>(consent: Bool, thermalConsent: Bool = false, now: TimeInterval, sink: inout S) {
+    @inline(__always) fileprivate mutating func syncDisplayAssertion<S: StayLidEffectSink>(sink: inout S) {
+        if shouldHoldDisplayAssertion {
+            if !displayAssertionHeld { sink.emit(.acquireDisplayAssertion) }
+        } else if displayAssertionHeld {
+            displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion)
+        }
+    }
+    @inline(__always) fileprivate mutating func startProtection<S: StayLidEffectSink>(consent: Bool, thermalConsent: Bool = false, skipDisplayAssertion: Bool = false, now: TimeInterval, sink: inout S) {
         if !idleAssertionHeld { sink.emit(.acquireIdleAssertion) }
         lidWatcherActive = true; powerWatcherActive = true; batteryArmed = !consent; thermalArmed = !thermalConsent
         if autoOffOnLidOpen && lidClosed == true { lidClosedSeenWhileArmed = true }
         if canDimNow && pendingDimAt == nil { dimFailures = 0; pendingDimAt = now + Self.lidDebounceSeconds }
         checkSafety(immediateBattery: false, now: now, sink: &sink)
+        if !skipDisplayAssertion { syncDisplayAssertion(sink: &sink) }
     }
     @inline(__always) fileprivate mutating func stopProtection<S: StayLidEffectSink>(restoreWhileClosed: Bool, keepPowerWatcher: Bool, sink: inout S) {
         if idleAssertionHeld { idleAssertionHeld = false; sink.emit(.releaseIdleAssertion) }
+        if displayAssertionHeld { displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion) }
         powerWatcherActive = keepPowerWatcher || schedule.isValid; pendingDimAt = nil; dimFailures = 0; manualDimActive = false
         if backlightDimmed { let closed = lidClosed == true; if !(closed && !restoreWhileClosed) { sink.emit(.restoreBacklight(wakeDisplay: !closed)) }; lidWatcherActive = true }
         else { lidWatcherActive = false }
@@ -509,6 +519,7 @@ struct StayLidState: Equatable, Hashable {
         op = nil; isOn = false; sessionStartedAt = nil
         if beforeCleanup != false { sink.emit(.syncDisableSleepOnExit(interactive: interactive)) }
         if idleAssertionHeld { idleAssertionHeld = false; sink.emit(.releaseIdleAssertion) }
+        if displayAssertionHeld { displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion) }
         sink.emit(.persistState)
     }
 }
@@ -519,12 +530,12 @@ enum StayLidEvent: Equatable {
     case requestDisable, cancelSafetyPause, claimManualHold
     case setTimer(duration: TimeInterval, deadline: TimeInterval? = nil), extendTimer(seconds: TimeInterval), cancelTimer
     case setAutoOffOnLidOpen(Bool), requestManualDim, userInputWhileManualDim
-    case setUnplugReminder(Bool), setLockOnLidClose(Bool)
+    case setUnplugReminder(Bool), setLockOnLidClose(Bool), setKeepDisplayAwakeWhileOpen(Bool)
     case setSchedule(DailySchedule, windowID: Int?), scheduleTick(windowID: Int?)
     case cliLeaseChanged(count: Int, ruleAvailable: Bool)
     case setBatteryThreshold(Int), setThermalGuard(Bool), thermalChanged(ThermalLevel, ruleAvailable: Bool)
     case lidChanged(closed: Bool, clamshellCausesSleep: Bool, openToClosed: Bool = false), lidDebounceFired, lidTick(lidClosed: Bool?, clamshellCausesSleep: Bool)
-    case backlightDimResult(ok: Bool), backlightRestoreResult(ok: Bool), assertionResult(held: Bool)
+    case backlightDimResult(ok: Bool), backlightRestoreResult(ok: Bool), assertionResult(held: Bool), displayAssertionResult(held: Bool)
     case batteryChanged(BatteryReading?, ruleAvailable: Bool), systemSync(sleepDisabled: Bool?, ruleAvailable: Bool)
     case timerTick, restoreRetryFired(ruleAvailable: Bool), enableCompleted(ok: Bool), disableCompleted(ok: Bool, sleepConfirmedEnabled: Bool)
     case wake(sleepDisabled: Bool?, battery: BatteryReading?, thermal: ThermalLevel = .nominal, lidClosed: Bool?, ruleAvailable: Bool, scheduleWindowID: Int?? = nil), displayWake(lidClosed: Bool?)
@@ -849,7 +860,20 @@ enum StayLidCore {
 
     @inline(__always)
     static func reduceInto<S: StayLidEffectSink>(_ s: inout StayLidState, event: StayLidEvent, now: TimeInterval, sink: inout S) {
-        if s.uninstalled { if case .backlightRestoreResult(true) = event { s.backlightDimmed = false }; return }
+        defer {
+            if !s.shouldHoldDisplayAssertion && s.displayAssertionHeld {
+                s.displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion)
+            }
+        }
+        if s.uninstalled {
+            switch event {
+            case .backlightRestoreResult(true): s.backlightDimmed = false
+            case .assertionResult(true): s.idleAssertionHeld = false; sink.emit(.releaseIdleAssertion)
+            case .displayAssertionResult(true): s.displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion)
+            default: break
+            }
+            return
+        }
         switch event {
         case .launch(let on, let dimmed, let lid, let causes, let bat, let therm, let rule):
             s.lidClosed = lid; s.clamshellCausesSleep = causes; s.battery = bat; s.thermal = therm; s.ruleAvailable = rule; s.backlightDimmed = dimmed; s.isOn = on
@@ -903,15 +927,19 @@ enum StayLidCore {
             sink.emit(.persistState)
         case .requestManualDim:
             guard s.isOn, !s.terminating, !s.isBusy, s.lidClosed != true, !s.backlightDimmed else { return }
-            s.manualDimActive = true; s.dimFailures = 0; sink.emit(.dimBacklight)
+            s.manualDimActive = true; s.dimFailures = 0; s.syncDisplayAssertion(sink: &sink); sink.emit(.dimBacklight)
         case .userInputWhileManualDim:
             guard s.manualDimActive else { return }
             s.manualDimActive = false
             if s.backlightDimmed { sink.emit(.restoreBacklight(wakeDisplay: true)) }
+            s.syncDisplayAssertion(sink: &sink)
         case .setUnplugReminder(let on):
             guard !s.terminating else { return }; s.unplugReminderEnabled = on; sink.emit(.persistState)
         case .setLockOnLidClose(let on):
             guard !s.terminating else { return }; s.lockOnLidClose = on; sink.emit(.persistState)
+        case .setKeepDisplayAwakeWhileOpen(let on):
+            guard !s.terminating else { return }; s.keepDisplayAwakeWhileOpen = on; sink.emit(.persistState)
+            s.syncDisplayAssertion(sink: &sink)
         case .setSchedule(let sched, let wid):
             guard !s.terminating else { return }
             let changed = sched != s.schedule; s.schedule = sched
@@ -952,12 +980,14 @@ enum StayLidCore {
                 if s.backlightDimmed { sink.emit(.restoreBacklight(wakeDisplay: true)) }
                 if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }
             }
+            s.syncDisplayAssertion(sink: &sink)
         case .lidDebounceFired: guard let due = s.pendingDimAt, now >= due else { return }; s.pendingDimAt = nil; if s.canDimNow { sink.emit(.dimBacklight) }
         case .lidTick(let lid, let causes):
             s.lidClosed = lid; s.clamshellCausesSleep = causes
             if !s.canDimNow { s.pendingDimAt = nil }
             if lid == true && s.manualDimActive { s.manualDimActive = false }
             s.observeOneShotLid(lid, sink: &sink)
+            s.syncDisplayAssertion(sink: &sink)
             if let due = s.pendingDimAt, now >= due { s.pendingDimAt = nil; if s.canDimNow { sink.emit(.dimBacklight) }; return }
             if s.backlightDimmed && lid != true && !s.manualDimActive { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             else if s.canDimNow && s.pendingDimAt == nil && s.dimFailures < StayLidState.maxDimFailures { sink.emit(.dimBacklight) }
@@ -974,11 +1004,15 @@ enum StayLidCore {
                 s.dimFailures += 1
                 if s.manualDimActive { s.manualDimActive = false }
             }
+            s.syncDisplayAssertion(sink: &sink)
         case .backlightRestoreResult(let ok):
             if ok { s.backlightDimmed = false; s.manualDimActive = false; if s.lidClosed != true { sink.emit(.reassertBacklightSoon) }; if !s.isOn { s.lidWatcherActive = false } }
             else if s.backlightDimmed && !s.terminating { s.lidWatcherActive = true }
+            s.syncDisplayAssertion(sink: &sink)
         case .assertionResult(let held):
             if held && (!s.isOn || s.terminating) { s.idleAssertionHeld = false; sink.emit(.releaseIdleAssertion) } else { s.idleAssertionHeld = held }
+        case .displayAssertionResult(let held):
+            if held && !s.shouldHoldDisplayAssertion { s.displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion) } else { s.displayAssertionHeld = held }
         case .batteryChanged(let r, let rule):
             let wasOnAC = (s.battery?.onBattery == false)
             let nowOnBattery = (r?.onBattery == true)
@@ -990,7 +1024,7 @@ enum StayLidCore {
         case .systemSync(let actual, let rule):
             s.ruleAvailable = rule; guard !s.isBusy, !s.terminating, let actual = actual else { return }
             if actual == s.isOn {
-                if s.isOn { if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }; s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
+                if s.isOn { if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }; s.syncDisplayAssertion(sink: &sink); s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
                 else if s.pauseReason != nil { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
                 return
             }
@@ -1028,8 +1062,10 @@ enum StayLidCore {
                 else if !s.userHeld || (attempt == 0 && !silentResume && s.timerExpired(at: now)) { s.clearTimer() }
                 sink.emit(.persistState)
                 if let fp = fromPause, !silentResume { sink.emit(.notify(.autoResumed(fromPause: fp, acOnly: s.isAcOnly))) }
-                s.startProtection(consent: consent, thermalConsent: thermalConsent, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
+                let willManualDim = wantDim && s.lidClosed != true && !s.backlightDimmed
+                s.startProtection(consent: consent, thermalConsent: thermalConsent, skipDisplayAssertion: willManualDim, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
                 if wantDim && s.isOn && !s.isBusy && s.lidClosed != true && !s.backlightDimmed { s.manualDimActive = true; s.dimFailures = 0; sink.emit(.dimBacklight) }
+                else if willManualDim && !s.isBusy { s.syncDisplayAssertion(sink: &sink) }
                 if !s.wantsAwake && !s.isBusy && s.isOn { s.startDisable(unownedReason ?? .cli, sink: &sink) }
             } else if attempt > 0 && attempt < StayLidState.maxRestoreAttempts {
                 if s.wantsAwake || s.shouldRestoreOnLaunch {
@@ -1143,12 +1179,14 @@ enum StayLidCore {
             if adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if !synced { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
             if s.schedule.isValid { s.evaluateSchedule(windowID: wakeWindowID, now: now, sink: &sink) }
+            s.syncDisplayAssertion(sink: &sink)
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false
             if !s.canDimNow { s.pendingDimAt = nil }
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             s.observeOneShotLid(lid, sink: &sink)
+            s.syncDisplayAssertion(sink: &sink)
             if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }
         case .powerOffRequested(let before): s.doExit(interactive: false, beforeCleanup: before, now: now, sink: &sink); s.powerOffToken += 1; sink.emit(.schedulePowerOffGrace(token: s.powerOffToken))
         case .powerOffGraceElapsed(let tok, let on, let rule, let scheduleWindowID):
@@ -1164,7 +1202,7 @@ enum StayLidCore {
             s.uninstalled = true; s.terminating = true; s.op = nil; s.pendingRestore = nil; s.isOn = false; s.sessionStartedAt = nil; s.lastSession = nil
             s.unownedEnableReason = nil; s.pendingAutoOffOnEnable = false; s.pendingManualDimOnEnable = false
             if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; sink.emit(.dropCliLeases) }
-            s.schedule.enabled = false; s.resetIntent(sink: &sink); s.stopProtection(restoreWhileClosed: true, keepPowerWatcher: false, sink: &sink); s.lidWatcherActive = false
+            s.schedule.enabled = false; s.keepDisplayAwakeWhileOpen = false; s.resetIntent(sink: &sink); s.stopProtection(restoreWhileClosed: true, keepPowerWatcher: false, sink: &sink); s.lidWatcherActive = false
         }
     }
 }

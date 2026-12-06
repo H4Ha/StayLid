@@ -1,10 +1,10 @@
 // ============================================================
-//  StayLid v1.2.2 Model-Check & Property-Based Test Engine
+//  StayLid v1.2.3 Model-Check & Property-Based Test Engine
 //  (Compiled directly with Sources/StayLidCore.swift)
 //
-//  1. Deterministic regression scenarios S1–S101 (virtual clock)
-//  2. Property-based tests covering all 40 historical & newly found bugs (B1–B40)
-//     and 50 invariants (I1–I50) across 25,000 randomized traces + 123,590 helper checks
+//  1. Deterministic regression scenarios S1–S102 (virtual clock)
+//  2. Property-based tests covering all 41 historical & newly found bugs (B1–B41)
+//     and 51 invariants (I1–I51) across 25,000 randomized traces + 124,077 helper checks
 //  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
 //     the reducer state:
 //     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
@@ -23,7 +23,7 @@ struct Harness {
     var now: TimeInterval = 1_700_000_000
     var sleepDisabled = false, sleepReadingKnown = true
     var backlightPanel: Float = 0.8
-    var failNextPmset = 0, failNextRestore = 0, failNextDim = 0, failNextAssertion = 0
+    var failNextPmset = 0, failNextRestore = 0, failNextDim = 0, failNextAssertion = 0, failNextDisplayAssertion = 0
     var ruleAvailable = true
     var log: [String] = []
     var pendingSleepEffects: [Bool] = []
@@ -49,6 +49,10 @@ struct Harness {
             if failNextAssertion > 0 { failNextAssertion -= 1; log.append("assertion FAIL"); _ = send(.assertionResult(held: false)) }
             else { log.append("assertion +"); _ = send(.assertionResult(held: true)) }
         case .releaseIdleAssertion: log.append("assertion -")
+        case .acquireDisplayAssertion:
+            if failNextDisplayAssertion > 0 { failNextDisplayAssertion -= 1; log.append("displayAssertion FAIL"); _ = send(.displayAssertionResult(held: false)) }
+            else { log.append("displayAssertion +"); _ = send(.displayAssertionResult(held: true)) }
+        case .releaseDisplayAssertion: log.append("displayAssertion -")
         case .dimBacklight:
             if failNextDim > 0 { failNextDim -= 1; log.append("dim FAIL"); _ = send(.backlightDimResult(ok: false)) }
             else { backlightPanel = 0; log.append("dim"); _ = send(.backlightDimResult(ok: true)) }
@@ -89,6 +93,7 @@ struct Harness {
         persisted.timerTotalDuration = s.timerTotalDuration
         persisted.batteryThreshold = s.batteryThreshold
         persisted.thermalGuardEnabled = s.thermalGuardEnabled
+        persisted.keepDisplayAwakeWhileOpen = s.keepDisplayAwakeWhileOpen
         let wasDimmed = s.backlightDimmed
         s = persisted; sleepDisabled = sleep; pendingSleepEffects = []; log = []
         _ = send(.launch(sleepDisabled: sleep, backlightDimmed: wasDimmed, lidClosed: lid, clamshellCausesSleep: causesSleep, battery: battery, thermal: thermal, ruleAvailable: ruleAvailable))
@@ -980,10 +985,48 @@ func runRegressionScenarios() {
             check("S101 blocked CLI lease fails closed without false pause notification (AC-Only & unreadable battery)",
                   silentPause && clearedAfterReject && nilBatFailsClosed)
         }
+
+        // S102: Keep Display Awake while open acquires PreventUserIdleDisplaySleep only when on + open + undimmed, releases on lid close / manual dim / disable / uninstall
+        do {
+            var h = Harness()
+            _ = h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: ac, ruleAvailable: true))
+            _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            let defaultOff = !h.s.keepDisplayAwakeWhileOpen && !h.s.displayAssertionHeld
+
+            _ = h.send(.setKeepDisplayAwakeWhileOpen(true))
+            let acquiredOnToggle = h.s.displayAssertionHeld && h.log.contains("displayAssertion +")
+
+            _ = h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let releasedOnClose = !h.s.displayAssertionHeld && h.log.contains("displayAssertion -")
+            h.advance(0.5)
+            let dimmedClosedNoDisplay = h.s.backlightDimmed && !h.s.displayAssertionHeld
+
+            _ = h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
+            let reacquiredOnOpen = !h.s.backlightDimmed && h.s.displayAssertionHeld
+
+            _ = h.send(.requestManualDim)
+            let releasedOnManualDim = h.s.manualDimActive && h.s.backlightDimmed && !h.s.displayAssertionHeld
+
+            _ = h.send(.userInputWhileManualDim)
+            let reacquiredAfterManualWake = !h.s.manualDimActive && !h.s.backlightDimmed && h.s.displayAssertionHeld
+
+            _ = h.send(.requestDisable)
+            let releasedOnDisable = !h.s.isOn && !h.s.displayAssertionHeld
+
+            h.failNextDisplayAssertion = 1
+            _ = h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            let failedInitialAcquire = h.s.isOn && !h.s.displayAssertionHeld
+            _ = h.send(.systemSync(sleepDisabled: true, ruleAvailable: true))
+            let healedOnSync = h.s.displayAssertionHeld
+
+            check("S102 keepDisplayAwakeWhileOpen lifecycle (default off, toggle, lid close/open, manual dim/wake, disable, sync self-heal)",
+                  defaultOff && acquiredOnToggle && releasedOnClose && dimmedClosedNoDisplay && reacquiredOnOpen
+                  && releasedOnManualDim && reacquiredAfterManualWake && releasedOnDisable && failedInitialAcquire && healedOnSync)
+        }
     }
 }
 
-// MARK: - Zero-Allocation Effect Bitmask & 33 Step Invariants (I1–I33)
+// MARK: - Zero-Allocation Effect Bitmask & 51 Step Invariants (I1–I51)
 
 struct EffectMask: StayLidEffectSink {
     var bits: UInt32 = 0
@@ -997,8 +1040,10 @@ struct EffectMask: StayLidEffectSink {
     static let acquireAssertion: UInt32 = 1 << 6
     static let releaseAssertion: UInt32 = 1 << 7
     static let lockScreen: UInt32       = 1 << 8
-    static let dropCliLeases: UInt32    = 1 << 9
-    static let unplugNotify: UInt32     = 1 << 10
+    static let dropCliLeases: UInt32            = 1 << 9
+    static let unplugNotify: UInt32             = 1 << 10
+    static let acquireDisplayAssertion: UInt32  = 1 << 11
+    static let releaseDisplayAssertion: UInt32  = 1 << 12
 
     @inline(__always) mutating func emit(_ e: StayLidEffect) {
         switch e {
@@ -1012,6 +1057,8 @@ struct EffectMask: StayLidEffectSink {
         case .restoreBacklight(false): bits |= Self.restoreWakeFalse
         case .acquireIdleAssertion: bits |= Self.acquireAssertion
         case .releaseIdleAssertion: bits |= Self.releaseAssertion
+        case .acquireDisplayAssertion: bits |= Self.acquireDisplayAssertion
+        case .releaseDisplayAssertion: bits |= Self.releaseDisplayAssertion
         case .lockScreen: bits |= Self.lockScreen
         case .dropCliLeases: bits |= Self.dropCliLeases
         case .notify(.unplugReminder): bits |= Self.unplugNotify
@@ -1129,8 +1176,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         // I44: no dangling awake owner while completely off, unpaused, idle, not restoring, and not terminating
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.wantsAwake { return 44 }
     } else {
-        // I30: uninstalled clears all v1.2 state
-        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
+        // I30: uninstalled clears all v1.2+ state
+        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.keepDisplayAwakeWhileOpen || after.displayAssertionHeld || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
     }
     // I45: lidClosedSeenWhileArmed only exists while one-shot is armed or pending enable
     if after.lidClosedSeenWhileArmed && !after.autoOffOnLidOpen && !after.pendingAutoOffOnEnable { return 45 }
@@ -1144,6 +1191,9 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if after.pendingDimAt != nil && !after.canDimNow { return 49 }
     // I50: sessionStartedAt never leaks when off or terminating, and autoOffOnLidOpen never exists without userHeld
     if (after.sessionStartedAt != nil && (!after.isOn || after.terminating)) || (after.autoOffOnLidOpen && !after.userHeld) { return 50 }
+    // I51: displayAssertionHeld only exists while shouldHoldDisplayAssertion is true, and stale displayAssertionResult(true) releases immediately
+    if after.displayAssertionHeld && !after.shouldHoldDisplayAssertion { return 51 }
+    if case .displayAssertionResult(true) = event, !after.shouldHoldDisplayAssertion, !fx.has(EffectMask.releaseDisplayAssertion) { return 51 }
     return 0
 }
 
@@ -1202,7 +1252,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
             var before = s
             now += [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
             let ev: StayLidEvent
-            switch rng.int(38) {
+            switch rng.int(40) {
             case 0:
                 let durOpt: TimeInterval? = [nil, -10.0, 0.0, 60.0][rng.int(4)]
                 let dlOpt: TimeInterval? = rng.int(4) == 0 ? now + [-5.0, 60.0][rng.int(2)] : nil
@@ -1254,12 +1304,15 @@ func runPropertyTests(traceCount: Int = 25_000) {
                 ev = .setSchedule(sched, windowID: sched.isValid && rng.bool() ? 1 : nil)
             case 35: ev = .scheduleTick(windowID: [nil, 1, 2][rng.int(3)])
             case 36: ev = .claimManualHold
+            case 37: ev = .setKeepDisplayAwakeWhileOpen(rng.bool())
+            case 38: ev = .displayAssertionResult(held: rng.bool())
             default:
                 if s.uninstalled { ev = .timerTick; break } // uninstalled app never relaunches
                 var persisted = StayLidState()
                 persisted.shouldRestoreOnLaunch = s.shouldRestoreOnLaunch; persisted.pauseReason = s.persistedPauseReason
                 persisted.deadline = s.deadline; persisted.timerTotalDuration = s.timerTotalDuration
                 persisted.batteryThreshold = s.batteryThreshold; persisted.thermalGuardEnabled = s.thermalGuardEnabled
+                persisted.keepDisplayAwakeWhileOpen = s.keepDisplayAwakeWhileOpen
                 let wasDimmed = s.backlightDimmed; s = persisted; before = persisted
                 let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
                 ev = .launch(sleepDisabled: rng.bool(), backlightDimmed: wasDimmed, lidClosed: [nil, false, true][rng.int(3)], clamshellCausesSleep: rng.bool(), battery: b, thermal: thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0)
@@ -1819,6 +1872,32 @@ func runPropertyTests(traceCount: Int = 25_000) {
         }
         guard !s.canDimNow && s.pendingDimAt == nil else {
             propertyFailure = "B40 VIOLATED: stale pendingDimAt persisted while !canDimNow"; return
+        }
+        helperChecks += 1
+    }
+    // B41 (I51): keepDisplayAwakeWhileOpen holds display assertion only when on + open + undimmed, and releases immediately on any disqualifying transition or stale callback
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.keepDisplayAwakeWhileOpen = true; s.displayAssertionHeld = true
+        s.lidClosed = false; s.battery = BatteryReading(onBattery: false, percent: 100)
+        var fx = EffectMask()
+        switch rng.int(6) {
+        case 0: StayLidCore.reduceInto(&s, event: .lidChanged(closed: true, clamshellCausesSleep: rng.bool()), now: 5000, sink: &fx)
+        case 1: StayLidCore.reduceInto(&s, event: .requestManualDim, now: 5000, sink: &fx)
+        case 2: StayLidCore.reduceInto(&s, event: .setKeepDisplayAwakeWhileOpen(false), now: 5000, sink: &fx)
+        case 3: StayLidCore.reduceInto(&s, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5000, sink: &fx)
+        case 4: StayLidCore.reduceInto(&s, event: .uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true), now: 5000, sink: &fx)
+        default:
+            s.lidClosed = true // simulate out-of-band hardware sampling before a non-lid event
+            StayLidCore.reduceInto(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5000, sink: &fx)
+        }
+        guard !s.shouldHoldDisplayAssertion && !s.displayAssertionHeld && fx.has(EffectMask.releaseDisplayAssertion) else {
+            propertyFailure = "B41 VIOLATED: displayAssertionHeld was not released when shouldHoldDisplayAssertion became false"; return
+        }
+        var lateFx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .displayAssertionResult(held: true), now: 5001, sink: &lateFx)
+        guard !s.displayAssertionHeld && lateFx.has(EffectMask.releaseDisplayAssertion) else {
+            propertyFailure = "B41 VIOLATED: stale displayAssertionResult(true) leaked displayAssertionHeld"; return
         }
         helperChecks += 1
     }
@@ -2714,10 +2793,10 @@ let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.2.2 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print("=== StayLid v1.2.3 Verification Report ===")
+print(String(format: "1. Regression Scenarios (S1–S102): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B40, I1–I50): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B41, I1–I51): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
