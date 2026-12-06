@@ -89,9 +89,9 @@ brew install --cask staylid
 
 ### 下载预编译 DMG
 
-1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.2.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.2.dmg.sha256` 校验文件完整性：
+1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.3.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.3.dmg.sha256` 校验文件完整性：
    ```bash
-   shasum -a 256 -c StayLid_v1.2.2.dmg.sha256
+   shasum -a 256 -c StayLid_v1.2.3.dmg.sha256
    ```
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」或聚焦搜索启动 **StayLid**。
@@ -140,7 +140,7 @@ cd StayLid
 ## 核心功能
 
 ### 操控、息屏与定时
-- **原生非激活控制面板**：预热常驻的 `336 pt` 半透明浮窗，鼠标按下瞬间展开且悬浮于全屏应用上方，不会抢走编辑器或终端的前台焦点。右键（或 `⌥`+左键）点击菜单栏猫头鹰即可直接切换开关。
+- **原生非激活控制面板**：预热常驻的 `336 pt` 半透明浮窗，鼠标按下瞬间展开且悬浮于全屏应用上方，不会抢走编辑器或终端的前台焦点。右键（或 `⌥`+左键）点击菜单栏猫头鹰即可直接切换开关。设置页采用 **电源与屏幕 / 自动化 / 通用** 三标签分组布局，所有选项零滚动直达。
 - **开盖立即熄灭屏幕**：在 StayLid 运行、开盖且支持内建屏幕亮度控制时，点击主页的 **立即熄灭屏幕**（或按快捷键 `D`）即可将内建屏幕背光归零，适合夜间跑任务或关灯听歌。确认弹窗会说明电脑保持运行、任意按键或触控板移动即刻亮屏；勾选 **以后直接熄屏，不再提示** 并确认后，后续点击不再重复提示。底层调用 `CGEventSource.secondsSinceLastEventType`（**无需输入监控权限**）。
 - **开盖时保持屏幕常亮（可选）**：默认关闭，让 macOS 的闲置息屏计时器正常省电护屏且后台任务不中断（设置页内置一键跳转「系统设置 → 锁定屏幕」入口便于调整闲置息屏时间）。在 **设置 → 电源与屏幕** 中开启后，StayLid 运行且开盖期间会持有 `PreventUserIdleDisplaySleep` 保持屏幕常亮；合盖、主动点击「立即熄灭屏幕」或关闭 StayLid 时会自动释放。
 - **单次合盖**：一键点选 **单次合盖**（或快捷键 `O`），本次合上盖子期间保持运行，等你下次再打开盖子时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行），且绝不会在重启后复活。
@@ -204,7 +204,7 @@ staylid version
 
 ### 可选 URL 自动化（`staylid://`）
 
-出于安全默认关闭。在设置页开启 **URL 自动化** 后，即可在 Raycast、Alfred、快捷指令或 Shell 脚本中直接调用：
+出于安全默认关闭。在 **设置 → 自动化** 中开启 **URL 自动化** 后，即可在 Raycast、Alfred、快捷指令或 Shell 脚本中直接调用：
 
 | URL | 效果 |
 |---|---|

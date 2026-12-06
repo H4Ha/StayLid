@@ -89,9 +89,9 @@ Installs both `StayLid.app` into `/Applications` and the `staylid` CLI binary in
 
 ### Download Pre-Built DMG
 
-1. Download **`StayLid_v1.2.2.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.2.2.dmg.sha256`:
+1. Download **`StayLid_v1.2.3.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.2.3.dmg.sha256`:
    ```bash
-   shasum -a 256 -c StayLid_v1.2.2.dmg.sha256
+   shasum -a 256 -c StayLid_v1.2.3.dmg.sha256
    ```
 2. Open the DMG and drag **StayLid.app** into **Applications**.
 3. Launch **StayLid** from Applications or Spotlight.
@@ -140,7 +140,7 @@ The repository ships a fail-closed Homebrew Cask template at [`packaging/homebre
 ## Key Features
 
 ### Control, Blackout & Timers
-- **Native Non-Activating Panel**: Pre-warmed translucent `336 pt` Control-Center popover that opens on mouse-down above full-screen apps without stealing focus from your editor or terminal. Right-click (or `⌥`-click) the menu bar owl to toggle directly.
+- **Native Non-Activating Panel**: Pre-warmed translucent `336 pt` Control-Center popover that opens on mouse-down above full-screen apps without stealing focus from your editor or terminal. Right-click (or `⌥`-click) the menu bar owl to toggle directly. Settings are organized into three compact tabs (**Power**, **Automation**, **General**) so every control fits without scrolling.
 - **Turn Off Screen Now (Open-Lid Blackout)**: Available on Home while StayLid is active, the lid is open, and built-in display brightness control is available — click **Turn Off Screen Now** (or press `D`) to turn the built-in display completely black without closing the lid, ideal for overnight builds or dark-room audio. A confirmation prompt explains that your Mac stays awake and any key press or trackpad movement restores brightness right away; future prompts are skipped once you confirm with **Don't show this tip again** selected. Uses `CGEventSource.secondsSinceLastEventType` (requiring **no Input Monitoring permission**).
 - **Keep Display Awake While Open (Optional)**: Off by default so macOS's idle display timer still saves power while background tasks keep running (with a one-click **Lock Screen** link right in Settings to adjust your idle timer). Turn on **Keep Display Awake** in **Settings → Power** to hold `PreventUserIdleDisplaySleep` while StayLid is active and the lid is open — automatically released whenever you close the lid, use **Turn Off Screen Now**, or turn StayLid off.
 - **Until Lid Reopens (One-Shot Mode)**: One-click **Until Lid Reopens** (or `O` hotkey) arms a single clamshell session — close the lid to stay awake, and the one-shot hold ends automatically the next time you reopen it. An active schedule or CLI task can keep StayLid on. Never resurrects across reboots.
@@ -204,7 +204,7 @@ Press and hold `⌘` while the panel is open to see live keycap hints. You can r
 
 ### Opt-In URL Automation (`staylid://`)
 
-Disabled by default for security. Enable **URL Automation** in Settings to trigger StayLid from Raycast, Alfred, Apple Shortcuts, or shell scripts:
+Disabled by default for security. Enable **URL Automation** in **Settings → Automation** to trigger StayLid from Raycast, Alfred, Apple Shortcuts, or shell scripts:
 
 | URL | Action |
 |---|---|
