@@ -77,7 +77,7 @@ Before running long builds, tests, downloads, or training jobs on this Mac, read
 ### Install via Homebrew (Recommended)
 
 ```bash
-brew tap h4ha/tap
+brew tap h4ha/staylid
 brew install --cask staylid
 ```
 
@@ -129,7 +129,7 @@ cd StayLid
 ./scripts/bench.sh
 ```
 
-The repository ships a fail-closed Homebrew Cask template at [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in), which links both `StayLid.app` and the `staylid` CLI binary; `./scripts/render-cask.sh` (also run in the release workflow) validates the DMG SHA-256 and writes `build/staylid.rb` for **[H4Ha/homebrew-tap](https://github.com/H4Ha/homebrew-tap)**.
+The repository ships a fail-closed Homebrew Cask template at [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in), which links both `StayLid.app` and the `staylid` CLI binary; `./scripts/render-cask.sh` (also run in the release workflow) validates the DMG SHA-256 and writes `build/staylid.rb` for **[H4Ha/homebrew-staylid](https://github.com/H4Ha/homebrew-staylid)**.
 
 ---
 

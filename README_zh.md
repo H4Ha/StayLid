@@ -77,7 +77,7 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 ### 通过 Homebrew 安装（推荐）
 
 ```bash
-brew tap h4ha/tap
+brew tap h4ha/staylid
 brew install --cask staylid
 ```
 
@@ -129,7 +129,7 @@ cd StayLid
 ./scripts/bench.sh
 ```
 
-仓库内置失败关闭的 Homebrew Cask 模板 [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in)，同时安装 `StayLid.app` 与 `staylid` 命令行；`./scripts/render-cask.sh`（发布工作流也会自动运行）会核验 DMG 的 SHA-256 并输出用于 **[H4Ha/homebrew-tap](https://github.com/H4Ha/homebrew-tap)** 的 `build/staylid.rb`。
+仓库内置失败关闭的 Homebrew Cask 模板 [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in)，同时安装 `StayLid.app` 与 `staylid` 命令行；`./scripts/render-cask.sh`（发布工作流也会自动运行）会核验 DMG 的 SHA-256 并输出用于 **[H4Ha/homebrew-staylid](https://github.com/H4Ha/homebrew-staylid)** 的 `build/staylid.rb`。
 
 ---
 
