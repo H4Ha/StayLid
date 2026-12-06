@@ -1401,7 +1401,12 @@ final class AppStore: NSObject, ObservableObject {
                 buttons: [L("Turn Off Screen", "确认熄屏"), L("Cancel", "取消")],
                 checkbox: (L("Don't show this tip again", "以后直接熄屏，不再提示"), true)
             )
-            guard resp == .alertFirstButtonReturn, !state.terminating, !state.isBusy, backlight.available else { return }
+            guard resp == .alertFirstButtonReturn,
+                  !manualEnable.isOpen, !state.terminating, !state.isBusy,
+                  Alerts.modalDepth == 0, state.isOn,
+                  state.lidClosed != true, Power.lidClosed != true,
+                  !state.backlightDimmed, backlight.available,
+                  !state.timerExpired(at: Date().timeIntervalSince1970) else { return }
             if dontAsk { defaults.set(true, forKey: "manualDimConfirmed") }
         }
         surface?.dismiss(animated: false)
@@ -2377,7 +2382,7 @@ struct HomePage: View {
                     Button(action: { store.dispatch(.extendTimer(seconds: sec)) }) { Text(lbl).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit()).frame(width: 48, height: 28) }.buttonStyle(Press(kind: .control, radius: 7)).accessibility(label: Text(a11y))
                 }
             }
-            Button(action: { store.dispatch(.cancelTimer) }) { Text(s.isOn ? L("Clear", "取消") : L("Cancel Timer", "取消定时")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundColor(Pal.secondary).padding(.horizontal, 7).frame(height: 28) }.buttonStyle(Press(kind: .plain, radius: 7)).padding(.trailing, -4).help(L("Cancel timer and keep StayLid on", "仅取消定时，StayLid 继续保持运行")).accessibility(label: Text(L("Cancel Timer", "取消定时")))
+            Button(action: { store.dispatch(.cancelTimer) }) { Text(s.isOn ? L("Clear", "取消") : L("Cancel Timer", "取消定时")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundColor(Pal.secondary).padding(.horizontal, 7).frame(height: 28) }.buttonStyle(Press(kind: .plain, radius: 7)).padding(.trailing, -4).help(s.isOn ? L("Cancel timer and keep StayLid on", "仅取消定时，StayLid 继续保持运行") : L("Cancel the timer", "取消定时")).accessibility(label: Text(L("Cancel Timer", "取消定时")))
         }.padding(.horizontal, 14).padding(.vertical, 12)
     }
 
