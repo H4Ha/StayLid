@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Awake & Dim, Auto-Off Timer, Custom Drawer & CLI, and Settings with Daily Schedule">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Dim Pill, staylid CLI, and Custom Timer with Until Lid Opens">
   </picture>
 </p>
 

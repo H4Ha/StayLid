@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-zh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-zh-light.png">
-    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.2.0 界面总览：常亮与息屏、定时倒计时、自定义与命令行、日程与安全设置">
+    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.2.0 界面预览：运行中倒计时圆环与息屏、staylid 命令行、以及自定义定时与开盖自动关">
   </picture>
 </p>
 
