@@ -60,9 +60,6 @@ Designed to feel like a native macOS Control Center module, StayLid opens instan
   </picture>
 </p>
 
-> [!WARNING]
-> **Keep airflow open:** A MacBook running with the lid closed still generates heat. Place it on an open desk or vertical stand while StayLid is active, and never seal it inside a backpack or sleeve.
-
 ---
 
 ## Installation

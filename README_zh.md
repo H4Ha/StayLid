@@ -60,9 +60,6 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
   </picture>
 </p>
 
-> [!WARNING]
-> **注意通风散热**：合盖保持运行时 Mac 仍在持续发热。开启期间请将电脑放在通风桌面或立式支架上，切勿装入封闭的背包或内胆包。
-
 ---
 
 ## 安装方法
