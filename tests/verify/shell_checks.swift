@@ -503,10 +503,30 @@ enum ShellChecks {
                 "#!/bin/sh\necho hi\nexec /Applications/StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
                 "#!/bin/sh\nexec /Applications/StayLid.app/Contents/MacOS/StayLid\n",
                 "#!/usr/bin/env\u{00A0}sh\nexec /Applications/StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
+                "#!/bin/sh\n\u{00A0}exec /Applications/StayLid.app/Contents/MacOS/StayLid \"$@\"\n",
                 "#!/bin/sh\nexec \"\" \"$@\"\n"
             ]
             if badWrappers.contains(where: { CLIInstaller.parseWrapperTarget($0) != nil }) { parseOK = false }
-            sCheck("CLIInstaller shebang & wrapper parser fuzz enforces POSIX shells and strict exec grammar", parseOK)
+            // Executable detector must reject CRLF wrappers on disk (since /bin/sh forwards trailing CR)
+            let fmWrap = FileManager.default
+            let tmpWrap = fmWrap.temporaryDirectory.appendingPathComponent("staylid-crlf-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fmWrap.removeItem(at: tmpWrap) }
+            do {
+                let appDirW = tmpWrap.appendingPathComponent("StayLid.app/Contents/MacOS", isDirectory: true)
+                let binDirW = tmpWrap.appendingPathComponent("bin", isDirectory: true)
+                let exeW = appDirW.appendingPathComponent("StayLid").path
+                let crlfWrap = binDirW.appendingPathComponent("staylid").path
+                try fmWrap.createDirectory(at: appDirW, withIntermediateDirectories: true)
+                try fmWrap.createDirectory(at: binDirW, withIntermediateDirectories: true)
+                try "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.staylid.app</string><key>CFBundleExecutable</key><string>StayLid</string></dict></plist>"
+                    .write(to: tmpWrap.appendingPathComponent("StayLid.app/Contents/Info.plist"), atomically: true, encoding: .utf8)
+                try "#!/bin/sh\nexit 0\n".write(toFile: exeW, atomically: true, encoding: .utf8)
+                try "#!/bin/sh\r\nexec \"\(exeW)\" \"$@\"\r\n".write(toFile: crlfWrap, atomically: true, encoding: .utf8)
+                guard chmod(exeW, 0o755) == 0, chmod(crlfWrap, 0o755) == 0 else { throw NSError(domain: "chmod", code: 1) }
+                let det = CLIInstaller.detectState(defaults: _MemDefaults(suiteName: nil)!, managedCandidates: [], searchPaths: [crlfWrap], currentExecutable: exeW)
+                if det != .notInstalled { parseOK = false }
+            } catch { parseOK = false }
+            sCheck("CLIInstaller shebang & wrapper parser fuzz enforces POSIX shells, ASCII blanks & rejects CRLF wrappers on disk", parseOK)
 
             // 34: Recreated symlink at identical path + destination (new inode/birthtime) is NEVER treated as .managed or unlinked
             let fm = FileManager.default
@@ -527,9 +547,10 @@ enum ShellChecks {
                 guard chmod(fakeExe, 0o755) == 0 else { throw NSError(domain: "chmod", code: 1) }
                 let defs = _MemDefaults(suiteName: nil)!
                 let ins = CLIInstaller.install(defaults: defs, preferredPath: linkPath, fallbackPath: fallbackPath, searchPaths: [linkPath], currentExecutable: fakeExe)
-                guard ins.path == linkPath && ins.error == nil else { throw NSError(domain: "install", code: 1) }
-                // Replace the managed symlink with a fresh symlink at the exact same path & destination (different inode/birthtime)
-                try fm.removeItem(atPath: linkPath)
+                let installedManaged = CLIInstaller.detectState(defaults: defs, managedCandidates: [linkPath, fallbackPath], searchPaths: [linkPath], currentExecutable: fakeExe)
+                guard ins.path == linkPath && ins.error == nil && installedManaged == .managed(path: linkPath) else { throw NSError(domain: "install", code: 1) }
+                // Move original symlink aside (guaranteeing a strictly distinct inode) and create a fresh symlink at the exact same path & destination
+                try fm.moveItem(atPath: linkPath, toPath: linkPath + ".original")
                 try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: fakeExe)
                 let detected = CLIInstaller.detectState(defaults: defs, managedCandidates: [linkPath, fallbackPath], searchPaths: [linkPath], currentExecutable: fakeExe)
                 CLIInstaller.uninstall(defaults: defs, managedCandidates: [linkPath, fallbackPath])
@@ -543,8 +564,8 @@ enum ShellChecks {
             // 35: PanelUI navigation/reopen state invariants & exhaustive Notifications.mapStatus mapping
             let ui = PanelUI()
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
-            ui.nav(.settings, forward: true)
-            let navOK = ui.page == .settings && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            ui.nav(.settings, forward: false)
+            let navOK = ui.page == .settings && !ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
             ui.resetForNextOpen()
             let resetOK = ui.page == .home && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed

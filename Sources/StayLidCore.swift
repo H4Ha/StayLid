@@ -76,16 +76,15 @@ struct DailySchedule: Equatable, Hashable {
         @inline(__always)
         func lookup(tz: TimeZone, refSec: Double, horizonDays: Int) -> Int64? {
             let id = tz.identifier
+            let date = Date(timeIntervalSinceReferenceDate: refSec)
+            let off = Int64(tz.secondsFromGMT(for: date))
             lock.lock()
-            if tzID == id && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
-                let off = offset
+            if tzID == id && offset == off && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
                 lock.unlock()
                 return off
             }
             lock.unlock()
 
-            let date = Date(timeIntervalSinceReferenceDate: refSec)
-            let off = Int64(tz.secondsFromGMT(for: date))
             let probeStart = Date(timeIntervalSinceReferenceDate: refSec - 172_800)
             guard Int64(tz.secondsFromGMT(for: probeStart)) == off else { return nil }
             let horizonSec = Double(horizonDays) * 86_400
@@ -759,8 +758,7 @@ enum StayLidCore {
     static func sanitizeLeaseLabel(_ raw: String) -> String {
         if let outer = raw.utf8.withContiguousStorageIfAvailable({ buf -> String? in
             var storage: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-            return withUnsafeMutableBytes(of: &storage) { rawPtr -> String? in
-                let p = rawPtr.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            return withUnsafeMutableBytes(of: &storage) { p -> String? in
                 var len = 0, trimmedLen = 0, sawNonSpaceAfter32 = false
                 for b in buf {
                     if b >= 0x80 { return nil }
@@ -774,17 +772,16 @@ enum StayLidCore {
                     }
                 }
                 let finalLen = sawNonSpaceAfter32 ? len : trimmedLen
-                return finalLen == 0 ? "task" : String(decoding: UnsafeBufferPointer(start: p, count: finalLen), as: UTF8.self)
+                return finalLen == 0 ? "task" : String(decoding: p.prefix(finalLen), as: UTF8.self)
             }
         }), let fast = outer { return fast }
         return sanitizeLeaseLabelReference(raw)
     }
     @inline(__always)
-    private static func writeASCIIInt(_ v: Int, into p: UnsafeMutablePointer<UInt8>, at i: inout Int) {
+    private static func writeASCIIInt(_ v: Int, into p: UnsafeMutableRawBufferPointer, at i: inout Int) {
         var n = v
         var tmp: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0)
-        withUnsafeMutableBytes(of: &tmp) { tr in
-            let tp = tr.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        withUnsafeMutableBytes(of: &tmp) { tp in
             var k = 0
             repeat { tp[k] = 48 &+ UInt8(n % 10); n /= 10; k &+= 1 } while n > 0
             while k > 0 { k &-= 1; p[i] = tp[k]; i &+= 1 }
@@ -795,8 +792,7 @@ enum StayLidCore {
         let t = seconds > 0 ? (Int(exactly: seconds.rounded(.up)) ?? Int.max) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         guard h < 10_000_000 else { return "\(h):\(m < 10 ? "0" : "")\(m):\(s < 10 ? "0" : "")\(s)" }
         var buf: (UInt64, UInt64) = (0, 0)
-        return withUnsafeMutableBytes(of: &buf) { raw in
-            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        return withUnsafeMutableBytes(of: &buf) { p in
             var i = 0
             if h > 0 {
                 writeASCIIInt(h, into: p, at: &i); p[i] = 58; i &+= 1
@@ -805,7 +801,7 @@ enum StayLidCore {
                 writeASCIIInt(m, into: p, at: &i); p[i] = 58; i &+= 1
             }
             p[i] = 48 &+ UInt8(s / 10); p[i &+ 1] = 48 &+ UInt8(s % 10); i &+= 2
-            return String(decoding: UnsafeBufferPointer(start: p, count: i), as: UTF8.self)
+            return String(decoding: p.prefix(i), as: UTF8.self)
         }
     }
     @inline(__always)
@@ -814,8 +810,7 @@ enum StayLidCore {
         let h = t / 3600
         guard h < 10_000_000 else { let m = (t % 3600) / 60; return m > 0 ? "\(h)h\(m)m" : "\(h)h" }
         var buf: (UInt64, UInt64) = (0, 0)
-        return withUnsafeMutableBytes(of: &buf) { raw in
-            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        return withUnsafeMutableBytes(of: &buf) { p in
             var i = 0
             if t >= 3600 {
                 writeASCIIInt(h, into: p, at: &i); p[i] = 104; i &+= 1
@@ -826,7 +821,7 @@ enum StayLidCore {
             } else {
                 writeASCIIInt(t, into: p, at: &i); p[i] = 115; i &+= 1
             }
-            return String(decoding: UnsafeBufferPointer(start: p, count: i), as: UTF8.self)
+            return String(decoding: p.prefix(i), as: UTF8.self)
         }
     }
     static func nextTimerWakeDelay(remaining: TimeInterval, retryRemaining: TimeInterval? = nil, panelVisible: Bool, showBadgeInMenuBar: Bool) -> TimeInterval {

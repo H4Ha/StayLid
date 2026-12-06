@@ -4,7 +4,7 @@
 //
 //  1. Deterministic regression scenarios S1–S101 (virtual clock)
 //  2. Property-based tests covering all 40 historical & newly found bugs (B1–B40)
-//     and 50 invariants (I1–I50) across 25,000 randomized traces + 125,000+ helper checks
+//     and 50 invariants (I1–I50) across 25,000 randomized traces + 123,590 helper checks
 //  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
 //     the reducer state:
 //     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
@@ -1128,22 +1128,22 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         }
         // I44: no dangling awake owner while completely off, unpaused, idle, not restoring, and not terminating
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.wantsAwake { return 44 }
-        // I45: lidClosedSeenWhileArmed only exists while one-shot is armed or pending enable
-        if after.lidClosedSeenWhileArmed && !after.autoOffOnLidOpen && !after.pendingAutoOffOnEnable { return 45 }
-        // I46: pending timer enable fields only exist while op is .enabling
-        if (after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil) && !after.isEnabling { return 46 }
-        // I47: timerRetryAt only exists while on with an active deadline and not terminating
-        if after.timerRetryAt != nil && (!after.isOn || after.deadline == nil || after.terminating) { return 47 }
-        // I48: pendingRestore never coexists with isOn, isBusy, or terminating
-        if after.pendingRestore != nil && (after.isOn || after.isBusy || after.terminating) { return 48 }
-        // I49: pendingDimAt only exists while canDimNow is true
-        if after.pendingDimAt != nil && !after.canDimNow { return 49 }
-        // I50: sessionStartedAt never leaks when off or terminating, and autoOffOnLidOpen never exists without userHeld
-        if (after.sessionStartedAt != nil && (!after.isOn || after.terminating)) || (after.autoOffOnLidOpen && !after.userHeld) { return 50 }
     } else {
         // I30: uninstalled clears all v1.2 state
         if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
     }
+    // I45: lidClosedSeenWhileArmed only exists while one-shot is armed or pending enable
+    if after.lidClosedSeenWhileArmed && !after.autoOffOnLidOpen && !after.pendingAutoOffOnEnable { return 45 }
+    // I46: pending timer enable fields only exist while op is .enabling
+    if (after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil) && !after.isEnabling { return 46 }
+    // I47: timerRetryAt only exists while on with an active deadline and not terminating
+    if after.timerRetryAt != nil && (!after.isOn || after.deadline == nil || after.terminating) { return 47 }
+    // I48: pendingRestore never coexists with isOn, isBusy, or terminating
+    if after.pendingRestore != nil && (after.isOn || after.isBusy || after.terminating) { return 48 }
+    // I49: pendingDimAt only exists while canDimNow is true
+    if after.pendingDimAt != nil && !after.canDimNow { return 49 }
+    // I50: sessionStartedAt never leaks when off or terminating, and autoOffOnLidOpen never exists without userHeld
+    if (after.sessionStartedAt != nil && (!after.isOn || after.terminating)) || (after.autoOffOnLidOpen && !after.userHeld) { return 50 }
     return 0
 }
 
@@ -1599,7 +1599,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
         guard !s4.isOn && !s4.wantsAwake && !s4.shouldRestoreOnLaunch && s4.deadline == nil else { propertyFailure = "B34e3 VIOLATED: CLI session left StayLid on or kept stale deadline after lease ended"; return }
         helperChecks += 8
     }
-    // B35: 7-day DailySchedule weekdayMask clamping & nextBoundaryDelay monotonicity/upper bound
+    // B35: 7-day DailySchedule weekdayMask clamping & nextBoundaryDelay positive delay/upper bound
     do {
         var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
         for rawMask in [-1, 0, 128, 255, 1, 0b0111110, 0b1000001, 0b1111111] {
@@ -1630,13 +1630,32 @@ func runPropertyTests(traceCount: Int = 25_000) {
             guard let tz = TimeZone(identifier: id) else { return nil }
             var c = Calendar(identifier: .gregorian); c.timeZone = tz; return c
         }
-        // DST transition anchors + leap day + fractional seconds + out-of-range hour/minute clamping
+        // DST transition anchors (both sides), leap day (Feb 29 UTC), pre-1970, fractional seconds & clamping
         let anchors: [TimeInterval] = [
-            763_178_400, // 2025-03-09 US spring forward
-            783_741_600, // 2025-11-02 US fall back
-            803_251_800, // 2026-06-15 summer
-            857_174_400, // 2028-02-29 leap day
+            -1_000_000_000,         // pre-1970 date (1969-04-24)
+            763_207_200 - 3_600,    // 2025-03-09 09:00Z (1h before LA spring forward)
+            763_207_200,            // 2025-03-09 10:00Z (exact LA spring forward)
+            763_207_200 + 3_600,    // 2025-03-09 11:00Z (1h after LA spring forward)
+            783_766_800 - 3_600,    // 2025-11-02 08:00Z (1h before LA fall back)
+            783_766_800,            // 2025-11-02 09:00Z (exact LA fall back)
+            783_766_800 + 3_600,    // 2025-11-02 10:00Z (1h after LA fall back)
+            803_251_800,            // 2026-06-15 summer
+            857_088_000,            // 2028-02-29 00:00Z leap day
         ]
+        // Fixed-offset GMT aliasing regression: TimeZone(secondsFromGMT: 0) and (secondsFromGMT: 20) share identifier "GMT"
+        if let tz0 = TimeZone(secondsFromGMT: 0), let tz20 = TimeZone(secondsFromGMT: 20) {
+            var c0 = Calendar(identifier: .gregorian); c0.timeZone = tz0
+            var c20 = Calendar(identifier: .gregorian); c20.timeZone = tz20
+            let dt = Date(timeIntervalSinceReferenceDate: 803_210_000)
+            let f0 = StayLidCore.deadlineForClockTime(hour: 12, minute: 0, now: dt, calendar: c0)
+            let r0 = StayLidCore.deadlineForClockTimeReference(hour: 12, minute: 0, now: dt, calendar: c0)
+            let f20 = StayLidCore.deadlineForClockTime(hour: 12, minute: 0, now: dt, calendar: c20)
+            let r20 = StayLidCore.deadlineForClockTimeReference(hour: 12, minute: 0, now: dt, calendar: c20)
+            guard abs(f0.timeIntervalSince(r0)) < 1e-6 && abs(f20.timeIntervalSince(r20)) < 1e-6 else {
+                propertyFailure = "B36 fixed-offset GMT cache aliasing mismatch: f20=\(f20) r20=\(r20)"; return
+            }
+            helperChecks += 2
+        }
         for cal in cals {
             for base in anchors {
                 for frac in [0.0, 0.25, 0.5, 0.999] {
@@ -1750,6 +1769,9 @@ func runPropertyTests(traceCount: Int = 25_000) {
         var fx = EffectMask()
         StayLidCore.reduceInto(&s, event: .requestEnable(safetyConsent: true, timerDuration: nil, thermalConsent: true, autoOffOnLidOpen: true), now: 5000, sink: &fx)
         StayLidCore.reduceInto(&s, event: .lidChanged(closed: true, clamshellCausesSleep: true), now: 5001, sink: &fx)
+        guard s.isEnabling && s.pendingAutoOffOnEnable && s.lidClosedSeenWhileArmed else {
+            propertyFailure = "B38 setup failed to reach pending one-shot enabling state"; return
+        }
         StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: 5002, sink: &fx)
         guard !s.lidClosedSeenWhileArmed && !s.autoOffOnLidOpen && !s.pendingAutoOffOnEnable else {
             propertyFailure = "B38 VIOLATED: failed one-shot enable while paused leaked lidClosedSeenWhileArmed"; return
@@ -1765,10 +1787,16 @@ func runPropertyTests(traceCount: Int = 25_000) {
         if useOneShot { s.autoOffOnLidOpen = true; s.lidClosed = true; s.lidClosedSeenWhileArmed = true }
         var fx = EffectMask()
         StayLidCore.reduceInto(&s, event: .timerTick, now: 5000, sink: &fx)
+        guard case .disabling(.timer, _)? = s.op else {
+            propertyFailure = "B39 setup failed to reach .disabling(.timer)"; return
+        }
         if useOneShot {
             StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: 5001, sink: &fx)
         } else {
             StayLidCore.reduceInto(&s, event: .cancelTimer, now: 5001, sink: &fx)
+        }
+        guard s.deadline == nil else {
+            propertyFailure = "B39 setup failed to clear deadline before disableCompleted"; return
         }
         let failFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5002)
         guard s.timerRetryAt == nil && !failFx.contains(.notify(.timerOffFailed)) else {
@@ -1789,7 +1817,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
         case 3: StayLidCore.reduceInto(&s, event: .displayWake(lidClosed: false), now: 5000.2, sink: &fx)
         default: StayLidCore.reduceInto(&s, event: .backlightDimResult(ok: true), now: 5000.2, sink: &fx)
         }
-        guard s.pendingDimAt == nil || s.canDimNow else {
+        guard !s.canDimNow && s.pendingDimAt == nil else {
             propertyFailure = "B40 VIOLATED: stale pendingDimAt persisted while !canDimNow"; return
         }
         helperChecks += 1

@@ -902,20 +902,22 @@ enum CLIInstaller {
         }
     }
 
+    private static let shellBlankSet = CharacterSet(charactersIn: " \t")
+
     static func parseWrapperTarget(_ script: String) -> String? {
         let lines = script.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false).map {
             let s = String($0)
             return s.hasSuffix("\r") ? String(s.dropLast()) : s
         }
         guard let first = lines.first, isValidShellShebang(first) else { return nil }
-        let body = lines.dropFirst().map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        let body = lines.dropFirst().map { $0.trimmingCharacters(in: shellBlankSet) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
         guard body.count == 1 else { return nil }
         let line = body[0]
         guard line.hasPrefix("exec ") else { return nil }
-        let rest = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        let rest = line.dropFirst(5).trimmingCharacters(in: shellBlankSet)
         guard rest.hasSuffix(" \"$@\"") || rest.hasSuffix(" '$@'") || rest.hasSuffix(" $@") else { return nil }
         let suffixLen = rest.hasSuffix(" $@") ? 3 : 5
-        var target = String(rest.dropLast(suffixLen)).trimmingCharacters(in: .whitespaces)
+        var target = String(rest.dropLast(suffixLen)).trimmingCharacters(in: shellBlankSet)
         if (target.hasPrefix("\"") && target.hasSuffix("\"")) || (target.hasPrefix("'") && target.hasSuffix("'")) {
             guard target.count >= 2 else { return nil }
             target = String(target.dropFirst().dropLast())
@@ -951,6 +953,7 @@ enum CLIInstaller {
         }
         guard total > 0 && total <= 4096,
               let text = String(bytes: buf[0..<total], encoding: .utf8),
+              !text.utf8.contains(0x0D),
               let rawTarget = parseWrapperTarget(text)
         else { return false }
         let resolvedTarget = URL(fileURLWithPath: rawTarget).resolvingSymlinksInPath().path
@@ -1616,6 +1619,7 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
         let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970)
+        if !next.canDimNow { next.pendingDimAt = nil }
         if next != state { state = next }
         reconcileTimersAndWatchers(); fx.forEach(execute)
         if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true, generation: appliedCliLeaseGeneration) }
