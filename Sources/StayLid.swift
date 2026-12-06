@@ -2163,6 +2163,10 @@ struct PageHeader: View {
 }
 
 private extension View {
+    @ViewBuilder func atomicMotion() -> some View {
+        if #available(macOS 14.0, *) { self.geometryGroup().compositingGroup() }
+        else { self.compositingGroup() }
+    }
     func keyHint(_ label: String, _ visible: Bool) -> some View {
         overlay(Group { if visible { Text(label).font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(Pal.secondary).padding(.horizontal, 3.5).frame(minWidth: 14, minHeight: 14).background(Capsule().fill(Pal.keycapFill).overlay(Capsule().strokeBorder(Pal.hairline, lineWidth: 0.75))).shadow(color: Color.black.opacity(0.15), radius: 1, y: 0.5).offset(x: 4, y: -5).transition(.opacity).allowsHitTesting(false).accessibility(hidden: true) } }, alignment: .topTrailing)
     }
@@ -2360,14 +2364,14 @@ struct HomePage: View {
                     Image(systemName: "clock.arrow.circlepath").font(.system(size: 10, weight: .medium)).accessibility(hidden: true)
                     Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
-                }.foregroundColor(Pal.tertiary).padding(.top, 8).padding(.horizontal, 16).accessibilityElement(children: .combine).transition(.opacity)
+                }.foregroundColor(Pal.tertiary).padding(.top, 8).padding(.horizontal, 16).atomicMotion().accessibilityElement(children: .combine).transition(.opacity)
             }
             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 14).padding(.horizontal, 12)
             HStack {
                 Button(action: { ui.nav(.settings, forward: true) }) { HStack(spacing: 5) { Image(systemName: "gearshape").font(.system(size: 12)).accessibility(hidden: true); Text(L("Settings", "设置")).font(.system(size: 12, weight: .medium)) }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 28) }.buttonStyle(Press(kind: .plain)).keyHint("⌘,", ui.showKeyHints)
                 Spacer()
                 Button(action: { store.quitApp() }) { HStack(spacing: 5) { Image(systemName: "power").font(.system(size: 12)).accessibility(hidden: true); Text(L("Quit", "退出")).font(.system(size: 12, weight: .medium)) }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 28) }.buttonStyle(Press(kind: .plain)).keyHint("⌘Q", ui.showKeyHints)
-            }.frame(height: 36).padding(.horizontal, 10).padding(.vertical, 2)
+            }.frame(height: 36).padding(.horizontal, 10).padding(.vertical, 2).atomicMotion()
         }.animation(Motion.layoutAnim, value: layoutKey)
     }
 
@@ -2455,7 +2459,7 @@ struct HomePage: View {
                         let pctText = Text("\(b.percent)%").foregroundColor(low ? Pal.battery.ink : Pal.secondary)
                         let batLabel = (b.onBattery ? b.minutesRemaining.map { pctText + Text(" \(Pal.compactMinutes($0))").foregroundColor(Pal.tertiary) } : nil) ?? pctText
                         batLabel.font(.system(size: 11).monospacedDigit()).lineLimit(1).fixedSize()
-                    }.compositingGroup().accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
+                    }.accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
                     Rectangle().fill(Pal.hairline).frame(width: 1, height: 9).padding(.horizontal, 1).accessibility(hidden: true)
                     Button(action: { ui.nav(.settings, forward: true) }) {
                         let t = s.batteryThreshold, txt = t == 0 ? L("No Guard", "不限电量") : (s.isAcOnly ? L("AC Only", "仅插电") : L("Pause ≤\(t)%", "≤\(t)% 暂停")), near = b.onBattery && t > 0 && (s.isAcOnly || b.percent <= t + 5)
@@ -2471,7 +2475,7 @@ struct HomePage: View {
                         Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
                     }
                 }.animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
-            }.frame(height: 20).padding(.top, 8).padding(.horizontal, 16)
+            }.frame(height: 20).padding(.top, 8).padding(.horizontal, 16).atomicMotion()
         }
     }
 
@@ -2488,7 +2492,7 @@ struct HomePage: View {
                 } else if s.isOn, let st = s.sessionStartedAt {
                     Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
                 }
-            }.frame(height: 16).padding(.horizontal, 4)
+            }.frame(height: 16).padding(.horizontal, 4).atomicMotion()
             Card(pad: 0) {
                 if let dl = s.deadline { countdown(dl, s, model).transition(.opacity) }
                 else {
@@ -2763,12 +2767,12 @@ struct SettingsPage: View {
                 }
                 Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { v in withAnimation(Motion.toneCross) { store.setAppearance(v) } }.frame(width: 152) }
                 Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 152) }
-            }.padding(.horizontal, 12)
+            }.padding(.horizontal, 12).atomicMotion()
 
             Card {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
-            }.padding(.horizontal, 12).padding(.bottom, 10)
+            }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
         }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
