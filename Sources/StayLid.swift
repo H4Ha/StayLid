@@ -2198,22 +2198,27 @@ struct HomePage: View {
                             Button(action: { store.dimScreenNow() }) {
                                 HStack(spacing: 3.5) {
                                     Image(systemName: "moon.fill").font(.system(size: 9.5, weight: .semibold))
-                                    Text(L("Dim", "息屏")).font(.system(size: 11, weight: .medium))
-                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 7).frame(height: 20)
-                            }.buttonStyle(Press(kind: .control, radius: 10)).disabled(s.isBusy).keyHint("D", ui.showKeyHints)
+                                    Text(L("Dim", "息屏")).font(.system(size: 11, weight: .semibold))
+                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 8).frame(height: 21)
+                                    .background(Capsule().fill(Pal.awake.fill.opacity(0.13)))
+                                    .overlay(Capsule().strokeBorder(Pal.awake.fill.opacity(0.24), lineWidth: 0.75))
+                            }.buttonStyle(Press(kind: .plain, radius: 10.5)).disabled(s.isBusy).keyHint("D", ui.showKeyHints)
                                 .help(L("Turn off the built-in display now while staying awake (D). Move mouse or press any key to wake.", "立即熄灭内建屏幕并保持运行（D）。移动鼠标或按任意键即恢复亮度。"))
                         }
-                    }.frame(height: 20).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+                    }.frame(height: 21).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
 
                     if !store.cliLeaseLabels.isEmpty {
                         let leaseText = store.cliLeaseLabels.count == 1
                             ? L("CLI holding for \(store.cliLeaseLabels[0])", "命令行保持运行：\(store.cliLeaseLabels[0])")
                             : L("CLI holding for \(store.cliLeaseLabels.count) tasks", "命令行保持运行：\(store.cliLeaseLabels.count) 个任务")
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
+                            Circle().fill(Pal.awake.fill).frame(width: 5, height: 5)
                             Image(systemName: "terminal").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.awake.ink)
                             Text(leaseText).font(.system(size: 11, weight: .medium)).foregroundColor(Pal.awake.ink).lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 0)
-                        }.padding(.horizontal, 8).frame(height: 22).background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Pal.awake.fill.opacity(0.12)))
+                        }.padding(.horizontal, 8).frame(height: 24)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.11)))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Pal.awake.fill.opacity(0.22), lineWidth: 0.75))
                     }
 
                     if s.isOn && backlightWarning {
@@ -2259,16 +2264,16 @@ struct HomePage: View {
                             }.buttonStyle(PlainButtonStyle()).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）"))
                         } else if !s.isOn && !s.isPaused {
                             Button(action: { store.enableUntilLidOpens() }) {
-                                HStack(spacing: 3) {
+                                HStack(spacing: 3.5) {
                                     Image(systemName: "laptopcomputer").font(.system(size: 9.5, weight: .medium))
                                     Text(L("Until lid opens", "开盖自动关")).font(.system(size: 10.5, weight: .medium))
-                                }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 18)
-                            }.buttonStyle(Press(kind: .plain, radius: 9)).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
+                                }.foregroundColor(Pal.secondary).padding(.horizontal, 7).frame(height: 20)
+                            }.buttonStyle(Press(kind: .chip, radius: 10)).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
                                 .help(L("Stay awake while closed, then turn off automatically when you open the lid (O)", "合盖期间保持运行，下次开盖时自动关闭（O）"))
                         } else if s.isOn, let st = s.sessionStartedAt {
                             Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
                         }
-                    }.frame(height: 18)
+                    }.frame(height: 20)
                     HStack(spacing: 6) {
                         ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
                             let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
@@ -2311,10 +2316,10 @@ struct HomePage: View {
 
             if !s.isOn && !s.isPaused && !ui.drawerOpen, let last = s.lastSession {
                 HStack(spacing: 5) {
-                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 10)).foregroundColor(Pal.tertiary)
-                    Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).foregroundColor(Pal.tertiary).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 10, weight: .medium)).foregroundColor(Pal.secondary.opacity(0.75))
+                    Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).foregroundColor(Pal.secondary.opacity(0.85)).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
-                }.padding(.top, 10).padding(.horizontal, 14)
+                }.padding(.top, 9).padding(.horizontal, 14)
             }
 
             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 12).padding(.horizontal, 12)
@@ -2379,7 +2384,7 @@ struct SettingsPage: View {
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             PageHeader(title: L("Settings", "设置"), showHints: ui.showKeyHints) { ui.nav(.home, forward: false) }
             Card(title: L("Safety & Power", "安全与电源")) {
                 Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Low-Battery Pause", "低电量暂停"), subtitle: batSub, divider: false) {
@@ -2389,47 +2394,86 @@ struct SettingsPage: View {
                         Text(th == 0 ? L("Off", "关") : (s.isAcOnly ? L("AC", "插电") : "\(th)%")).font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 36)
                     }
                 }
-                Segmented(items: presets, selection: presets.contains(where: { $0.0 == th }) ? th : nil, height: 26) { store.dispatch(.setBatteryThreshold($0)) }.padding(.leading, 10).padding(.trailing, 12).padding(.bottom, 10)
+                Segmented(items: presets, selection: presets.contains(where: { $0.0 == th }) ? th : nil, height: 24) { store.dispatch(.setBatteryThreshold($0)) }.padding(.leading, 10).padding(.trailing, 12).padding(.bottom, 8)
                 Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                 Toggle(L("Overheat Pause", "过热暂停"), isOn: Binding(get: { s.thermalGuardEnabled }, set: { store.dispatch(.setThermalGuard($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal, subtitle: L("Pauses when critically hot", "温度过高时自动暂停")))
+                    .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal))
                     .help(L("Pauses StayLid at Critical thermal pressure and resumes automatically once it drops to Fair or lower.", "系统温度达到「过热」时暂停 StayLid，降到「偏热」或更低后自动恢复。"))
                 Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { store.dispatch(.setUnplugReminder($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), subtitle: L("Alerts when unplugged while active", "运行中拔掉电源时提醒关闭"), divider: ScreenLocker.available))
+                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), divider: ScreenLocker.available))
                     .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
                 if ScreenLocker.available {
                     Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), subtitle: L("Locks immediately when closing lid", "合上盖子即刻锁屏保护隐私"), divider: false))
+                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), divider: false))
                         .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
                 }
             }.padding(.horizontal, 12)
 
-            Card(title: L("Daily Schedule", "每日定时日程")) {
-                Toggle(L("Auto-Enable Schedule", "按日程自动开启"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.morphAnim) { store.updateSchedule(next) } }))
-                    .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Auto-Enable Schedule", "按日程自动开启"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Turn on and off on a daily window", "按固定时间段自动开启与关闭"), divider: s.schedule.enabled))
-                if s.schedule.enabled {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text(L("Start", "开始")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
-                            Stepper3(dec: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
-                                     inc: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
-                                     canDec: true, canInc: true, big: false, decA11y: L("Earlier start", "提前开始"), incA11y: L("Later start", "推后开始"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
-                                Text(fmtMinute(s.schedule.startMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
-                            }
-                            Spacer(minLength: 4)
-                            Text(L("End", "结束")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
-                            Stepper3(dec: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
-                                     inc: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
-                                     canDec: true, canInc: true, big: false, decA11y: L("Earlier end", "提前结束"), incA11y: L("Later end", "推后结束"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
-                                Text(fmtMinute(s.schedule.endMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
-                            }
-                        }.padding(.top, 8).padding(.horizontal, 12)
-                        Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
-                            var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
-                        }.padding(.horizontal, 12)
-                        Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
-                            .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: false))
-                    }.transition(.opacity)
+            Card(title: L("Schedule & Automation", "日程与自动化")) {
+                VStack(spacing: 0) {
+                    Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.morphAnim) { store.updateSchedule(next) } }))
+                        .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : nil, divider: !s.schedule.enabled))
+                        .help(L("Automatically turn StayLid on and off on a daily, weekday, or weekend window.", "按每天、工作日或周末的固定时间段自动开启与关闭 StayLid。"))
+                    if s.schedule.enabled {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(L("Start", "开始")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                                Stepper3(dec: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                         inc: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                         canDec: true, canInc: true, big: false, decA11y: L("Earlier start", "提前开始"), incA11y: L("Later start", "推后开始"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
+                                    Text(fmtMinute(s.schedule.startMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
+                                }
+                                Spacer(minLength: 4)
+                                Text(L("End", "结束")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                                Stepper3(dec: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                         inc: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                         canDec: true, canInc: true, big: false, decA11y: L("Earlier end", "提前结束"), incA11y: L("Later end", "推后结束"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
+                                    Text(fmtMinute(s.schedule.endMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
+                                }
+                            }.padding(.top, 2).padding(.horizontal, 12)
+                            Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
+                                var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
+                            }.padding(.horizontal, 12)
+                            Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
+                                .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
+                        }.transition(.opacity)
+                    }
+                }
+                VStack(spacing: 0) {
+                    let isUserLocalCLI = store.cliInstalledPath == CLIInstaller.userLocalPath
+                    Row(symbol: "terminal", tone: Pal.awake, on: store.cliInstalledPath != nil, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }, divider: !isUserLocalCLI) {
+                        if store.cliInstalledPath != nil {
+                            Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
+                                Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 22, height: 22)
+                            }.buttonStyle(Press(kind: .plain, radius: 6)).help(copiedCLI ? L("Copied", "已复制") : L("Copy 'staylid run -- '", "复制命令前缀"))
+                        }
+                        Button(action: { withAnimation(Motion.morphAnim) { if store.cliInstalledPath != nil { store.uninstallCLI() } else { store.installCLI() } } }) {
+                            Text(store.cliInstalledPath != nil ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                        }.buttonStyle(Press(kind: .chip, radius: 11))
+                    }.help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
+                    if isUserLocalCLI {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(#"export PATH="$HOME/.local/bin:$PATH""#)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(Pal.tertiary)
+                                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 7)
+                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                        }.transition(.opacity)
+                    }
+                }
+                VStack(spacing: 0) {
+                    Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
+                        .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), divider: false))
+                        .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
+                    if store.urlAutomationEnabled {
+                        HStack(spacing: 6) {
+                            Text("staylid://on?minutes=60").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
+                            Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid://on?minutes=60", forType: .string); withAnimation(Motion.hintFade) { copiedURL = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedURL = false } } }) {
+                                Image(systemName: copiedURL ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedURL ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
+                            }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedURL ? L("Copied", "已复制") : L("Copy Example URL", "复制示例链接")).accessibility(label: Text(L("Copy example URL", "复制示例链接")))
+                            Spacer()
+                        }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).transition(.opacity)
+                    }
                 }
             }.padding(.horizontal, 12)
 
@@ -2447,55 +2491,13 @@ struct SettingsPage: View {
                         }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Open Users & Groups in System Preferences", "打开系统偏好设置中的「用户与群组」"))
                     }
                 }
-                VStack(spacing: 0) {
-                    Row(symbol: "terminal", tone: Pal.awake, on: store.cliInstalledPath != nil, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Run staylid run -- <cmd> in Terminal", "在终端运行 staylid run -- <命令>"), divider: store.cliInstalledPath == nil) {
-                        Button(action: { withAnimation(Motion.morphAnim) { if store.cliInstalledPath != nil { store.uninstallCLI() } else { store.installCLI() } } }) {
-                            Text(store.cliInstalledPath != nil ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
-                        }.buttonStyle(Press(kind: .chip, radius: 11))
-                    }
-                    if store.cliInstalledPath != nil {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text("staylid run -- make build").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
-                                Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
-                                    Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
-                                }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedCLI ? L("Copied", "已复制") : L("Copy CLI Example", "复制命令示例"))
-                                Spacer()
-                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
-                            if store.cliInstalledPath == CLIInstaller.userLocalPath {
-                                Text(#"export PATH="$HOME/.local/bin:$PATH""#)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(Pal.tertiary)
-                                    .padding(.leading, 44).padding(.trailing, 12)
-                            }
-                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 6)
-                        }.transition(.opacity)
-                    }
-                }
-                VStack(spacing: 0) {
-                    Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
-                        .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), divider: !store.urlAutomationEnabled))
-                        .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
-                    if store.urlAutomationEnabled {
-                        VStack(spacing: 0) {
-                            HStack(spacing: 6) {
-                                Text("staylid://on?minutes=60").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
-                                Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid://on?minutes=60", forType: .string); withAnimation(Motion.hintFade) { copiedURL = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedURL = false } } }) {
-                                    Image(systemName: copiedURL ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedURL ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
-                                }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedURL ? L("Copied", "已复制") : L("Copy Example URL", "复制示例链接")).accessibility(label: Text(L("Copy example URL", "复制示例链接")))
-                                Spacer()
-                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 10)
-                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
-                        }.transition(.opacity)
-                    }
-                }
                 Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 132) }
             }.padding(.horizontal, 12)
 
             Card {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
-            }.padding(.horizontal, 12).padding(.bottom, 12)
+            }.padding(.horizontal, 12).padding(.bottom, 10)
         }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
