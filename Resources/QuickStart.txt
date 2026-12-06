@@ -31,7 +31,7 @@
      out the built-in display while keeping your Mac awake, with a confirmation tip
      (skipped after confirming with "Don't show this tip again" checked) and instant
      wake on any key or trackpad movement
-   - This Close Only (O hotkey): one-shot mode — close the lid to stay awake,
+   - Until Lid Reopens (O hotkey): one-shot mode — close the lid to stay awake,
      and the one-shot hold ends automatically when you reopen it (an active
      schedule or CLI task can keep StayLid on)
    - Unplug Reminder & Lock on Lid Close: optional interactive notification with a

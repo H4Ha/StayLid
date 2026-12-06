@@ -2531,15 +2531,15 @@ struct HomePage: View {
                     Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("Until Lid Reopens", "单次合盖")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot active: stays awake while closed, then turns off when you reopen the lid (an active schedule or CLI task can keep StayLid on). Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）。点击取消（O）。")).accessibility(label: Text(L("Cancel This Close Only", "取消单次合盖")))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot active: stays awake while closed, then turns off when you reopen the lid (an active schedule or CLI task can keep StayLid on). Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）。点击取消（O）。")).accessibility(label: Text(L("Cancel Until Lid Reopens", "取消单次合盖")))
                 } else if !s.isPaused {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("Until Lid Reopens", "单次合盖")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
                         .help(s.isOn ? L("Stays awake the next time you close the lid, then turns off automatically when you reopen it (an active schedule or CLI task can keep StayLid on) (O).", "本次合盖期间保持运行，等你下次再打开盖子时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）（O）。") : L("Turns StayLid on for your next lid close, then turns off automatically when you reopen it (an active schedule or CLI task can keep StayLid on) (O).", "开启并在下次合盖期间保持运行，再打开盖子时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）（O）。"))
