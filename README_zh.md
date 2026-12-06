@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.2.1-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.2.2-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
@@ -85,9 +85,9 @@ brew install --cask staylid
 
 ### 下载预编译 DMG
 
-1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.1.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.1.dmg.sha256` 校验文件完整性：
+1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.2.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.2.dmg.sha256` 校验文件完整性：
    ```bash
-   shasum -a 256 -c StayLid_v1.2.1.dmg.sha256
+   shasum -a 256 -c StayLid_v1.2.2.dmg.sha256
    ```
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」或聚焦搜索启动 **StayLid**。
@@ -144,7 +144,7 @@ cd StayLid
 
 ### 电量、温控、隐私与崩溃守护
 - **低电量暂停与仅插电模式**：统一档位覆盖 `关`、`5% – 80%` 到 `仅插电（AC Only）`。电量降至阈值（或仅插电模式下拔掉电源）时自动暂停并保留原开启状态与定时结束时刻，重新接电或电量回升 `+5%` 后自动恢复。
-- **拔电防忘交互提醒**：默认开启（非仅插电模式下生效）。StayLid 运行期间拔掉电源线（包含休眠期间拔电）时，推送带有 **关闭 StayLid** 与 **继续保持** 一键按钮的通知，防止忘关直接装包。
+- **拔电防忘交互提醒**：默认开启（非仅插电模式下生效）。StayLid 运行期间拔掉电源线（包含休眠期间拔电）时，推送带柔和提示音、锁屏占位文案以及 **关闭 StayLid** 与 **继续保持** 一键按钮的通知，防止忘关直接装包；若系统通知被关闭，设置页会自动提示并提供一键跳转「系统设置 → 通知」。
 - **合盖立即锁屏**：可选开关（默认关闭），通过 macOS `SACLockScreenImmediate` 在合盖瞬间立即锁屏保护隐私，同时后台任务不中断；若当前系统接口不可用会自动隐藏该项。
 - **过热自动暂停（Thermal Guard）**：监听 macOS `ProcessInfo.thermalState`，系统进入「过热（Critical）」时自动暂停，降温回到「偏热（Fair）」或「正常（Nominal）」后自动恢复（默认开启，可在设置中关闭）。
 - **按需崩溃恢复看门狗**：仅在 StayLid 开启时通过私有管道拉起极轻量的 `--watchdog` 辅助进程（约 `1.7 MB` 物理内存、`0.0%` CPU、`0` 次空闲唤醒），若主进程意外崩溃或被 `kill -9` 强杀，则自动恢复系统正常休眠并还原被调暗的屏幕亮度。适用边界详见[已知限制与安全提示](#已知限制与安全提示)。
@@ -257,7 +257,7 @@ staylid version
 - **101** 项确定性回归检查（`S1`–`S101`，涵盖夏令时边界、租约交接、暂停定时过期与单次合盖等场景）
 - **25,000** 组固定种子随机轨迹（**950,089** 次状态转移）+ **112,507** 次纯函数与历史缺陷属性测试（`B1`–`B34`，含日程、URL 解析与倒计时格式化差分预言机），覆盖 **44** 条步进不变量（`I1`–`I44`）
 - **3,655,972** 个抽象核心状态（**262,115,516** 次转移）的三层多核位压缩 BFS 模型检验，全量约 **5.8 秒**完成：**3A** v1.0.2 域（**130,434** 状态）、**3B** v1.1 温控/仅插电/重启恢复域（**2,992,322** 状态）、以及 **3C** v1.2.0 组合域，直接覆盖每日日程、CLI 租约、单次合盖、主动息屏、休眠唤醒、定时与重试耗尽（**533,216** 状态 / **14,661,584** 次转移，`stuck=0`）
-- **30** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与租约生命周期、管道门控 `PIDWatcher`、失败关闭 Cask 模板、CLI 外部/受管安装识别与提示词、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
+- **32** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与租约生命周期、管道门控 `PIDWatcher`、失败关闭 Cask 模板、CLI 外部/受管安装识别与提示词、通知提示音策略与锁屏预览分类、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。44 条不变量、三层覆盖边界以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
 
@@ -307,7 +307,7 @@ StayLid/
 ├── tests/
 │   └── verify/
 │       ├── main.swift                 # 101 项回归、25k 随机序列、B1–B34 属性与 3A/3B/3C 多核 BFS 检验
-│       └── shell_checks.swift         # 30 项壳层、CLI 套接字、CLI 识别、PIDWatcher、看门狗与 IOKit 校验
+│       └── shell_checks.swift         # 32 项壳层、CLI 套接字、CLI 识别、通知策略、看门狗与 IOKit 校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、状态与 URL 自动化指南
 │   ├── VERIFICATION.md                # 44 条不变量、3A/3B/3C 边界与历史缺陷记录

@@ -437,6 +437,37 @@ enum ShellChecks {
                    && zhPrompt.hasPrefix("在这台 Mac 上") && zhPrompt.contains("docs/AGENTS.md") && zhPrompt.contains("staylid run"))
         }
 
+        // 16. Notification sound policy & lock-screen preview category configuration
+        do {
+            let urgentOK = Notifications.shouldPlaySound(.unplugReminder(percent: 50))
+                && Notifications.shouldPlaySound(.lowBatteryPaused(percent: 20, acOnly: false))
+                && Notifications.shouldPlaySound(.lowBatteryOff)
+                && Notifications.shouldPlaySound(.thermalPaused)
+                && Notifications.shouldPlaySound(.thermalOff)
+            let quietOK = !Notifications.shouldPlaySound(.timerEnded)
+                && !Notifications.shouldPlaySound(.timerOffFailed)
+                && !Notifications.shouldPlaySound(.missingRule)
+                && !Notifications.shouldPlaySound(.autoResumed(fromPause: .battery, acOnly: false))
+                && !Notifications.shouldPlaySound(.autoResumeFailed(fromPause: .thermal))
+                && !Notifications.shouldPlaySound(.externallyDisabled)
+            sCheck("Notifications plays sound only for urgent safety alerts (unplug/battery/thermal)", urgentOK && quietOK)
+
+            AppLanguage.current = .en
+            let enCat = Notifications.makeUnplugCategory()
+            AppLanguage.current = .zh
+            let zhCat = Notifications.makeUnplugCategory()
+            AppLanguage.current = .system
+            let catOK = enCat.identifier == CLIProtocol.unplugCategoryID
+                && enCat.actions.map(\.identifier) == [CLIProtocol.actionTurnOffID, CLIProtocol.actionKeepAwakeID]
+                && enCat.options.contains(.hiddenPreviewsShowTitle)
+                && enCat.hiddenPreviewsBodyPlaceholder.contains("Power disconnected")
+                && zhCat.hiddenPreviewsBodyPlaceholder.contains("已拔掉电源")
+                && Notifications.mapStatus(.authorized) == .authorized
+                && Notifications.mapStatus(.denied) == .denied
+                && Notifications.mapStatus(.notDetermined) == .notDetermined
+            sCheck("Notifications configures bilingual unplug category with lock-screen preview placeholder", catOK)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

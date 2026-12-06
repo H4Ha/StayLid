@@ -1,4 +1,4 @@
-// StayLid v1.2.1 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.2.2 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
@@ -1398,11 +1398,79 @@ enum OwlIcon {
 
 final class TickClock: ObservableObject { @Published var now = Date() }
 
+enum NotificationAuthState: Equatable {
+    case unknown, notDetermined, authorized, denied
+}
+
+enum Notifications {
+    static var available: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+
+    static func shouldPlaySound(_ kind: NotifyKind) -> Bool {
+        switch kind {
+        case .unplugReminder, .lowBatteryPaused, .lowBatteryOff, .thermalPaused, .thermalOff:
+            return true
+        case .timerEnded, .timerOffFailed, .missingRule, .autoResumed, .autoResumeFailed, .externallyDisabled:
+            return false
+        }
+    }
+
+    static func makeUnplugCategory() -> UNNotificationCategory {
+        let turnOffAct = UNNotificationAction(identifier: CLIProtocol.actionTurnOffID, title: L("Turn Off StayLid", "关闭 StayLid"), options: [])
+        let keepAct = UNNotificationAction(identifier: CLIProtocol.actionKeepAwakeID, title: L("Keep Awake", "继续保持"), options: [])
+        return UNNotificationCategory(
+            identifier: CLIProtocol.unplugCategoryID,
+            actions: [turnOffAct, keepAct],
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: L("Power disconnected — StayLid is still active", "已拔掉电源 — StayLid 仍在运行"),
+            options: [.hiddenPreviewsShowTitle]
+        )
+    }
+
+    static func registerCategories() {
+        guard available else { return }
+        UNUserNotificationCenter.current().setNotificationCategories([makeUnplugCategory()])
+    }
+
+    static func mapStatus(_ status: UNAuthorizationStatus) -> NotificationAuthState {
+        switch status {
+        case .authorized, .provisional: return .authorized
+        case .denied: return .denied
+        case .notDetermined: return .notDetermined
+        @unknown default: return .unknown
+        }
+    }
+
+    static func queryStatus(_ completion: @escaping (NotificationAuthState) -> Void) {
+        guard available else { DispatchQueue.main.async { completion(.unknown) }; return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let mapped = mapStatus(settings.authorizationStatus)
+            DispatchQueue.main.async { completion(mapped) }
+        }
+    }
+
+    static func requestIfNotDetermined(_ completion: ((NotificationAuthState) -> Void)? = nil) {
+        guard available else { DispatchQueue.main.async { completion?(.unknown) }; return }
+        let nc = UNUserNotificationCenter.current()
+        nc.getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            if status == .notDetermined {
+                nc.requestAuthorization(options: [.alert, .sound]) { _, _ in
+                    queryStatus { completion?($0) }
+                }
+            } else {
+                let mapped = mapStatus(status)
+                DispatchQueue.main.async { completion?(mapped) }
+            }
+        }
+    }
+}
+
 // MARK: - AppStore
 
 final class AppStore: NSObject, ObservableObject {
     @Published var state = StayLidState(); @Published var language = AppLanguage.current; @Published var appearance = AppAppearance.current
     @Published var loginItemStatus = 0; @Published var loginItemBusy = false
+    @Published private(set) var notificationAuthState: NotificationAuthState = .unknown
     @Published private(set) var hotkeyRegistered = false; @Published var shortcut: ShortcutSpec? = nil
     @Published private(set) var cliLeaseLabels: [String] = []
     @Published private(set) var cliInstallState: CLIInstallState = .notInstalled
@@ -1652,7 +1720,19 @@ final class AppStore: NSObject, ObservableObject {
     private func execute(_ fx: StayLidEffect) {
         switch fx {
         case .persistState: persistState()
-        case .setSleepDisabled(let on): workQueue.async { [weak self] in if on { self?.watchdog.arm() }; let ok = Privileged.setSleepDisabled(on), conf = !on && Power.sleepConfirmedEnabled; DispatchQueue.main.async { self?.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: conf)) } }
+        case .setSleepDisabled(let on):
+            workQueue.async { [weak self] in
+                if on { self?.watchdog.arm() }
+                let ok = Privileged.setSleepDisabled(on)
+                let confirmed = !on && Power.sleepConfirmedEnabled
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
+                    if on && ok && self.state.unplugReminderEnabled {
+                        self.requestNotificationAuthIfNeeded()
+                    }
+                }
+            }
         case .syncDisableSleepOnExit(let interactive):
             persistState()
             if !Privileged.setSleepDisabled(false) && !Power.sleepConfirmedEnabled, interactive {
@@ -1897,7 +1977,38 @@ final class AppStore: NSObject, ObservableObject {
         default: reply("ERR unknown_command")
         }
     }
-    func setLanguage(_ lang: AppLanguage) { AppLanguage.current = lang; language = lang; lastIconState = nil; lastTip = nil; refreshStatusBar() }
+    func setLanguage(_ lang: AppLanguage) { AppLanguage.current = lang; language = lang; lastIconState = nil; lastTip = nil; refreshStatusBar(); Notifications.registerCategories() }
+    private var notificationAuthRequestInFlight = false
+    private var notificationAuthRevision: UInt64 = 0
+
+    func refreshNotificationAuthStatus() {
+        guard !notificationAuthRequestInFlight else { return }
+        notificationAuthRevision &+= 1
+        let revision = notificationAuthRevision
+        Notifications.queryStatus { [weak self] status in
+            guard let self = self, self.notificationAuthRevision == revision,
+                  self.notificationAuthState != status else { return }
+            self.notificationAuthState = status
+        }
+    }
+
+    func requestNotificationAuthIfNeeded() {
+        guard !notificationAuthRequestInFlight else { return }
+        notificationAuthRequestInFlight = true
+        notificationAuthRevision &+= 1
+        Notifications.requestIfNotDetermined { [weak self] status in
+            guard let self = self else { return }
+            self.notificationAuthRequestInFlight = false
+            if self.notificationAuthState != status { self.notificationAuthState = status }
+        }
+    }
+    func openNotificationSettings() {
+        surface?.dismiss(animated: false)
+        if #available(macOS 13.0, *),
+           let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"),
+           NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Notifications.prefPane"))
+    }
     func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode) }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
     func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; scheduleTimer?.cancel(); scheduleTimer = nil; manualDimMonitor.stop(); cliServer.stop(); workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
@@ -2023,7 +2134,9 @@ final class AppStore: NSObject, ObservableObject {
         case .externallyDisabled: return (L("StayLid Disabled", "StayLid 已关闭"), L("System sleep settings were restored externally.", "检测到系统休眠设置被外部恢复为正常休眠"))
         case .unplugReminder(let pct): return (L("StayLid Is Still Active (\(pct)%)", "StayLid 仍在运行（电量 \(pct)%）"), L("Power adapter disconnected. Turn off StayLid before putting your Mac in a bag.", "已拔掉电源。装包出门前记得关闭 StayLid，避免合盖在包内发热。"))
         } }()
+        guard Notifications.available else { return }
         let c = UNMutableNotificationContent(); c.title = p.0; c.body = p.1
+        if Notifications.shouldPlaySound(k) { c.sound = .default }
         if case .unplugReminder = k { c.categoryIdentifier = CLIProtocol.unplugCategoryID }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)) { _ in }
     }
@@ -2965,10 +3078,10 @@ struct HomePage: View {
 
 struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
-    @State private var shortcutError: String? = nil
+    @State private var shortcutError: String? = nil; @State private var notifHover = false
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
@@ -2993,9 +3106,51 @@ struct SettingsPage: View {
                 Toggle(L("Overheat Pause", "过热暂停"), isOn: Binding(get: { s.thermalGuardEnabled }, set: { store.dispatch(.setThermalGuard($0)) }))
                     .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal))
                     .help(L("Pauses StayLid at Critical thermal pressure and resumes automatically once it drops to Fair or lower.", "系统温度达到「过热」时暂停 StayLid，降到「偏热」或更低后自动恢复。"))
-                Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { store.dispatch(.setUnplugReminder($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), tone: Pal.battery, divider: ScreenLocker.available))
-                    .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
+                VStack(spacing: 0) {
+                    let notifDenied = store.notificationAuthState == .denied && s.unplugReminderEnabled
+                    Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { on in
+                        withAnimation(Motion.layoutAnim) { store.dispatch(.setUnplugReminder(on)) }
+                        if on { store.requestNotificationAuthIfNeeded() }
+                    }))
+                        .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), tone: Pal.battery, divider: ScreenLocker.available && !notifDenied))
+                        .zIndex(1)
+                        .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
+                    if notifDenied {
+                        VStack(spacing: 0) {
+                            Button(action: { store.openNotificationSettings() }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(Pal.battery.ink)
+                                    Text(L("Notifications off", "系统通知已关闭"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Pal.battery.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    HStack(spacing: 2) {
+                                        Text(L("Enable", "前往开启"))
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.system(size: 9, weight: .bold))
+                                    }.foregroundColor(Pal.battery.ink)
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.battery.fill.opacity(notifHover ? 0.21 : 0.13)))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Pal.battery.fill.opacity(notifHover ? 0.34 : 0.22), lineWidth: 0.75))
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: notifHover)
+                            }
+                            .buttonStyle(Press(kind: .bare, hoverBind: $notifHover))
+                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -1).padding(.bottom, 8)
+                            .help(L("Open macOS Notification Settings to allow StayLid alerts.", "打开 macOS「系统设置 → 通知」以允许 StayLid 发送提醒。"))
+                            .accessibility(label: Text(L("Notifications off. Open macOS Notification Settings", "系统通知已关闭，点击打开 macOS 通知设置")))
+                            if ScreenLocker.available {
+                                Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                            }
+                        }.transition(Motion.drawerSlide)
+                    }
+                }
                 if ScreenLocker.available {
                     Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
                         .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), tone: Pal.awake, subtitle: s.lockOnLidClose ? L("Locks immediately when lid closes", "合盖瞬间立刻锁屏") : L("Follows macOS Lock Screen timer", "按系统设置自动锁屏"), divider: false))
@@ -3123,7 +3278,7 @@ struct SettingsPage: View {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
-        }.onAppear { store.refreshLoginStatusAsync(); store.refreshCLIInstallState() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
+        }.onAppear { store.refreshLoginStatusAsync(); store.refreshCLIInstallState(); store.refreshNotificationAuthStatus() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
 
@@ -3137,7 +3292,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
@@ -3177,12 +3332,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.appearance = AppAppearance.current.nsAppearance
         Log.write("=== Launch StayLid v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") / macOS \(ProcessInfo.processInfo.operatingSystemVersionString) ===")
         guard checkLocation(), replaceOtherInstances() else { NSApp.terminate(nil); return }
-        let nc = UNUserNotificationCenter.current()
-        nc.delegate = self; nc.requestAuthorization(options: [.alert]) { _, _ in }
-        let turnOffAct = UNNotificationAction(identifier: CLIProtocol.actionTurnOffID, title: L("Turn Off StayLid", "关闭 StayLid"), options: [])
-        let keepAct = UNNotificationAction(identifier: CLIProtocol.actionKeepAwakeID, title: L("Keep Awake", "继续保持"), options: [])
-        nc.setNotificationCategories([UNNotificationCategory(identifier: CLIProtocol.unplugCategoryID, actions: [turnOffAct, keepAct], intentIdentifiers: [], options: [])])
+        if Notifications.available {
+            UNUserNotificationCenter.current().delegate = self
+            Notifications.registerCategories()
+        }
         let s = AppStore(); let p = StatusPanelController(store: s); s.surface = p; store = s; panel = p
+        s.requestNotificationAuthIfNeeded()
         Alerts.dismissSurface = { [weak p] in p?.dismiss(animated: false) }
         DispatchQueue.main.async { [weak self] in p.prewarm(); let queued = self?.pendingURLs ?? []; self?.pendingURLs = []; queued.forEach { s.handleURL($0) } }
         for sig in [SIGTERM, SIGINT, SIGHUP] { signal(sig, SIG_IGN); let src = DispatchSource.makeSignalSource(signal: sig, queue: .main); src.setEventHandler { [weak self] in self?.store?.cleanupForExit(interactive: false); exit(0) }; src.resume(); signals.append(src) }
@@ -3209,7 +3364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard !others.contains(where: { !$0.isTerminated }) else { Alerts.ask(L("Previous Version Still Running", "旧版尚未退出"), L("Please wait for the previous version to quit, then open StayLid again.", "请等旧版退出后，再打开 StayLid。")); return false }
         return true
     }
-    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner]) }
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h(n.request.content.sound != nil ? [.banner, .sound] : [.banner]) }
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler h: @escaping () -> Void) {
         guard response.actionIdentifier == CLIProtocol.actionTurnOffID else { h(); return }
         DispatchQueue.main.async { [weak self] in
