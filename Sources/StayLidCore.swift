@@ -352,7 +352,9 @@ struct StayLidState: Equatable, Hashable {
         sink.emit(.persistState); if let n = notify { sink.emit(.notify(n)) }
     }
     @inline(__always) fileprivate mutating func holdPause<S: StayLidEffectSink>(_ reason: PauseReason, notify: Bool, sink: inout S) {
-        pauseReason = reason; shouldRestoreOnLaunch = shouldRestoreOnLaunch && userHeld && !autoOffOnLidOpen; powerWatcherActive = true; sink.emit(.persistState)
+        pauseReason = reason; shouldRestoreOnLaunch = shouldRestoreOnLaunch && userHeld && !autoOffOnLidOpen
+        if !userHeld { clearTimer() }
+        powerWatcherActive = true; sink.emit(.persistState)
         if notify { sink.emit(.notify(reason == .battery ? .lowBatteryPaused(percent: battery?.percent, acOnly: isAcOnly) : .thermalPaused)) }
     }
     @inline(__always) fileprivate mutating func releaseLastOwner<S: StayLidEffectSink>(reason: OffReason, sink: inout S) {
@@ -482,7 +484,7 @@ struct StayLidState: Equatable, Hashable {
         if terminating { if interactive { resetIntent(sink: &sink); if beforeCleanup != false { sink.emit(.syncDisableSleepOnExit(interactive: true)) } }; return }
         let pDur = pendingTimerDurationOnEnable, pDl = pendingTimerDeadlineOnEnable
         let hadCli = cliLeaseCount > 0
-        let restorableUser = userHeld && !autoOffOnLidOpen && !pendingAutoOffOnEnable
+        let restorableUser = (userHeld || (!isOn && !isBusy && shouldRestoreOnLaunch)) && !autoOffOnLidOpen && !pendingAutoOffOnEnable
         terminating = true; pendingRestore = nil; pendingDimAt = nil; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil
         pendingAutoOffOnEnable = false; pendingManualDimOnEnable = false; manualDimActive = false; cliLeaseCount = 0; unownedEnableReason = nil
         scheduleHeldWindowID = nil
@@ -921,7 +923,7 @@ enum StayLidCore {
                 s.shouldRestoreOnLaunch = s.userHeld && !s.autoOffOnLidOpen
                 if let dl = deadline { s.deadline = dl; s.timerTotalDuration = max(0, dl - now); s.timerRetryAt = nil }
                 else if let dur = dur { s.deadline = now + dur; s.timerTotalDuration = dur; s.timerRetryAt = nil }
-                else if attempt == 0, !silentResume, s.timerExpired(at: now) { s.clearTimer() }
+                else if !s.userHeld || (attempt == 0 && !silentResume && s.timerExpired(at: now)) { s.clearTimer() }
                 sink.emit(.persistState)
                 if let fp = fromPause, !silentResume { sink.emit(.notify(.autoResumed(fromPause: fp, acOnly: s.isAcOnly))) }
                 s.startProtection(consent: consent, thermalConsent: thermalConsent, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
@@ -1045,7 +1047,7 @@ enum StayLidCore {
             s.ruleAvailable = rule; guard tok == s.powerOffToken, s.terminating, !s.userQuit else { return }
             s.terminating = false; s.op = nil; if s.backlightDimmed { s.lidWatcherActive = true }; if s.schedule.isValid { s.powerWatcherActive = true }
             if on == true { reduceInto(&s, event: .systemSync(sleepDisabled: true, ruleAvailable: rule), now: now, sink: &sink) }
-            else if s.shouldRestoreOnLaunch || s.pauseReason != nil { s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, notifyIfHeld: s.pauseReason == nil, now: now, sink: &sink) }
+            else if s.shouldRestoreOnLaunch || s.pauseReason != nil { if s.shouldRestoreOnLaunch { s.userHeld = true }; s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, notifyIfHeld: s.pauseReason == nil, now: now, sink: &sink) }
             else { s.userHeld = false; s.clearTimer(); s.clearOneShot(); sink.emit(.persistState) }
             if s.schedule.isValid { s.evaluateSchedule(windowID: scheduleWindowID, now: now, sink: &sink) }
         case .exitCleanup(let interactive, let before): s.doExit(interactive: interactive, beforeCleanup: before, now: now, sink: &sink)

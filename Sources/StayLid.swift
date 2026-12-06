@@ -1337,11 +1337,13 @@ final class AppStore: NSObject, ObservableObject {
             scheduleTimer = t; t.resume()
         }
         if running && (state.isOn || state.isEnabling) {
-            if !watchdog.hasWriter { workQueue.async { [weak self] in self?.watchdog.arm() } }
-        } else if watchdog.hasWriter {
-            if state.uninstalled { watchdog.disarm() }
-            else if !state.terminating && !state.isOn && !state.isEnabling {
-                workQueue.async { [weak self] in guard let s = self, Power.sleepConfirmedEnabled else { return }; s.watchdog.disarm() }
+            workQueue.async { [weak self] in self?.watchdog.arm() }
+        } else if state.uninstalled {
+            workQueue.sync { self.watchdog.disarm() }
+        } else if !state.terminating && !state.isOn && !state.isEnabling {
+            workQueue.async { [weak self] in
+                guard let s = self, s.watchdog.hasWriter, Power.sleepConfirmedEnabled else { return }
+                s.watchdog.disarm()
             }
         }
         deadlineTimer?.cancel(); deadlineTimer = nil
@@ -1913,9 +1915,8 @@ final class StatusPanelController {
         guard shouldSchedule else { return }
         let gen = generation
         DispatchQueue.main.async { [weak self] in
-            guard let s = self, let h = s.pendingResizeHeight else { return }
+            guard let s = self, s.generation == gen, s.isShown, let h = s.pendingResizeHeight else { return }
             s.pendingResizeHeight = nil
-            guard s.generation == gen, s.isShown else { return }
             let (f, _) = s.resolvePanelFrame(height: h)
             guard s.requestedFrame != f else { return }
             s.requestedFrame = f
@@ -2236,7 +2237,7 @@ struct HeroModel {
     init(state s: StayLidState, visual: DisplayPhase, backlightWarning: Bool) {
         switch visual {
         case .on, .turningOff:
-            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed · auto-off on reopen", "已合盖 · 再次开盖后自动关闭") : L("Close lid · auto-off on reopen", "待合盖 · 再次开盖后自动关闭")) : nil
+            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed · one-shot ends on reopen", "已合盖 · 再开盖结束单次会话") : L("Close lid · one-shot ends on reopen", "待合盖 · 再开盖结束单次会话")) : nil
             let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
@@ -2522,7 +2523,7 @@ struct HomePage: View {
                             Text(s.lidClosedSeenWhileArmed ? L("Auto-Off on Reopen", "再开盖即关") : L("Auto-Off on Reopen", "待合盖 · 再开盖即关")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("Armed: closes lid → stays awake → turns off automatically when you reopen it. Click to cancel (O).", "已开启单次合盖：下次合盖期间保持运行，再开盖时自动关闭。点击取消（O）。")).accessibility(label: Text(L("Cancel auto-off on lid reopen", "取消单次合盖自动关闭")))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot armed: closes lid → stays awake → ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on. Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时结束本次单次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行。点击取消（O）。")).accessibility(label: Text(L("Cancel auto-off on lid reopen", "取消单次合盖自动关闭")))
                 } else if !s.isPaused {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
@@ -2530,7 +2531,7 @@ struct HomePage: View {
                             Text(L("This Close Only", "合盖一次 · 开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
-                        .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then turns StayLid off automatically when you reopen it (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时自动关闭（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then turns off automatically when you reopen the lid (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时自动关闭 StayLid（O）。"))
+                        .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。"))
                 }
                 Spacer(minLength: 6)
                 Button(action: { ui.toggleDrawer() }) {

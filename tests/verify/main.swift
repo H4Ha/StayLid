@@ -1566,20 +1566,25 @@ func runPropertyTests(traceCount: Int = 25_000) {
         var fx3 = EffectMask()
         StayLidCore.reduceInto(&s3, event: .powerOffGraceElapsed(token: 1, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx3)
         guard !s3.terminating && !s3.isOn && !s3.userHeld && s3.deadline == nil else { propertyFailure = "B34d VIOLATED: powerOffGraceElapsed leaked deadline/userHeld"; return }
-        // B34e: failed manual enable while shouldRestoreOnLaunch drops userHeld (I44), preserves S65 deadline, and a subsequent CLI session turns off cleanly
+        // B34e: failed manual enable while shouldRestoreOnLaunch drops userHeld (I44), preserves S65 deadline across shutdown/grace, and a subsequent CLI session never inherits old timer
         var s4 = StayLidState()
         s4.shouldRestoreOnLaunch = true; s4.userHeld = true; s4.deadline = 5600; s4.battery = BatteryReading(onBattery: false, percent: 100)
         s4.op = .enabling(safetyConsent: false, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
         var fx4 = EffectMask()
         StayLidCore.reduceInto(&s4, event: .enableCompleted(ok: false), now: 5000, sink: &fx4)
         guard !s4.userHeld && s4.shouldRestoreOnLaunch && s4.deadline == 5600 else { propertyFailure = "B34e1 VIOLATED: failed manual enable leaked userHeld or lost S65 deadline"; return }
+        var s4Exit = s4
+        StayLidCore.reduceInto(&s4Exit, event: .powerOffRequested(beforeCleanupSleepDisabled: false), now: 5001, sink: &fx4)
+        guard s4Exit.shouldRestoreOnLaunch && s4Exit.deadline == 5600 else { propertyFailure = "B34e1b VIOLATED: shutdown lost saved timer after failed manual retry"; return }
+        StayLidCore.reduceInto(&s4Exit, event: .powerOffGraceElapsed(token: s4Exit.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx4)
+        guard !s4Exit.terminating && s4Exit.userHeld && s4Exit.isEnabling && s4Exit.deadline == 5600 else { propertyFailure = "B34e1c VIOLATED: grace recovery failed to restore userHeld/timer"; return }
         StayLidCore.reduceInto(&s4, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 5001, sink: &fx4)
         StayLidCore.reduceInto(&s4, event: .enableCompleted(ok: true), now: 5002, sink: &fx4)
-        guard s4.isOn && !s4.userHeld && !s4.shouldRestoreOnLaunch else { propertyFailure = "B34e2 VIOLATED: CLI session took over userHeld/shouldRestoreOnLaunch"; return }
+        guard s4.isOn && !s4.userHeld && !s4.shouldRestoreOnLaunch && s4.deadline == nil else { propertyFailure = "B34e2 VIOLATED: CLI session inherited leftover manual timer"; return }
         StayLidCore.reduceInto(&s4, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5003, sink: &fx4)
         StayLidCore.reduceInto(&s4, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 5004, sink: &fx4)
         guard !s4.isOn && !s4.wantsAwake && !s4.shouldRestoreOnLaunch && s4.deadline == nil else { propertyFailure = "B34e3 VIOLATED: CLI session left StayLid on or kept stale deadline after lease ended"; return }
-        helperChecks += 6
+        helperChecks += 8
     }
 }
 
