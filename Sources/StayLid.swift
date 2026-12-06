@@ -475,6 +475,8 @@ enum CLIProtocol {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
         var bytes: [UInt8] = []
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var usePeek = true
+        var chunk = [UInt8](repeating: 0, count: 256)
 
         while bytes.count <= maxBytes {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -484,17 +486,53 @@ enum CLIProtocol {
             if ready < 0 && errno == EINTR { continue }
             guard ready > 0 else { return nil }
 
-            var byte: UInt8 = 0
-            let count = Darwin.read(fd, &byte, 1)
-            if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
-            guard count == 1 else { return nil }
-            if byte == 10 {
-                if bytes.last == 13 { bytes.removeLast() }
-                guard !bytes.isEmpty, !bytes.contains(13) else { return nil }
-                return String(bytes: bytes, encoding: .utf8)
+            if usePeek {
+                let want = min(chunk.count, maxBytes - bytes.count + 1)
+                let n = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!, want, MSG_PEEK) }
+                if n < 0 {
+                    if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                    if errno == ENOTSOCK { usePeek = false; continue }
+                    return nil
+                }
+                guard n > 0 else { return nil }
+                var nl = -1
+                for i in 0..<n { if chunk[i] == 10 { nl = i; break } }
+                let toConsume = nl >= 0 ? nl + 1 : n
+                if nl < 0 && bytes.count + n > maxBytes { return nil }
+                var consumed = 0
+                while consumed < toConsume {
+                    let r = chunk.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!.advanced(by: consumed), toConsume - consumed, 0) }
+                    if r < 0 && errno == EINTR { continue }
+                    guard r > 0 else { return nil }
+                    consumed += r
+                }
+                if nl >= 0 {
+                    if bytes.isEmpty {
+                        var end = nl
+                        if end > 0 && chunk[end - 1] == 13 { end -= 1 }
+                        guard end > 0 else { return nil }
+                        for i in 0..<end { if chunk[i] == 13 { return nil } }
+                        return String(bytes: chunk[0..<end], encoding: .utf8)
+                    }
+                    bytes.append(contentsOf: chunk[0..<nl])
+                    if bytes.last == 13 { bytes.removeLast() }
+                    guard !bytes.isEmpty, !bytes.contains(13) else { return nil }
+                    return String(bytes: bytes, encoding: .utf8)
+                }
+                bytes.append(contentsOf: chunk[0..<n])
+            } else {
+                var byte: UInt8 = 0
+                let count = Darwin.read(fd, &byte, 1)
+                if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+                guard count == 1 else { return nil }
+                if byte == 10 {
+                    if bytes.last == 13 { bytes.removeLast() }
+                    guard !bytes.isEmpty, !bytes.contains(13) else { return nil }
+                    return String(bytes: bytes, encoding: .utf8)
+                }
+                guard bytes.count < maxBytes else { return nil }
+                bytes.append(byte)
             }
-            guard bytes.count < maxBytes else { return nil }
-            bytes.append(byte)
         }
         return nil
     }
@@ -1563,9 +1601,19 @@ final class AppStore: NSObject, ObservableObject {
         ]
         if Privileged.legacyRulePresent { let d = defaults.double(forKey: "upgradeDeclinedAt"); if d == 0 || Date().timeIntervalSince1970 - d > 7 * 86400 { DispatchQueue.main.async { [weak self] in self?.offerSecurityUpgrade() } } }
     }
+    private func acquireIOPMAssertion(_ type: String, name: String, slot: inout IOPMAssertionID) -> Bool? {
+        guard slot == 0 else { return nil }
+        var id: IOPMAssertionID = 0
+        let ok = IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), name as CFString, &id) == kIOReturnSuccess && id != 0
+        if ok { slot = id }
+        return ok
+    }
+    private func releaseIOPMAssertion(_ slot: inout IOPMAssertionID) {
+        if slot != 0 { IOPMAssertionRelease(slot); slot = 0 }
+    }
     deinit {
-        if idleAssertion != 0 { IOPMAssertionRelease(idleAssertion); idleAssertion = 0 }
-        if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
+        releaseIOPMAssertion(&idleAssertion)
+        releaseIOPMAssertion(&displayAssertion)
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0); NotificationCenter.default.removeObserver($0) }
     }
 
@@ -1750,15 +1798,11 @@ final class AppStore: NSObject, ObservableObject {
             if Power.sleepConfirmedEnabled { watchdog.disarm() }
         case .sleepNow: workQueue.async { guard Power.lidClosed == true, Power.clamshellCausesSleep else { return }; run("/usr/bin/pmset", ["sleepnow"]) }
         case .acquireIdleAssertion:
-            guard idleAssertion == 0 else { return }; var id: IOPMAssertionID = 0
-            let ok = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "StayLid" as CFString, &id) == kIOReturnSuccess && id != 0
-            if ok { idleAssertion = id }; dispatch(.assertionResult(held: ok))
-        case .releaseIdleAssertion: if idleAssertion != 0 { IOPMAssertionRelease(idleAssertion); idleAssertion = 0 }
+            if let ok = acquireIOPMAssertion(kIOPMAssertionTypePreventUserIdleSystemSleep, name: "StayLid", slot: &idleAssertion) { dispatch(.assertionResult(held: ok)) }
+        case .releaseIdleAssertion: releaseIOPMAssertion(&idleAssertion)
         case .acquireDisplayAssertion:
-            guard displayAssertion == 0 else { return }; var id: IOPMAssertionID = 0
-            let ok = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "StayLid Display" as CFString, &id) == kIOReturnSuccess && id != 0
-            if ok { displayAssertion = id }; dispatch(.displayAssertionResult(held: ok))
-        case .releaseDisplayAssertion: if displayAssertion != 0 { IOPMAssertionRelease(displayAssertion); displayAssertion = 0 }
+            if let ok = acquireIOPMAssertion(kIOPMAssertionTypePreventUserIdleDisplaySleep, name: "StayLid Display", slot: &displayAssertion) { dispatch(.displayAssertionResult(held: ok)) }
+        case .releaseDisplayAssertion: releaseIOPMAssertion(&displayAssertion)
         case .dimBacklight: dispatch(.backlightDimResult(ok: backlight.dim()))
         case .restoreBacklight(let wake): dispatch(.backlightRestoreResult(ok: backlight.restore(wakeDisplay: wake)))
         case .reassertBacklightSoon: DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if Power.lidClosed != true { self?.backlight.reassertLastRestore() } }
@@ -2014,21 +2058,19 @@ final class AppStore: NSObject, ObservableObject {
             if self.notificationAuthState != status { self.notificationAuthState = status }
         }
     }
-    func openNotificationSettings() {
+    private func openSystemSettings(extensionID: String, fallbackURL: String? = nil, fallbackPane: String) {
         surface?.dismiss(animated: false)
         if #available(macOS 13.0, *),
-           let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"),
+           let url = URL(string: "x-apple.systempreferences:\(extensionID)"),
            NSWorkspace.shared.open(url) { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Notifications.prefPane"))
+        if let fb = fallbackURL, let url = URL(string: fb), NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/\(fallbackPane)"))
+    }
+    func openNotificationSettings() {
+        openSystemSettings(extensionID: "com.apple.Notifications-Settings.extension", fallbackPane: "Notifications.prefPane")
     }
     func openLockScreenSettings() {
-        surface?.dismiss(animated: false)
-        if #available(macOS 13.0, *),
-           let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
-           NSWorkspace.shared.open(url) { return }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery"),
-           NSWorkspace.shared.open(url) { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/EnergySaver.prefPane"))
+        openSystemSettings(extensionID: "com.apple.Lock-Screen-Settings.extension", fallbackURL: "x-apple.systempreferences:com.apple.preference.battery", fallbackPane: "EnergySaver.prefPane")
     }
     func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode) }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
@@ -3087,9 +3129,37 @@ struct HomePage: View {
     }
 }
 
+private struct SettingsCalloutLink: View {
+    let icon: String?, text: String, actionLabel: String, tint: Color, fill: Color, hoverFill: Color, border: Color?, height: CGFloat, radius: CGFloat, helpText: String, a11yLabel: String, action: () -> Void
+    @State private var hovered = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: icon == nil ? 5 : 6) {
+                if let icon = icon {
+                    Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)).foregroundColor(tint)
+                }
+                Text(text).font(.system(size: 11, weight: icon == nil ? .regular : .medium)).foregroundColor(tint).lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 2) {
+                    Text(actionLabel).font(.system(size: 11, weight: icon == nil ? .medium : .semibold))
+                    Image(systemName: "arrow.up.right").font(.system(size: icon == nil ? 8.5 : 9, weight: icon == nil ? .semibold : .bold))
+                }.foregroundColor(tint)
+            }
+            .padding(.horizontal, 9).frame(height: height)
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(hovered ? hoverFill : fill))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(border ?? .clear, lineWidth: border == nil ? 0 : 0.75))
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hovered)
+        }
+        .buttonStyle(Press(kind: .bare, hoverBind: $hovered))
+        .help(helpText)
+        .accessibility(label: Text(a11yLabel))
+    }
+}
+
 struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
-    @State private var shortcutError: String? = nil; @State private var notifHover = false; @State private var lockSettingsHover = false
+    @State private var shortcutError: String? = nil
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
         let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.3", th = s.batteryThreshold
@@ -3128,34 +3198,15 @@ struct SettingsPage: View {
                         .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
                     if notifDenied {
                         VStack(spacing: 0) {
-                            Button(action: { store.openNotificationSettings() }) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(Pal.battery.ink)
-                                    Text(L("Notifications off", "系统通知已关闭"))
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(Pal.battery.ink)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    HStack(spacing: 2) {
-                                        Text(L("Enable", "前往开启"))
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Image(systemName: "arrow.up.right")
-                                            .font(.system(size: 9, weight: .bold))
-                                    }.foregroundColor(Pal.battery.ink)
-                                }
-                                .padding(.horizontal, 9)
-                                .frame(height: 28)
-                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.battery.fill.opacity(notifHover ? 0.21 : 0.13)))
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Pal.battery.fill.opacity(notifHover ? 0.34 : 0.22), lineWidth: 0.75))
-                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: notifHover)
-                            }
-                            .buttonStyle(Press(kind: .bare, hoverBind: $notifHover))
+                            SettingsCalloutLink(
+                                icon: "exclamationmark.triangle.fill", text: L("Notifications off", "系统通知已关闭"), actionLabel: L("Enable", "前往开启"),
+                                tint: Pal.battery.ink, fill: Pal.battery.fill.opacity(0.13), hoverFill: Pal.battery.fill.opacity(0.21), border: Pal.battery.fill.opacity(0.28),
+                                height: 28, radius: 7,
+                                helpText: L("Open macOS Notification Settings to allow StayLid alerts.", "打开 macOS「系统设置 → 通知」以允许 StayLid 发送提醒。"),
+                                a11yLabel: L("Notifications off. Open macOS Notification Settings", "系统通知已关闭，点击打开 macOS 通知设置"),
+                                action: { store.openNotificationSettings() }
+                            )
                             .padding(.leading, 44).padding(.trailing, 12).padding(.top, -1).padding(.bottom, 8)
-                            .help(L("Open macOS Notification Settings to allow StayLid alerts.", "打开 macOS「系统设置 → 通知」以允许 StayLid 发送提醒。"))
-                            .accessibility(label: Text(L("Notifications off. Open macOS Notification Settings", "系统通知已关闭，点击打开 macOS 通知设置")))
                             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                         }.transition(Motion.drawerSlide)
                     }
@@ -3181,30 +3232,15 @@ struct SettingsPage: View {
                         .zIndex(1)
                         .help(L("By default, StayLid prevents system sleep while letting macOS turn off the display after idle. Turn this on to keep the display awake while the lid is open (paused when closed or using Turn Off Screen Now).", "默认情况下 StayLid 仅阻止整机休眠，闲置后屏幕仍按 macOS 设置自动熄灭且后台任务继续运行。开启后，开盖期间屏幕也不会自动熄灭（合盖或主动熄屏时自动暂停）。"))
                     if !s.keepDisplayAwakeWhileOpen {
-                        Button(action: { store.openLockScreenSettings() }) {
-                            HStack(spacing: 5) {
-                                Text(L("Adjust idle display timer", "调整系统闲置息屏时间"))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(Pal.secondary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                HStack(spacing: 2) {
-                                    Text(L("Lock Screen", "锁定屏幕"))
-                                        .font(.system(size: 11, weight: .medium))
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                }.foregroundColor(Pal.secondary)
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Pal.control.opacity(lockSettingsHover ? 1.0 : 0.65)))
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: lockSettingsHover)
-                        }
-                        .buttonStyle(Press(kind: .bare, hoverBind: $lockSettingsHover))
+                        SettingsCalloutLink(
+                            icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
+                            tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil,
+                            height: 24, radius: 6,
+                            helpText: L("Open macOS Lock Screen settings to change when the display turns off while idle.", "打开 macOS「系统设置 → 锁定屏幕」以调整闲置关闭显示器的等待时间。"),
+                            a11yLabel: L("Adjust idle display timer in macOS Lock Screen settings", "打开 macOS 锁定屏幕设置以调整闲置息屏时间"),
+                            action: { store.openLockScreenSettings() }
+                        )
                         .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8)
-                        .help(L("Open macOS Lock Screen settings to change when the display turns off while idle.", "打开 macOS「系统设置 → 锁定屏幕」以调整闲置关闭显示器的等待时间。"))
-                        .accessibility(label: Text(L("Adjust idle display timer in macOS Lock Screen settings", "打开 macOS 锁定屏幕设置以调整闲置息屏时间")))
                         .transition(Motion.drawerSlide)
                     }
                 }

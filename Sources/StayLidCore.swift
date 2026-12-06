@@ -76,15 +76,19 @@ struct DailySchedule: Equatable, Hashable {
         @inline(__always)
         func lookup(tz: TimeZone, refSec: Double, horizonDays: Int) -> Int64? {
             let id = tz.identifier
-            let date = Date(timeIntervalSinceReferenceDate: refSec)
-            let off = Int64(tz.secondsFromGMT(for: date))
+            // Synthetic TimeZone(secondsFromGMT:) instances all have "GMT*" identifiers and can share an
+            // identifier across different sub-minute offsets (e.g. +0s vs +20s); named IANA zones do not.
+            let isFixedGMT = id.hasPrefix("GMT")
+            let fixedOff: Int64 = isFixedGMT ? Int64(tz.secondsFromGMT(for: Date(timeIntervalSinceReferenceDate: refSec))) : 0
             lock.lock()
-            if tzID == id && offset == off && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
+            if tzID == id && (!isFixedGMT || offset == fixedOff) && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
+                let cached = offset
                 lock.unlock()
-                return off
+                return cached
             }
             lock.unlock()
 
+            let off = isFixedGMT ? fixedOff : Int64(tz.secondsFromGMT(for: Date(timeIntervalSinceReferenceDate: refSec)))
             let probeStart = Date(timeIntervalSinceReferenceDate: refSec - 172_800)
             guard Int64(tz.secondsFromGMT(for: probeStart)) == off else { return nil }
             let horizonSec = Double(horizonDays) * 86_400
@@ -347,7 +351,7 @@ struct StayLidState: Equatable, Hashable {
     @inline(__always) fileprivate mutating func clearTimer() { deadline = nil; timerTotalDuration = 0; timerRetryAt = nil; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil }
     @inline(__always) fileprivate mutating func clearOneShot() { autoOffOnLidOpen = false; lidClosedSeenWhileArmed = false; pendingAutoOffOnEnable = false }
     @inline(__always) fileprivate mutating func resetIntent<S: StayLidEffectSink>(_ notify: NotifyKind? = nil, sink: inout S) {
-        clearTimer(); clearOneShot(); pauseReason = nil; shouldRestoreOnLaunch = false; powerWatcherActive = schedule.isValid
+        clearTimer(); clearOneShot(); pauseReason = nil; shouldRestoreOnLaunch = false; powerWatcherActive = !terminating && schedule.isValid
         userHeld = false; scheduleHeldWindowID = nil; manualDimActive = false; pendingManualDimOnEnable = false
         if cliLeaseCount > 0 { cliLeaseCount = 0; sink.emit(.dropCliLeases) }
         sink.emit(.persistState); if let n = notify { sink.emit(.notify(n)) }
@@ -495,7 +499,7 @@ struct StayLidState: Equatable, Hashable {
         let pDur = pendingTimerDurationOnEnable, pDl = pendingTimerDeadlineOnEnable
         let hadCli = cliLeaseCount > 0
         let restorableUser = (userHeld || (!isOn && !isBusy && shouldRestoreOnLaunch)) && !autoOffOnLidOpen && !pendingAutoOffOnEnable
-        terminating = true; pendingRestore = nil; pendingDimAt = nil; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil
+        terminating = true; pendingRestore = nil; pendingDimAt = nil; dimFailures = 0; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil
         pendingAutoOffOnEnable = false; pendingManualDimOnEnable = false; manualDimActive = false; cliLeaseCount = 0; unownedEnableReason = nil
         scheduleHeldWindowID = nil
         timerRetryAt = nil; lidWatcherActive = false; powerWatcherActive = false
@@ -1002,7 +1006,7 @@ enum StayLidCore {
                     if s.lidClosed != true && !s.manualDimActive { sink.emit(.restoreBacklight(wakeDisplay: true)) }
                 }
             } else {
-                s.dimFailures += 1
+                if s.isOn && !s.terminating { s.dimFailures = min(StayLidState.maxDimFailures, s.dimFailures + 1) }
                 if s.manualDimActive { s.manualDimActive = false }
             }
             s.syncDisplayAssertion(sink: &sink)

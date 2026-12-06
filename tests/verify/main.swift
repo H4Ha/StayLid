@@ -3,8 +3,8 @@
 //  (Compiled directly with Sources/StayLidCore.swift)
 //
 //  1. Deterministic regression scenarios S1–S102 (virtual clock)
-//  2. Property-based tests covering all 41 historical & newly found bugs (B1–B41)
-//     and 51 invariants (I1–I51) across 25,000 randomized traces + 124,077 helper checks
+//  2. Property-based tests covering all 46 historical & newly found bugs (B1–B46)
+//     and 58 invariants (I1–I58) across 25,000 randomized traces + 126,577 helper checks
 //  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
 //     the reducer state:
 //     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
@@ -1220,6 +1220,26 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     // I51: displayAssertionHeld only exists while shouldHoldDisplayAssertion is true, and stale displayAssertionResult(true) releases immediately
     if after.displayAssertionHeld && !after.shouldHoldDisplayAssertion { return 51 }
     if case .displayAssertionResult(true) = event, !after.shouldHoldDisplayAssertion, !fx.has(EffectMask.releaseDisplayAssertion) { return 51 }
+    // I52: No contradictory effect pairs in a single reducer step
+    if (fx.has(EffectMask.setSleepOn) && fx.has(EffectMask.setSleepOff))
+        || (fx.has(EffectMask.acquireAssertion) && fx.has(EffectMask.releaseAssertion))
+        || (fx.has(EffectMask.acquireDisplayAssertion) && fx.has(EffectMask.releaseDisplayAssertion))
+        || (fx.has(EffectMask.dimBacklight) && (fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse))) { return 52 }
+    // I53: terminating state never retains active, busy, watcher, assertion, or pending timer/restore state
+    if after.terminating && (after.isOn || after.isBusy || after.idleAssertionHeld || after.displayAssertionHeld || after.powerWatcherActive || after.lidWatcherActive || after.pendingDimAt != nil || after.pendingRestore != nil || after.timerRetryAt != nil) { return 53 }
+    // I54: timerTotalDuration is never negative and is 0 whenever deadline is nil
+    if after.timerTotalDuration < 0 || (after.deadline == nil && after.timerTotalDuration != 0) { return 54 }
+    // I55: scheduleHeldWindowID is never held while terminating
+    if after.terminating && after.scheduleHeldWindowID != nil { return 55 }
+    // I56: dimFailures stays in 0...maxDimFailures and is 0 while off or terminating
+    if after.dimFailures < 0 || after.dimFailures > StayLidState.maxDimFailures || ((!after.isOn || after.terminating) && after.dimFailures > 0) { return 56 }
+    // I57: lastSession duration is never negative
+    if let ls = after.lastSession, ls.durationSeconds < 0 { return 57 }
+    // I58: while already terminating and remaining terminating, no wake/acquire/dim/sleep/lock effects are emitted
+    if before.terminating && after.terminating {
+        if fx.has(EffectMask.setSleepOn) || fx.has(EffectMask.acquireAssertion) || fx.has(EffectMask.acquireDisplayAssertion)
+            || fx.has(EffectMask.dimBacklight) || fx.has(EffectMask.sleepNow) || fx.has(EffectMask.lockScreen) { return 58 }
+    }
     return 0
 }
 
@@ -1927,6 +1947,100 @@ func runPropertyTests(traceCount: Int = 25_000) {
         }
         helperChecks += 1
     }
+    // B42: Synchronous open-lid watcher callback between enableCompleted(manualDim) and backlightDimResult(true) never cancels blackout or acquires display assertion
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.keepDisplayAwakeWhileOpen = rng.bool()
+        s.lidClosed = false
+        s.clamshellCausesSleep = rng.bool()
+        s.battery = BatteryReading(onBattery: false, percent: 100)
+        _ = StayLidCore.reduce(&s, event: .requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true), now: 5000)
+        let enFx = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 5001)
+        let openFx = StayLidCore.reduce(&s, event: .lidChanged(closed: false, clamshellCausesSleep: s.clamshellCausesSleep), now: 5001)
+        let dimFx = StayLidCore.reduce(&s, event: .backlightDimResult(ok: true), now: 5001)
+        guard enFx.contains(.dimBacklight) && !enFx.contains(.acquireDisplayAssertion)
+            && !openFx.contains(.acquireDisplayAssertion) && s.manualDimActive && s.backlightDimmed
+            && !s.displayAssertionHeld && !dimFx.contains(.restoreBacklight(wakeDisplay: true)) else {
+            propertyFailure = "B42 VIOLATED: synchronous open-lid callback during manual-dim enable canceled blackout or acquired display assertion"; return
+        }
+        helperChecks += 1
+    }
+    // B43: Safety-triggered disable never acquires display assertion while busy, and failed disable reacquires when still eligible
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.keepDisplayAwakeWhileOpen = true; s.lidClosed = false
+        s.thermalGuardEnabled = true; s.batteryThreshold = 20
+        let useThermal = rng.bool()
+        if useThermal {
+            s.thermal = .critical; s.battery = BatteryReading(onBattery: false, percent: 100)
+        } else {
+            s.thermal = .nominal; s.battery = BatteryReading(onBattery: true, percent: 10)
+        }
+        let syncFx = StayLidCore.reduce(&s, event: .systemSync(sleepDisabled: true, ruleAvailable: true), now: 5000)
+        guard s.isBusy && !syncFx.contains(.acquireDisplayAssertion) && !s.displayAssertionHeld else {
+            propertyFailure = "B43a VIOLATED: safety-triggered disable acquired display assertion while busy"; return
+        }
+        // Recover safety condition before failed disable completes -> eligible session must reacquire display assertion
+        s.thermal = .nominal; s.battery = BatteryReading(onBattery: false, percent: 100)
+        let failFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5001)
+        guard !s.isBusy && s.isOn && failFx.contains(.acquireDisplayAssertion) else {
+            propertyFailure = "B43b VIOLATED: failed disable did not reacquire display assertion for eligible session"; return
+        }
+        helperChecks += 1
+    }
+    // B44: doExit releases display assertion strictly before syncDisableSleepOnExit, and wake emits at most one acquireDisplayAssertion
+    for _ in 0..<500 {
+        let interactive = rng.bool()
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.keepDisplayAwakeWhileOpen = true; s.displayAssertionHeld = true; s.lidClosed = false
+        s.battery = BatteryReading(onBattery: false, percent: 100)
+        let exitFx = StayLidCore.reduce(&s, event: .exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: true), now: 5000)
+        let relIdx = exitFx.firstIndex(of: .releaseDisplayAssertion) ?? 999
+        let syncIdx = exitFx.firstIndex(of: .syncDisableSleepOnExit(interactive: interactive)) ?? -1
+        guard relIdx < syncIdx else {
+            propertyFailure = "B44a VIOLATED: doExit did not release display assertion before syncDisableSleepOnExit"; return
+        }
+        var sWake = StayLidState()
+        sWake.isOn = true; sWake.userHeld = true; sWake.keepDisplayAwakeWhileOpen = true; sWake.lidClosed = false
+        let ac = BatteryReading(onBattery: false, percent: 100); sWake.battery = ac
+        let wakeFx = StayLidCore.reduce(&sWake, event: .wake(sleepDisabled: true, battery: ac, thermal: .nominal, lidClosed: false, ruleAvailable: true), now: 5010)
+        guard wakeFx.filter({ $0 == .acquireDisplayAssertion }).count == 1 else {
+            propertyFailure = "B44b VIOLATED: wake emitted duplicate or missing acquireDisplayAssertion"; return
+        }
+        helperChecks += 1
+    }
+    // B45 (I53): Interactive exitCleanup while already terminating with a valid DailySchedule never restarts powerWatcherActive
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.powerWatcherActive = true
+        s.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: rng.bool())
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .powerOffRequested(beforeCleanupSleepDisabled: rng.bool()), now: 5000, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .exitCleanup(interactive: true, beforeCleanupSleepDisabled: rng.bool()), now: 5001, sink: &fx)
+        guard s.terminating && !s.powerWatcherActive && !s.lidWatcherActive else {
+            propertyFailure = "B45 VIOLATED: exitCleanup while terminating restarted powerWatcherActive"; return
+        }
+        helperChecks += 1
+    }
+    // B46 (I56): doExit resets dimFailures to 0, and backlightDimResult(false) while off or terminating never increments dimFailures
+    for _ in 0..<500 {
+        var s = StayLidState()
+        s.isOn = true; s.userHeld = true; s.dimFailures = 1 + rng.int(StayLidState.maxDimFailures)
+        var fx = EffectMask()
+        if rng.bool() {
+            StayLidCore.reduceInto(&s, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5000, sink: &fx)
+        } else {
+            StayLidCore.reduceInto(&s, event: .exitCleanup(interactive: rng.bool(), beforeCleanupSleepDisabled: true), now: 5000, sink: &fx)
+        }
+        guard s.dimFailures == 0 else {
+            propertyFailure = "B46a VIOLATED: doExit failed to reset dimFailures"; return
+        }
+        StayLidCore.reduceInto(&s, event: .backlightDimResult(ok: false), now: 5001, sink: &fx)
+        guard s.dimFailures == 0 else {
+            propertyFailure = "B46b VIOLATED: late backlightDimResult(false) while terminating incremented dimFailures"; return
+        }
+        helperChecks += 1
+    }
 }
 
 // MARK: - Part 3: Multi-Core Bit-Packed BFS Model Check (Canonical Abstraction)
@@ -2151,6 +2265,27 @@ final class BFSShardWorkerBox {
     var shards: [ContiguousArray<UInt64>]
     init(shardCount: Int, cap: Int) {
         shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a }
+    }
+}
+
+func mergeBFSShards(
+    shardTables: ShardPtrBox, workerBoxes: [BFSShardWorkerBox], nextShards: [BFSShardWorkerBox],
+    activeWorkers: Int, shardCount: Int, frontier: inout ContiguousArray<UInt64>,
+    allStates: inout ContiguousArray<UInt64>, collectAll: Bool
+) {
+    DispatchQueue.concurrentPerform(iterations: shardCount) { sh in
+        let outBox = nextShards[sh]
+        var out = ContiguousArray<UInt64>(); swap(&out, &outBox.shards[0]); out.removeAll(keepingCapacity: true)
+        for w in 0..<activeWorkers {
+            for nk in workerBoxes[w].shards[sh] { if shardTables.ptr[sh].insert(nk) { out.append(nk) } }
+        }
+        swap(&out, &outBox.shards[0])
+    }
+    frontier.removeAll(keepingCapacity: true)
+    for sh in 0..<shardCount {
+        let chunk = nextShards[sh].shards[0]
+        frontier.append(contentsOf: chunk)
+        if collectAll { allStates.append(contentsOf: chunk) }
     }
 }
 
@@ -2433,23 +2568,7 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
         }
         if res.counterexample != nil { break }
 
-        // Parallel shard deduplication across all 8 shards!
-        DispatchQueue.concurrentPerform(iterations: shardCount) { sh in
-            let outBox = nextShards[sh]
-            var out = ContiguousArray<UInt64>(); swap(&out, &outBox.shards[0]); out.removeAll(keepingCapacity: true)
-            for w in 0..<activeWorkers {
-                for nk in workerBoxes[w].shards[sh] {
-                    if shardTables.ptr[sh].insert(nk) { out.append(nk) }
-                }
-            }
-            swap(&out, &outBox.shards[0])
-        }
-        frontier.removeAll(keepingCapacity: true)
-        for sh in 0..<shardCount {
-            let chunk = nextShards[sh].shards[0]
-            frontier.append(contentsOf: chunk)
-            if verifyMultiStepLiveness { allStates.append(contentsOf: chunk) }
-        }
+        mergeBFSShards(shardTables: shardTables, workerBoxes: workerBoxes, nextShards: nextShards, activeWorkers: activeWorkers, shardCount: shardCount, frontier: &frontier, allStates: &allStates, collectAll: verifyMultiStepLiveness)
     }
 
     res.completed = frontier.isEmpty && res.counterexample == nil
@@ -2750,19 +2869,7 @@ func runV120FormalVerifier(maxStates: Int = 1_500_000) -> FormalResult {
             if res.counterexample == nil, let ce = wBoxes[w].ce { res.counterexample = ce }
         }
         if res.counterexample != nil { break }
-        DispatchQueue.concurrentPerform(iterations: shardCount) { sh in
-            let outBox = nextShards[sh]
-            var out = ContiguousArray<UInt64>(); swap(&out, &outBox.shards[0]); out.removeAll(keepingCapacity: true)
-            for w in 0..<activeW {
-                for nk in wBoxes[w].shards[sh] { if shardTables.ptr[sh].insert(nk) { out.append(nk) } }
-            }
-            swap(&out, &outBox.shards[0])
-        }
-        frontier.removeAll(keepingCapacity: true)
-        for sh in 0..<shardCount {
-            let ch = nextShards[sh].shards[0]
-            frontier.append(contentsOf: ch); allStates.append(contentsOf: ch)
-        }
+        mergeBFSShards(shardTables: shardTables, workerBoxes: wBoxes, nextShards: nextShards, activeWorkers: activeW, shardCount: shardCount, frontier: &frontier, allStates: &allStates, collectAll: true)
     }
     res.completed = frontier.isEmpty && res.counterexample == nil
     res.bfsElapsed = CFAbsoluteTimeGetCurrent() - t0
@@ -2822,7 +2929,7 @@ let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 print("=== StayLid v1.2.3 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S102): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B41, I1–I51): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B46, I1–I58): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,

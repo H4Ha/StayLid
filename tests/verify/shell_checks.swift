@@ -576,6 +576,73 @@ enum ShellChecks {
             sCheck("PanelUI nav/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && resetOK && mapOK)
         }
 
+        // 18. Property tests for v1.2.3 (CLIProtocol.readLine MSG_PEEK/Pipe fuzz & HeroModel truthfulness)
+        do {
+            // 36: CLIProtocol.readLine MSG_PEEK socket streaming/pipelining/boundary/UTF-8 & Pipe ENOTSOCK fallback
+            var rlOK = true
+            var sv: [Int32] = [-1, -1]
+            if socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 {
+                defer { close(sv[0]); close(sv[1]) }
+                _ = CLIProtocol.configureSocket(sv[0]); _ = CLIProtocol.configureSocket(sv[1])
+                // Pipelined multi-line burst in a single write (verifies zero over-read past '\n' and CRLF stripping)
+                let burst = Array("LINE1\nLINE2\r\nOK status=active battery=100%\n".utf8)
+                _ = burst.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, burst.count) }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "LINE1" { rlOK = false }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "LINE2" { rlOK = false }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != "OK status=active battery=100%" { rlOK = false }
+                // Exact maxBytes boundary (512 bytes passes; 513 bytes fails closed)
+                let exact512 = String(repeating: "a", count: 512)
+                let raw512 = Array((exact512 + "\n").utf8)
+                _ = raw512.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, raw512.count) }
+                if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != exact512 { rlOK = false }
+                // Invalid UTF-8, embedded CR, empty line, and >maxBytes must all return nil
+                for bad: [UInt8] in [[10], [13, 10], Array("a\rb\n".utf8), [0xFF, 0xFE, 10], Array((String(repeating: "x", count: 65) + "\n").utf8)] {
+                    var bsv: [Int32] = [-1, -1]
+                    if socketpair(AF_UNIX, SOCK_STREAM, 0, &bsv) == 0 {
+                        _ = CLIProtocol.configureSocket(bsv[1])
+                        _ = bad.withUnsafeBytes { Darwin.write(bsv[0], $0.baseAddress!, bad.count) }
+                        if CLIProtocol.readLine(fd: bsv[1], maxBytes: 64, timeoutMs: 200) != nil { rlOK = false }
+                        close(bsv[0]); close(bsv[1])
+                    } else { rlOK = false }
+                }
+            } else { rlOK = false }
+            // Pipe fallback (ENOTSOCK on recv MSG_PEEK falls back cleanly to 1-byte read)
+            let p = Pipe()
+            let pipeMsg = Array("OK\nSECOND\r\n".utf8)
+            _ = pipeMsg.withUnsafeBytes { Darwin.write(p.fileHandleForWriting.fileDescriptor, $0.baseAddress!, pipeMsg.count) }
+            if CLIProtocol.readLine(fd: p.fileHandleForReading.fileDescriptor, maxBytes: 64, timeoutMs: 500) != "OK" { rlOK = false }
+            if CLIProtocol.readLine(fd: p.fileHandleForReading.fileDescriptor, maxBytes: 64, timeoutMs: 500) != "SECOND" { rlOK = false }
+            try? p.fileHandleForWriting.close(); try? p.fileHandleForReading.close()
+            sCheck("CLIProtocol.readLine MSG_PEEK & Pipe fallback handle pipelining, exact maxBytes, CRLF, and reject bad UTF-8/CR", rlOK)
+
+            // 37: HeroModel truthfulness — never reports display idle sleep prevented unless displayAssertionHeld is true
+            var heroOK = true
+            AppLanguage.current = .en
+            for keepOpt in [false, true] {
+                for held in [false, true] {
+                    for lid: Bool? in [nil, false, true] {
+                        for bw in [false, true] {
+                            var s = StayLidState()
+                            s.isOn = true; s.userHeld = true; s.lidClosed = lid
+                            s.keepDisplayAwakeWhileOpen = keepOpt; s.displayAssertionHeld = held
+                            let m = HeroModel(state: s, visual: .on, backlightWarning: bw)
+                            let saysPrevented = m.subtitle == "Display idle sleep prevented"
+                            let expectedPrevented = !bw && lid == false && held
+                            if saysPrevented != expectedPrevented { heroOK = false }
+                        }
+                    }
+                }
+            }
+            AppLanguage.current = .zh
+            var sZh = StayLidState()
+            sZh.isOn = true; sZh.userHeld = true; sZh.lidClosed = false; sZh.keepDisplayAwakeWhileOpen = true; sZh.displayAssertionHeld = true
+            if HeroModel(state: sZh, visual: .on, backlightWarning: false).subtitle != "已阻止屏幕闲置息屏" { heroOK = false }
+            sZh.displayAssertionHeld = false
+            if HeroModel(state: sZh, visual: .on, backlightWarning: false).subtitle != "合盖后自动熄屏" { heroOK = false }
+            AppLanguage.current = .system
+            sCheck("HeroModel reports display idle sleep prevention iff displayAssertionHeld is actually held (EN & ZH)", heroOK)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }
