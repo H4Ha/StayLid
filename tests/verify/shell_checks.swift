@@ -610,18 +610,21 @@ enum ShellChecks {
                 let split255 = String(repeating: "b", count: 255)
                 if !writeAll(sv[0], Array((split255 + "\r\n").utf8)) { rlOK = false }
                 if CLIProtocol.readLine(fd: sv[1], maxBytes: 512, timeoutMs: 500) != split255 { rlOK = false }
-                // Invalid UTF-8, embedded CR, empty line, 512+CRLF (>maxBytes), and >maxBytes must all return nil
+                // Invalid UTF-8, embedded CR, empty line, 64+CRLF (>64), >64, and 512+CRLF (>512, spanning two 256-byte chunks) must all return nil
                 let badLines: [[UInt8]] = [
                     [10], [13, 10], Array("a\rb\n".utf8), [0xFF, 0xFE, 10],
                     Array((String(repeating: "x", count: 65) + "\n").utf8),
                     Array((String(repeating: "y", count: 64) + "\r\n").utf8)
                 ]
-                for bad in badLines {
+                let badCases = badLines.map { (bytes: $0, limit: 64) } + [
+                    (bytes: Array((exact512 + "\r\n").utf8), limit: 512)
+                ]
+                for (bad, limit) in badCases {
                     var bsv: [Int32] = [-1, -1]
                     if socketpair(AF_UNIX, SOCK_STREAM, 0, &bsv) == 0 {
                         _ = CLIProtocol.configureSocket(bsv[1])
                         if !writeAll(bsv[0], bad) { rlOK = false }
-                        if CLIProtocol.readLine(fd: bsv[1], maxBytes: 64, timeoutMs: 200) != nil { rlOK = false }
+                        if CLIProtocol.readLine(fd: bsv[1], maxBytes: limit, timeoutMs: 200) != nil { rlOK = false }
                         close(bsv[0]); close(bsv[1])
                     } else { rlOK = false }
                 }
