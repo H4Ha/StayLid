@@ -1375,16 +1375,20 @@ func runPropertyTests(traceCount: Int = 25_000) {
         guard !fx.has(EffectMask.setSleepOn) else { propertyFailure = "B26 VIOLATED: enabled with unreadable battery"; return }
         helperChecks += 1
     }
-    // B27: Failed disable when last owner already left adopts userHeld instead of orphan active (I39)
+    // B27: Failed non-user disable adopts userHeld without persisting across reboot (even if thermal/battery shutdown follows)
     for _ in 0..<2_000 {
         var s = StayLidState()
         s.isOn = true; s.cliLeaseCount = 1; s.battery = BatteryReading(onBattery: true, percent: 15)
+        s.thermalGuardEnabled = true; s.thermalArmed = true
         s.op = .disabling(reason: rng.bool() ? .battery : .thermal, thresholdAtStart: 20)
         var fx = EffectMask()
         StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5000, sink: &fx)
         StayLidCore.reduceInto(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5001, sink: &fx)
-        guard s.isOn && s.wantsAwake && !s.shouldRestoreOnLaunch else { propertyFailure = "B27 VIOLATED: orphan active or persisted non-user session after failed disable"; return }
-        helperChecks += 1
+        guard s.isOn && s.wantsAwake && !s.shouldRestoreOnLaunch else { propertyFailure = "B27a VIOLATED: orphan active or persisted non-user session after failed disable"; return }
+        StayLidCore.reduceInto(&s, event: .thermalChanged(.critical, ruleAvailable: true), now: 5002, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5003, sink: &fx)
+        guard !s.shouldRestoreOnLaunch && s.pauseReason == nil else { propertyFailure = "B27b VIOLATED: failed CLI disable created reboot restore intent on thermal shutdown"; return }
+        helperChecks += 2
     }
     // B28: Failed restore retry drops cleanly when last owner already left (no zombie pendingRestore, I40)
     for _ in 0..<2_000 {
@@ -1423,16 +1427,15 @@ func runPropertyTests(traceCount: Int = 25_000) {
         s.battery = BatteryReading(onBattery: true, percent: 90)
         StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx)
         guard s.powerWatcherActive && !s.isOn && !s.isBusy else { propertyFailure = "B30b VIOLATED: grace elapsed broke powerWatcher or resurrected stale schedule"; return }
-        // Eligible schedule re-evaluation after canceled shutdown on AC must resume schedule protection
+        // Eligible schedule re-evaluation inside powerOffGraceElapsed after canceled shutdown on AC must resume schedule protection
         var s2 = StayLidState()
         s2.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
         s2.currentScheduleWindowID = 88; s2.scheduleHeldWindowID = 88; s2.isOn = true
         s2.battery = BatteryReading(onBattery: false, percent: 90)
         var fx2 = EffectMask()
         StayLidCore.reduceInto(&s2, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5000, sink: &fx2)
-        StayLidCore.reduceInto(&s2, event: .powerOffGraceElapsed(token: s2.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx2)
-        StayLidCore.reduceInto(&s2, event: .scheduleTick(windowID: 88), now: 5025, sink: &fx2)
-        guard !s2.terminating && s2.isEnabling && s2.scheduleHeldWindowID == 88 else { propertyFailure = "B30c VIOLATED: eligible schedule failed to re-arm after canceled shutdown"; return }
+        StayLidCore.reduceInto(&s2, event: .powerOffGraceElapsed(token: s2.powerOffToken, sleepDisabled: false, ruleAvailable: true, scheduleWindowID: 88), now: 5025, sink: &fx2)
+        guard !s2.terminating && s2.isEnabling && s2.scheduleHeldWindowID == 88 else { propertyFailure = "B30c VIOLATED: eligible schedule failed to re-arm inside powerOffGraceElapsed"; return }
         helperChecks += 1
     }
     // B31: Differential oracle — DailySchedule O(1) fast path matches Calendar.nextDate reference across 5 timezones & DST transitions
@@ -1531,8 +1534,9 @@ func runPropertyTests(traceCount: Int = 25_000) {
         propertyFailure = "B33 non-finite formatRemaining mismatch"; return
     }
     helperChecks += 4
-    // B34: In-flight timed enable canceled (cancelTimer / one-shot lid-open) or non-restorable exit never resurrects stale deadline
+    // B34: In-flight timed enable canceled (success & failure branches) and non-restorable exit / grace recovery never leak deadline or userHeld
     for _ in 0..<2_000 {
+        let ok = rng.bool()
         var s = StayLidState()
         s.lidClosed = true; s.battery = BatteryReading(onBattery: false, percent: 100)
         var fx = EffectMask()
@@ -1540,21 +1544,34 @@ func runPropertyTests(traceCount: Int = 25_000) {
         if rng.bool() {
             StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: 5001, sink: &fx)
             StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 5001, sink: &fx)
-            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: true), now: 5002, sink: &fx)
-            guard s.isOn && !s.userHeld && s.deadline == nil else { propertyFailure = "B34a VIOLATED: one-shot lid-open during in-flight timed enable leaked deadline"; return }
+            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: ok), now: 5002, sink: &fx)
+            guard !s.userHeld && s.deadline == nil && (ok ? s.isOn : !s.isOn) else { propertyFailure = "B34a VIOLATED (ok=\(ok)): one-shot lid-open during in-flight timed enable leaked deadline"; return }
         } else {
             StayLidCore.reduceInto(&s, event: .cancelTimer, now: 5001, sink: &fx)
-            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: true), now: 5002, sink: &fx)
-            guard s.isOn && s.deadline == nil else { propertyFailure = "B34b VIOLATED: cancelTimer during in-flight timed enable resurrected deadline"; return }
+            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: ok), now: 5002, sink: &fx)
+            guard s.deadline == nil && (ok ? s.isOn : !s.isOn) else { propertyFailure = "B34b VIOLATED (ok=\(ok)): cancelTimer during in-flight timed enable resurrected deadline"; return }
         }
+        // B34c: doExit cleanup asserted directly (before powerOffGraceElapsed)
         var s2 = StayLidState()
         s2.isOn = false; s2.userHeld = true; s2.shouldRestoreOnLaunch = false; s2.deadline = 5100
         s2.op = .enabling(safetyConsent: false, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
         var fx2 = EffectMask()
         StayLidCore.reduceInto(&s2, event: .powerOffRequested(beforeCleanupSleepDisabled: false), now: 5000, sink: &fx2)
-        StayLidCore.reduceInto(&s2, event: .powerOffGraceElapsed(token: s2.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx2)
-        guard !s2.terminating && !s2.isOn && !s2.userHeld && s2.deadline == nil else { propertyFailure = "B34c VIOLATED: non-restorable exit + canceled shutdown leaked deadline/userHeld"; return }
-        helperChecks += 2
+        guard s2.terminating && !s2.userHeld && s2.deadline == nil else { propertyFailure = "B34c VIOLATED: doExit on non-restorable path leaked deadline/userHeld"; return }
+        // B34d: powerOffGraceElapsed cleanup asserted independently
+        var s3 = StayLidState()
+        s3.terminating = true; s3.powerOffToken = 1; s3.userHeld = true; s3.shouldRestoreOnLaunch = false; s3.deadline = 5100
+        var fx3 = EffectMask()
+        StayLidCore.reduceInto(&s3, event: .powerOffGraceElapsed(token: 1, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx3)
+        guard !s3.terminating && !s3.isOn && !s3.userHeld && s3.deadline == nil else { propertyFailure = "B34d VIOLATED: powerOffGraceElapsed leaked deadline/userHeld"; return }
+        // B34e: failed manual enable while shouldRestoreOnLaunch preserves userHeld so CLI cannot inherit user deadline
+        var s4 = StayLidState()
+        s4.shouldRestoreOnLaunch = true; s4.userHeld = true; s4.deadline = 5600
+        s4.op = .enabling(safetyConsent: false, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
+        var fx4 = EffectMask()
+        StayLidCore.reduceInto(&s4, event: .enableCompleted(ok: false), now: 5000, sink: &fx4)
+        guard s4.userHeld && s4.shouldRestoreOnLaunch && s4.deadline == 5600 else { propertyFailure = "B34e VIOLATED: failed manual enable cleared userHeld while shouldRestoreOnLaunch stayed true"; return }
+        helperChecks += 4
     }
 }
 
@@ -2357,7 +2374,10 @@ func runV120FormalVerifier(maxStates: Int = 1_500_000) -> FormalResult {
                     if !step(.wake(sleepDisabled: false, battery: batOk, thermal: .nominal, lidClosed: state.lidClosed, ruleAvailable: true, scheduleWindowID: .some(1))) { break }
                     if !step(.wake(sleepDisabled: true, battery: batAC, thermal: .nominal, lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil))) { break }
                     if !step(.powerOffRequested(beforeCleanupSleepDisabled: state.isOn)) { break }
-                    if state.terminating { if !step(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: true), origin + 25) { break } }
+                    if state.terminating {
+                        if !step(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: true, scheduleWindowID: nil), origin + 25) { break }
+                        if state.schedule.enabled { if !step(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: true, scheduleWindowID: 1), origin + 25) { break } }
+                    }
                     if case .enabling = state.op {
                         if !step(.enableCompleted(ok: true)) { break }
                         if !step(.enableCompleted(ok: false)) { break }

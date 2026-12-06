@@ -1361,9 +1361,7 @@ final class AppStore: NSObject, ObservableObject {
         case .schedulePowerOffGrace(let token):
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                 guard let self else { return }
-                let wasTerminating = self.state.terminating
-                self.dispatch(.powerOffGraceElapsed(token: token, sleepDisabled: Power.sleepDisabledReading, ruleAvailable: Privileged.anyRuleAvailable))
-                if wasTerminating && !self.state.terminating { self.evaluateScheduleNow() }
+                self.dispatch(.powerOffGraceElapsed(token: token, sleepDisabled: Power.sleepDisabledReading, ruleAvailable: Privileged.anyRuleAvailable, scheduleWindowID: self.state.schedule.activeWindowID(at: Date())))
             }
         case .lockScreen: ScreenLocker.lockNow()
         case .dropCliLeases: cliLeaseLabels = []; cliServer.dropAllLeases()

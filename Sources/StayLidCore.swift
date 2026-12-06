@@ -352,7 +352,7 @@ struct StayLidState: Equatable, Hashable {
         sink.emit(.persistState); if let n = notify { sink.emit(.notify(n)) }
     }
     @inline(__always) fileprivate mutating func holdPause<S: StayLidEffectSink>(_ reason: PauseReason, notify: Bool, sink: inout S) {
-        pauseReason = reason; shouldRestoreOnLaunch = userHeld && !autoOffOnLidOpen; powerWatcherActive = true; sink.emit(.persistState)
+        pauseReason = reason; shouldRestoreOnLaunch = shouldRestoreOnLaunch && userHeld && !autoOffOnLidOpen; powerWatcherActive = true; sink.emit(.persistState)
         if notify { sink.emit(.notify(reason == .battery ? .lowBatteryPaused(percent: battery?.percent, acOnly: isAcOnly) : .thermalPaused)) }
     }
     @inline(__always) fileprivate mutating func releaseLastOwner<S: StayLidEffectSink>(reason: OffReason, sink: inout S) {
@@ -494,7 +494,7 @@ struct StayLidState: Equatable, Hashable {
             if !restorableUser {
                 shouldRestoreOnLaunch = false; pauseReason = nil; clearTimer(); clearOneShot()
             } else if case .disabling(let reason, _) = op {
-                if (reason == .battery || reason == .thermal) && !timerExpired(at: now) { pauseReason = reason == .battery ? .battery : .thermal; shouldRestoreOnLaunch = true }
+                if shouldRestoreOnLaunch && (reason == .battery || reason == .thermal) && !timerExpired(at: now) { pauseReason = reason == .battery ? .battery : .thermal; shouldRestoreOnLaunch = true }
                 else { shouldRestoreOnLaunch = false; pauseReason = nil; clearTimer() }
             } else if isOn && beforeCleanup == false { shouldRestoreOnLaunch = false; pauseReason = nil; clearTimer() }
             else if case .enabling = op, !isOn, beforeCleanup == true {
@@ -526,7 +526,7 @@ enum StayLidEvent: Equatable {
     case batteryChanged(BatteryReading?, ruleAvailable: Bool), systemSync(sleepDisabled: Bool?, ruleAvailable: Bool)
     case timerTick, restoreRetryFired(ruleAvailable: Bool), enableCompleted(ok: Bool), disableCompleted(ok: Bool, sleepConfirmedEnabled: Bool)
     case wake(sleepDisabled: Bool?, battery: BatteryReading?, thermal: ThermalLevel = .nominal, lidClosed: Bool?, ruleAvailable: Bool, scheduleWindowID: Int?? = nil), displayWake(lidClosed: Bool?)
-    case powerOffRequested(beforeCleanupSleepDisabled: Bool?), powerOffGraceElapsed(token: Int, sleepDisabled: Bool?, ruleAvailable: Bool)
+    case powerOffRequested(beforeCleanupSleepDisabled: Bool?), powerOffGraceElapsed(token: Int, sleepDisabled: Bool?, ruleAvailable: Bool, scheduleWindowID: Int? = nil)
     case exitCleanup(interactive: Bool, beforeCleanupSleepDisabled: Bool?), uninstallCommit(sleepConfirmedEnabled: Bool, ruleRemoved: Bool)
 }
 
@@ -757,7 +757,7 @@ enum StayLidCore {
                 s.pauseReason = nil; s.shouldRestoreOnLaunch = true; s.userHeld = true; s.sessionStartedAt = now; sink.emit(.persistState)
                 s.startProtection(consent: false, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
             } else if s.shouldRestoreOnLaunch || s.pauseReason != nil {
-                s.userHeld = true; if dimmed { s.lidWatcherActive = true }
+                s.userHeld = true; if s.pauseReason != nil { s.shouldRestoreOnLaunch = true }; if dimmed { s.lidWatcherActive = true }
                 s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, now: now, sink: &sink)
             } else {
                 s.clearTimer(); s.powerWatcherActive = s.schedule.isValid; if dimmed { s.lidWatcherActive = true }; sink.emit(.persistState)
@@ -1042,12 +1042,13 @@ enum StayLidCore {
             s.observeOneShotLid(lid, sink: &sink)
             if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }
         case .powerOffRequested(let before): s.doExit(interactive: false, beforeCleanup: before, now: now, sink: &sink); s.powerOffToken += 1; sink.emit(.schedulePowerOffGrace(token: s.powerOffToken))
-        case .powerOffGraceElapsed(let tok, let on, let rule):
+        case .powerOffGraceElapsed(let tok, let on, let rule, let scheduleWindowID):
             s.ruleAvailable = rule; guard tok == s.powerOffToken, s.terminating, !s.userQuit else { return }
             s.terminating = false; s.op = nil; if s.backlightDimmed { s.lidWatcherActive = true }; if s.schedule.isValid { s.powerWatcherActive = true }
             if on == true { reduceInto(&s, event: .systemSync(sleepDisabled: true, ruleAvailable: rule), now: now, sink: &sink) }
             else if s.shouldRestoreOnLaunch || s.pauseReason != nil { s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, notifyIfHeld: s.pauseReason == nil, now: now, sink: &sink) }
             else { s.userHeld = false; s.clearTimer(); s.clearOneShot(); sink.emit(.persistState) }
+            if s.schedule.isValid { s.evaluateSchedule(windowID: scheduleWindowID, now: now, sink: &sink) }
         case .exitCleanup(let interactive, let before): s.doExit(interactive: interactive, beforeCleanup: before, now: now, sink: &sink)
         case .uninstallCommit(let confirmed, let removed):
             guard confirmed && removed else { sink.emit(.alert(.uninstallFailedSleep)); return }
