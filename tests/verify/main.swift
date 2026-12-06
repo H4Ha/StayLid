@@ -108,7 +108,7 @@ func check(_ name: String, _ ok: Bool) {
     if ok { passCount += 1 } else { failMessages.append(name) }
 }
 
-// MARK: - Part 1: Deterministic Regression Scenarios (S1–S84)
+// MARK: - Part 1: Deterministic Regression Scenarios (S1–S101)
 
 let tStart = CFAbsoluteTimeGetCurrent()
 
@@ -807,11 +807,21 @@ func runRegressionScenarios() {
             let fx2 = StayLidCore.reduce(&s2, event: .enableCompleted(ok: true), now: 12)
             let cancelsAfterEnable = fx2.contains(.setSleepDisabled(false))
             _ = StayLidCore.reduce(&s2, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 13)
-            check("S95 Until-Open ends when lid opens while paused or enabling and never auto-resumes",
-                  pausedOneShot && clearedOnOpen && staysOffAfterPlug && cancelsAfterEnable && !s2.isOn && s2.lastSession?.reason == .lidOpened)
+
+            // Paused one-shot waking with sleepDisabled=true and lid open must release the adopted awake state
+            var h3 = Harness()
+            h3.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 50), ruleAvailable: true))
+            h3.send(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true))
+            h3.send(.lidChanged(closed: true, clamshellCausesSleep: true, openToClosed: true))
+            h3.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+            h3.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: false, percent: 80), lidClosed: false, ruleAvailable: true))
+            let wakeReleasedOneShot = !h3.s.isOn && !h3.s.userHeld && !h3.s.shouldRestoreOnLaunch && h3.s.lastSession?.reason == .lidOpened
+
+            check("S95 Until-Open ends when lid opens while paused, enabling, or waking with sleepDisabled=true",
+                  pausedOneShot && clearedOnOpen && staysOffAfterPlug && cancelsAfterEnable && !s2.isOn && s2.lastSession?.reason == .lidOpened && wakeReleasedOneShot)
         }
 
-        // S96: Timer expiring during safety pause clears user hold without revoking CLI lease or schedule hold
+        // S96: Timer expiring during safety pause or silent lease enable drops user hold without revoking CLI lease
         do {
             var h = Harness()
             h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
@@ -823,8 +833,28 @@ func runRegressionScenarios() {
             let keptLease = h.s.isPaused && !h.s.userHeld && h.s.deadline == nil && h.s.cliLeaseCount == 1
             h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
             let resumedForLease = h.s.isOn && !h.s.userHeld && h.s.cliLeaseCount == 1
-            check("S96 timer expiring during pause drops user hold without revoking active CLI leases",
-                  pausedBoth && keptLease && resumedForLease)
+
+            // Failed safety resume -> lease starts enable before expiry -> completes after expiry -> lease release turns off
+            var s2 = StayLidState()
+            s2.battery = BatteryReading(onBattery: false, percent: 80)
+            _ = StayLidCore.reduce(&s2, event: .requestEnable(safetyConsent: false, timerDuration: 60), now: 100)
+            _ = StayLidCore.reduce(&s2, event: .enableCompleted(ok: true), now: 100)
+            _ = StayLidCore.reduce(&s2, event: .batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true), now: 110)
+            _ = StayLidCore.reduce(&s2, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 111)
+            // Battery recovers -> attemptRestore(1) fails -> pendingRestore scheduled
+            _ = StayLidCore.reduce(&s2, event: .batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true), now: 120)
+            _ = StayLidCore.reduce(&s2, event: .enableCompleted(ok: false), now: 121)
+            // CLI lease arrives before timer expiry (t=155 < 160), starts silent attempt=0 enable
+            _ = StayLidCore.reduce(&s2, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 155)
+            // Enable completes AFTER timer expiry (t=165 >= 160) -> must expire userHold & keep lease only
+            _ = StayLidCore.reduce(&s2, event: .enableCompleted(ok: true), now: 165)
+            let droppedUserOnSilentExpiry = s2.isOn && !s2.userHeld && !s2.shouldRestoreOnLaunch && s2.deadline == nil && s2.cliLeaseCount == 1
+            _ = StayLidCore.reduce(&s2, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 170)
+            _ = StayLidCore.reduce(&s2, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 171)
+            let offAfterLeaseRelease = !s2.isOn && !s2.userHeld && !s2.shouldRestoreOnLaunch
+
+            check("S96 timer expiring during pause or silent lease enable drops user hold without revoking CLI leases",
+                  pausedBoth && keptLease && resumedForLease && droppedUserOnSilentExpiry && offAfterLeaseRelease)
         }
 
         // S97: Schedule identity and boundaries across year-end and spring/fall DST
@@ -862,8 +892,16 @@ func runRegressionScenarios() {
             h2.log = []
             h2.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 82), lidClosed: false, ruleAvailable: true))
             let firesOnWakeUnplug = h2.s.isOn && h2.log.contains(where: { $0.contains("unplugReminder") })
-            check("S98 unplug reminder yields to AC-only schedule disable and catches unplug during sleep",
-                  noReminderOnAcSchedOff && firesOnWakeUnplug)
+
+            var h3 = Harness()
+            h3.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 85), ruleAvailable: true))
+            h3.send(.setSchedule(acSched, windowID: 1))
+            h3.log = []
+            h3.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 84), lidClosed: false, ruleAvailable: true))
+            let noReminderOnWakeAcSchedOff = !h3.s.isOn && !h3.log.contains(where: { $0.contains("unplugReminder") })
+
+            check("S98 unplug reminder yields to AC-only schedule disable (battery & wake) and catches unplug during sleep",
+                  noReminderOnAcSchedOff && firesOnWakeUnplug && noReminderOnWakeAcSchedOff)
         }
 
         // S99: Failed scheduled enable and external pmset 0 suppress schedule fight; claimManualHold claims CLI session
@@ -908,10 +946,29 @@ func runRegressionScenarios() {
             check("S100 immediate safety recovery records last session and sanitizeLeaseLabel bounds UTF-8 bytes",
                   recordedBeforeRecovery && utf8Bounded)
         }
+
+        // S101: Refused CLI lease while safety-blocked (AC-Only or unreadable battery) posts no false pause notification and clears cleanly
+        do {
+            var s = StayLidState()
+            s.batteryThreshold = StayLidState.acOnlyThreshold
+            s.battery = BatteryReading(onBattery: true, percent: 80)
+            let fx1 = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
+            let silentPause = s.isPaused && !fx1.contains(where: { if case .notify = $0 { return true }; return false })
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 101)
+            let clearedAfterReject = !s.isPaused && !s.isOn && s.cliLeaseCount == 0
+
+            var sNil = StayLidState()
+            sNil.batteryThreshold = 20
+            sNil.battery = nil
+            let fxNil = StayLidCore.reduce(&sNil, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
+            let nilBatFailsClosed = !fxNil.contains(.setSleepDisabled(true)) && sNil.pausedForLowBattery && !fxNil.contains(where: { if case .notify = $0 { return true }; return false })
+            check("S101 blocked CLI lease fails closed without false pause notification (AC-Only & unreadable battery)",
+                  silentPause && clearedAfterReject && nilBatFailsClosed)
+        }
     }
 }
 
-// MARK: - Zero-Allocation Effect Bitmask & 28 Step Invariants (I1–I28)
+// MARK: - Zero-Allocation Effect Bitmask & 33 Step Invariants (I1–I33)
 
 struct EffectMask: StayLidEffectSink {
     var bits: UInt32 = 0
@@ -1035,7 +1092,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
 
 func invariantMessage(_ code: UInt8) -> String { "I\(code) VIOLATED" }
 
-// MARK: - Part 2: Property-Based Tests (25,000 Traces + 50,000 Pure Helper Property Checks)
+// MARK: - Part 2: Property-Based Tests (25,000 Traces + 70,000 Pure Helper Property Checks)
 
 struct SplitMix64 {
     var state: UInt64
@@ -1264,7 +1321,7 @@ struct FlatUInt64Set {
     }
 }
 
-/// Canonical abstraction bit-packer (50 bits). An abstraction, not a mathematical bisimulation:
+/// Canonical abstraction bit-packer (51 bits). An abstraction, not a mathematical bisimulation:
 /// thresholds are {0, 20, AC-Only}, battery is {AC, <=20, 21-24, >=25, unreadable}, times are none/due/future.
 @inline(__always)
 func packCanonical(_ s: StayLidState, at eventTime: TimeInterval, includeThermalAndAcOnly: Bool) -> UInt64 {
@@ -1778,7 +1835,7 @@ let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
 print("=== StayLid v1.2.0 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S100): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
 print(String(format: "2. Property-Based Tests (B1–B22, I1–I33): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))

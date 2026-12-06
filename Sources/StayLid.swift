@@ -319,14 +319,12 @@ final class ManualDimMonitor {
 
     func start(onActivity: @escaping () -> Void) {
         guard timer == nil else { return }
-        let armed = DispatchTime.now().uptimeNanoseconds + 350_000_000
+        let armed = DispatchTime.now().uptimeNanoseconds
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .milliseconds(350), repeating: .milliseconds(120), leeway: .milliseconds(30))
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard now > armed else { return }
-            let elapsed = Double(now - armed) / 1e9
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - armed) / 1e9
             let idle = Self.idleSeconds()
             if !idle.isFinite || idle < 0 || idle < elapsed {
                 self.stop()
@@ -469,7 +467,7 @@ final class CLIServer {
     private var socketName: String { (socketPath as NSString).lastPathComponent }
 
     var onCommand: ((String, @escaping (String) -> Void) -> Void)?
-    var onLeasesChanged: (([String]) -> Void)?
+    var onLeasesChanged: (([String], UInt64) -> Void)?
 
     init(socketPath: String = CLIProtocol.defaultSocketPath) {
         self.socketPath = socketPath
@@ -600,8 +598,9 @@ final class CLIServer {
         if let src = leaseSources.removeValue(forKey: fd) { src.cancel() } else { close(fd) }
     }
 
-    func resolvePendingLeases(awake: Bool) {
+    func resolvePendingLeases(awake: Bool, generation: UInt64) {
         onQueue {
+            guard self.leaseGeneration == generation else { return }
             var removed = false
             for fd in Array(pendingLeaseReplies) {
                 pendingLeaseReplies.remove(fd)
@@ -610,7 +609,10 @@ final class CLIServer {
                 removeLeaseLocked(fd)
                 removed = true
             }
-            if removed { emitLabelsLocked() }
+            if removed {
+                leaseGeneration &+= 1
+                emitLabelsLocked()
+            }
         }
     }
 
@@ -631,7 +633,7 @@ final class CLIServer {
         let callback = onLeasesChanged
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.onQueue({ self.leaseGeneration == generation }) else { return }
-            callback?(labels)
+            callback?(labels, generation)
         }
     }
 
@@ -664,6 +666,7 @@ final class CLIServer {
             let label = StayLidCore.sanitizeLeaseLabel(rawLabel)
             pendingLeaseReplies.insert(cfd)
             leaseOrder.append(cfd); leaseLabels[cfd] = label
+            leaseGeneration &+= 1
             let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: queue)
             rsrc.setEventHandler { [weak self] in
                 var discard = [UInt8](repeating: 0, count: 64)
@@ -672,6 +675,7 @@ final class CLIServer {
                 if n <= 0 {
                     guard let self = self else { return }
                     self.removeLeaseLocked(cfd)
+                    self.leaseGeneration &+= 1
                     self.emitLabelsLocked()
                 }
             }
@@ -724,12 +728,6 @@ enum CLIInstaller {
               (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) == destination
         else { return nil }
         return path
-    }
-    static var isInStandardPath: Bool {
-        guard let p = installedPath else { return false }
-        let dir = (p as NSString).deletingLastPathComponent
-        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        return dir == "/usr/local/bin" || envPath.split(separator: ":").contains { String($0) == dir }
     }
 
     @discardableResult
@@ -1103,6 +1101,7 @@ final class AppStore: NSObject, ObservableObject {
     private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, scheduleTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
+    private var appliedCliLeaseGeneration: UInt64 = 0
     private var canUpdateLoginItem: Bool { !uninstallInProgress && !state.terminating && !state.uninstalled }
     static let releasesURL = "https://github.com/H4Ha/StayLid/releases", verificationURL = "https://github.com/H4Ha/StayLid/blob/main/docs/VERIFICATION.md"
     private static let badgeAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)]
@@ -1110,7 +1109,7 @@ final class AppStore: NSObject, ObservableObject {
     override init() {
         super.init()
         state.shouldRestoreOnLaunch = (defaults.object(forKey: "restoreOnLaunch") as? Bool) ?? false
-        state.pauseReason = defaults.string(forKey: "pauseReason").flatMap(PauseReason.init) ?? ((defaults.object(forKey: "pausedForLowBattery") as? Bool) == true ? .battery : nil)
+        state.pauseReason = state.shouldRestoreOnLaunch ? (defaults.string(forKey: "pauseReason").flatMap(PauseReason.init) ?? ((defaults.object(forKey: "pausedForLowBattery") as? Bool) == true ? .battery : nil)) : nil
         let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = (dl.isFinite && dl > 0 && dl < 1e11) ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
         state.batteryThreshold = StayLidCore.clampBatteryThreshold(defaults.object(forKey: "batteryThreshold") as? Int ?? 20)
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
@@ -1145,9 +1144,10 @@ final class AppStore: NSObject, ObservableObject {
         dispatch(.launch(sleepDisabled: Power.sleepDisabled, backlightDimmed: backlight.isDimmed, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, battery: Power.battery(), thermal: Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable))
         evaluateScheduleNow()
         if Self.cliServerEnabled {
-            cliServer.onLeasesChanged = { [weak self] labels in
+            cliServer.onLeasesChanged = { [weak self] labels, generation in
                 guard let s = self else { return }
                 s.cliLeaseLabels = labels
+                s.appliedCliLeaseGeneration = generation
                 s.dispatch(.cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable))
             }
             cliServer.onCommand = { [weak self] line, reply in
@@ -1218,6 +1218,8 @@ final class AppStore: NSObject, ObservableObject {
             switch event {
             case .enableCompleted, .disableCompleted, .setBatteryThreshold, .setThermalGuard, .restoreRetryFired, .powerOffGraceElapsed, .exitCleanup, .powerOffRequested, .uninstallCommit:
                 next.battery = Power.battery(); next.thermal = Power.thermalLevel; next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep; next.ruleAvailable = Privileged.anyRuleAvailable
+            case .cliLeaseChanged:
+                next.battery = Power.battery(); next.thermal = Power.thermalLevel
             case .lidDebounceFired, .wake, .displayWake: next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep
             case .thermalChanged: next.battery = Power.battery()
             case .batteryChanged: next.thermal = Power.thermalLevel
@@ -1227,8 +1229,8 @@ final class AppStore: NSObject, ObservableObject {
         let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970)
         if next != state { state = next }
         reconcileTimersAndWatchers(); fx.forEach(execute)
-        if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true) }
-        else if !state.isBusy && state.isPaused { cliServer.resolvePendingLeases(awake: false) }
+        if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true, generation: appliedCliLeaseGeneration) }
+        else if !state.isBusy && state.isPaused { cliServer.resolvePendingLeases(awake: false, generation: appliedCliLeaseGeneration) }
         applyNotificationOff()
         refreshStatusBar()
     }
@@ -1275,7 +1277,7 @@ final class AppStore: NSObject, ObservableObject {
         let running = !state.terminating && !state.uninstalled
         if running && syncTimer == nil { let st = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.syncNow() }; st.tolerance = 5; RunLoop.main.add(st, forMode: .common); syncTimer = st }
         else if !running { syncTimer?.invalidate(); syncTimer = nil }
-        if state.lidWatcherActive { lidWatcher.start() } else { lidWatcher.stop() }
+        if running && (state.lidWatcherActive || state.autoOffOnLidOpen || state.pendingAutoOffOnEnable) { lidWatcher.start() } else { lidWatcher.stop() }
         if state.powerWatcherActive { powerWatcher.start() } else { powerWatcher.stop() }
         debounceWork?.cancel(); debounceWork = nil
         if let due = state.pendingDimAt { let w = DispatchWorkItem { [weak self] in self?.dispatch(.lidTick(lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep)) }; debounceWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, due - Date().timeIntervalSince1970), execute: w) }
@@ -1555,6 +1557,7 @@ final class AppStore: NSObject, ObservableObject {
         let finish = { [self] in
             surface?.dismiss(animated: false); cliServer.stop(); CLIInstaller.uninstall()
             if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }; Log.removeAll()
+            _ = unlink(CLIProtocol.supportDir.appendingPathComponent(".cli.sock.lock").path)
             _ = rmdir(CLIProtocol.supportDir.path)
             let url = Bundle.main.bundleURL
             NSWorkspace.shared.recycle([url]) { _, err in DispatchQueue.main.async { if err != nil { Alerts.ask(L("Cleanup Complete", "清理完成"), L("System settings were restored. Please drag StayLid.app to Trash manually:\n\(url.path)", "系统设置已恢复，请手动将 StayLid 拖到废纸篓：\n\(url.path)")) }; NSApp.terminate(nil) } }

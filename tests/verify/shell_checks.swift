@@ -215,10 +215,10 @@ enum ShellChecks {
 
             let srv = CLIServer(socketPath: sockPath)
             var latestLabels: [String] = []
+            var latestGen: UInt64 = 0
             let leaseLock = NSLock()
-            srv.onLeasesChanged = { labels in
-                leaseLock.lock(); latestLabels = labels; leaseLock.unlock()
-                if !labels.isEmpty { srv.resolvePendingLeases(awake: true) }
+            srv.onLeasesChanged = { labels, gen in
+                leaseLock.lock(); latestLabels = labels; latestGen = gen; leaseLock.unlock()
             }
             srv.onCommand = { line, reply in reply(line == "STATUS" ? "OK status=off" : "ERR unknown") }
             let started = srv.start()
@@ -233,21 +233,24 @@ enum ShellChecks {
             let dl0 = Date().addingTimeInterval(2.0)
             while !statusDone && Date() < dl0 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
 
-            // Hold lease, verify deferred ack + label updates, then drop FD and verify immediate lease release
+            // Hold lease: verify client receives NO reply before matching generation resolves, then receives OK LEASE
             var leaseAcquired = false, leaseReleased = false, cancelReceived = false
             if let fd = CLIClient.connect(socketPath: sockPath) {
-                var rep: String? = nil, done = false
                 let wrote = CLIProtocol.writeLine(fd: fd, "HOLD xcodebuild")
-                DispatchQueue.global().async {
-                    let r = CLIProtocol.readLine(fd: fd, timeoutMs: 2000)
-                    DispatchQueue.main.async { rep = r; done = true }
-                }
+                var deliveredGen: UInt64 = 0, gotLabels = false
                 let dl1 = Date().addingTimeInterval(2.0)
-                while (!done || !leaseAcquired) && Date() < dl1 {
+                while Date() < dl1 {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-                    leaseLock.lock(); let cur = latestLabels; leaseLock.unlock()
-                    if done && cur == ["xcodebuild"] { leaseAcquired = wrote && rep == "OK LEASE xcodebuild"; break }
+                    leaseLock.lock(); let cur = latestLabels; let g = latestGen; leaseLock.unlock()
+                    if cur == ["xcodebuild"] { gotLabels = true; deliveredGen = g; break }
                 }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let silentBeforeResolve = Darwin.poll(&pfd, 1, 0) == 0
+                srv.resolvePendingLeases(awake: true, generation: deliveredGen &- 1)
+                let silentOnStaleGen = Darwin.poll(&pfd, 1, 0) == 0
+                srv.resolvePendingLeases(awake: true, generation: deliveredGen)
+                let rep = CLIProtocol.readLine(fd: fd, timeoutMs: 2000)
+                leaseAcquired = wrote && gotLabels && silentBeforeResolve && silentOnStaleGen && rep == "OK LEASE xcodebuild"
                 close(fd)
                 let dl2 = Date().addingTimeInterval(1.5)
                 while Date() < dl2 {
@@ -257,17 +260,20 @@ enum ShellChecks {
                 }
             }
             if let fd2 = CLIClient.connect(socketPath: sockPath) {
-                var ack2: String? = nil, ack2Done = false
                 _ = CLIProtocol.writeLine(fd: fd2, "HOLD build2")
-                DispatchQueue.global().async {
-                    let r = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000)
-                    DispatchQueue.main.async { ack2 = r; ack2Done = true }
-                }
+                var gen2: UInt64 = 0, got2 = false
                 let dl3 = Date().addingTimeInterval(2.0)
-                while !ack2Done && Date() < dl3 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-                if ack2 == "OK LEASE build2" {
-                    srv.dropAllLeases()
-                    cancelReceived = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000) == "CANCELLED"
+                while Date() < dl3 {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    leaseLock.lock(); let cur = latestLabels; let g = latestGen; leaseLock.unlock()
+                    if cur == ["build2"] { got2 = true; gen2 = g; break }
+                }
+                if got2 {
+                    srv.resolvePendingLeases(awake: true, generation: gen2)
+                    if CLIProtocol.readLine(fd: fd2, timeoutMs: 2000) == "OK LEASE build2" {
+                        srv.dropAllLeases()
+                        cancelReceived = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000) == "CANCELLED"
+                    }
                 }
                 close(fd2)
             }

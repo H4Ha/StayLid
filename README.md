@@ -155,7 +155,7 @@ staylid toggle
 staylid version
 ```
 
-Leases are reference-counted: multiple concurrent `staylid run` / `watch` tasks share awake mode cleanly, release automatically on normal exit or crash (socket EOF), never block an explicit manual **Off**, and never outlive a relaunch as a permanent manual hold.
+Leases are reference-counted: multiple concurrent `staylid run` / `watch` tasks share awake mode cleanly, release automatically on normal exit or crash (socket EOF), never block an explicit manual **Off**, and never outlive a relaunch as a permanent manual hold. On desktop Macs without a battery, set **Low-Battery Pause** to **Off** so CLI `on` / `run` / `watch` commands do not fail closed on an unreadable battery.
 
 ### Convenience & Clean Lifecycle
 - **Reboot & Upgrade Auto-Restore**: Restores normal sleep before macOS restarts, logs out, or replaces the app during an upgrade, then re-enables restorable manual user sessions on next launch (respecting expired timers and battery/thermal guards; one-shot, schedule-only, and CLI-only sessions never resurrect as permanent manual holds). Turn on **Launch at Login** on macOS 13+ so this runs automatically; on macOS 11–12, add StayLid to Login Items manually.
@@ -238,9 +238,9 @@ Disabled by default for security. Enable **URL Automation** in Settings to trigg
 
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
-- **100** deterministic regression checks (`S1`–`S100`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
+- **101** deterministic regression checks (`S1`–`S101`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
 - **25,000** seeded random traces (**949,527** state transitions) + **70,000** pure-helper property checks across **33** step invariants (`I1`–`I33`)
-- **3,449,042** abstract core states (**313,958,742** transitions) explored via multi-core bit-packed BFS over a canonical finite abstraction (CLI leases, daily schedules, manual blackout, lock-on-lid-close, and unplug reminders are covered by the regression suite, property fuzzer, and shell checks rather than BFS)
+- **3,449,042** abstract core states (**313,958,742** transitions) explored via multi-core bit-packed BFS over a canonical finite abstraction (CLI leases, daily schedules, one-shot Until-Open arming and lid history, manual blackout, lock-on-lid-close, and unplug reminders are covered by the regression suite, property fuzzer, and shell checks rather than BFS)
 - **27** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
 These are automated tests over a finite abstraction — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for the 33 invariants, exact coverage boundaries, and defect log.
@@ -270,7 +270,7 @@ These are automated tests over a finite abstraction — **not a mathematical pro
 StayLid/
 ├── .github/workflows/
 │   ├── ci.yml                         # Automated verification & Universal build on push/PR
-│   └── release.yml                    # Tag-verified draft Release publisher (DMG + SHA-256 + Cask)
+│   └── release.yml                    # Draft release with DMG and SHA-256; cask in the workflow artifact
 ├── Sources/
 │   ├── StayLidCore.swift              # Zero-IO pure functional state machine & helpers
 │   └── StayLid.swift                  # Non-activating Control-Center UI, CLI, IOKit & DisplayServices shell
@@ -291,7 +291,7 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 100 regressions, 25k-trace fuzzer, 70k helper props & multi-core BFS
+│       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, 70k helper props & multi-core BFS
 │       └── shell_checks.swift         # 27 shell, CLI socket, PIDWatcher, watchdog, vnode & IOKit checks
 ├── docs/
 │   ├── VERIFICATION.md                # 33 invariants, coverage boundaries & defect log

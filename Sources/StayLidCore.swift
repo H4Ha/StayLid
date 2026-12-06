@@ -211,6 +211,7 @@ struct StayLidState: Equatable, Hashable {
     }
     @inline(__always) fileprivate func blockingSafetyReason(fromPause: PauseReason?, immediateBattery: Bool) -> PauseReason? {
         if (fromPause == .thermal || pauseReason == .thermal) ? !isThermalRecovered() : needsThermalConsent() { return .thermal }
+        if batteryThreshold > 0 && battery == nil { return .battery }
         if (fromPause == .battery || pauseReason == .battery) ? !isBatteryRecovered(allowImmediateResume: immediateBattery) : needsLowBatteryConsent() { return .battery }
         return nil
     }
@@ -536,7 +537,7 @@ enum StayLidCore {
             if nextCount > 0 {
                 if !s.isOn && !s.isBusy {
                     s.runTimerTick(now: now, sink: &sink)
-                    if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) { s.holdPause(blocker, notify: s.pauseReason != blocker, sink: &sink) }
+                    if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) { s.holdPause(blocker, notify: s.pauseReason != blocker && (s.userHeld || s.scheduleHeldWindowID != nil), sink: &sink) }
                     else if s.ruleAvailable { s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink) }
                     else { s.cliLeaseCount = 0; sink.emit(.dropCliLeases); sink.emit(.notify(.missingRule)) }
                 }
@@ -631,7 +632,7 @@ enum StayLidCore {
                 s.shouldRestoreOnLaunch = s.userHeld && !s.autoOffOnLidOpen
                 if let dl = deadline { s.deadline = dl; s.timerTotalDuration = max(0, dl - now); s.timerRetryAt = nil }
                 else if let dur = dur { s.deadline = now + dur; s.timerTotalDuration = dur; s.timerRetryAt = nil }
-                else if attempt == 0, s.timerExpired(at: now) { s.clearTimer() }
+                else if attempt == 0, !silentResume, s.timerExpired(at: now) { s.clearTimer() }
                 sink.emit(.persistState)
                 if let fp = fromPause, !silentResume { sink.emit(.notify(.autoResumed(fromPause: fp, acOnly: s.isAcOnly))) }
                 s.startProtection(consent: consent, thermalConsent: thermalConsent, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
@@ -717,12 +718,15 @@ enum StayLidCore {
             let wasOnAC = (s.battery?.onBattery == false)
             let nowOnBattery = (bat?.onBattery == true)
             let unplugEdge = s.unplugReminderEnabled && s.isOn && !s.isBusy && !s.terminating && !s.isAcOnly && wasOnAC && nowOnBattery
+            let adoptPausedOneShot = (on == true && s.isPaused && s.autoOffOnLidOpen && !s.isBusy && !s.terminating)
             s.lidClosed = lid; s.battery = bat; s.thermal = therm; s.ruleAvailable = rule; s.manualDimActive = false
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
-            s.observeOneShotLid(lid, sink: &sink)
+            if !adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             let synced = on != nil && !s.isBusy && !s.terminating
             reduceInto(&s, event: .systemSync(sleepDisabled: on, ruleAvailable: rule), now: now, sink: &sink)
+            if adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if !synced { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
+            if s.schedule.isValid { s.evaluateSchedule(windowID: s.currentScheduleWindowID, now: now, sink: &sink) }
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false

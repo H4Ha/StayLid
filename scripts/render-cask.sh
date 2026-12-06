@@ -28,6 +28,6 @@ trap 'rm -f "$TEMP"' EXIT
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SHA/g" \
     "$ROOT/packaging/homebrew/staylid.rb.in" > "$TEMP"
 chmod 0644 "$TEMP"
-mv -fh "$TEMP" "$OUT_FILE"
+python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$TEMP" "$OUT_FILE"
 
 echo "✅ Rendered Homebrew Cask: $OUT_FILE (v${VERSION}, sha256=${SHA})"
