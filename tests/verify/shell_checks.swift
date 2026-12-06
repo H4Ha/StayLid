@@ -561,19 +561,28 @@ enum ShellChecks {
             }
             sCheck("CLIInstaller refuses to classify or unlink a recreated symlink with same path/target but new inode", inodeOK)
 
-            // 35: PanelUI navigation/reopen state invariants & exhaustive Notifications.mapStatus mapping
+            // 35: PanelUI navigation/tab/reopen state invariants & exhaustive Notifications.mapStatus mapping
             let ui = PanelUI()
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
             ui.nav(.settings, forward: false)
-            let navOK = ui.page == .settings && !ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            let navOK = ui.page == .settings && ui.settingsTab == .power && !ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            ui.recorderArmed = true
+            ui.selectSettingsTab(.general)
+            let tabOK = ui.settingsTab == .general && !ui.recorderArmed
+            ui.nav(.about, forward: true)
+            ui.nav(.settings, forward: false)
+            let keepTabFromAboutOK = ui.page == .settings && ui.settingsTab == .general
+            ui.nav(.home, forward: false)
+            let resetTabOnHomeOK = ui.page == .home && ui.settingsTab == .power
+            ui.selectSettingsTab(.automation)
             ui.drawerOpen = true; ui.showKeyHints = true; ui.recorderArmed = true
             ui.resetForNextOpen()
-            let resetOK = ui.page == .home && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
+            let resetOK = ui.page == .home && ui.settingsTab == .power && ui.navForward && !ui.drawerOpen && !ui.showKeyHints && !ui.recorderArmed
             let mapOK = Notifications.mapStatus(.authorized) == .authorized
                 && Notifications.mapStatus(.provisional) == .authorized
                 && Notifications.mapStatus(.denied) == .denied
                 && Notifications.mapStatus(.notDetermined) == .notDetermined
-            sCheck("PanelUI nav/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && resetOK && mapOK)
+            sCheck("PanelUI nav/tab/reset clears transient overlays and Notifications.mapStatus maps all statuses cleanly", navOK && tabOK && keepTabFromAboutOK && resetTabOnHomeOK && resetOK && mapOK)
         }
 
         // 18. Property tests for v1.2.3 (CLIProtocol.readLine MSG_PEEK/Pipe fuzz & HeroModel truthfulness)
