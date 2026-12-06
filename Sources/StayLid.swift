@@ -1647,8 +1647,8 @@ final class AppStore: NSObject, ObservableObject {
     func refreshStatusBar() {
         guard let btn = statusItem.button else { return }
         let next: OwlIcon.State = state.isOn ? .on : (state.isPaused ? .paused : .off)
-        let line1 = state.isOn ? (state.deadline.map { let t = Pal.clockFmt.string(from: Date(timeIntervalSince1970: $0)); return L("StayLid · Active — off at \(t)", "StayLid · 运行中 — \(t) 关闭") } ?? L("StayLid · Active", "StayLid · 运行中"))
-            : (state.pausedForThermal ? L("StayLid · Paused — overheating", "StayLid · 已暂停 — 过热") : (state.pausedForLowBattery ? (state.isAcOnly ? L("StayLid · Paused — unplugged", "StayLid · 已暂停 — 未接电源") : L("StayLid · Paused — low battery", "StayLid · 已暂停 — 电量低")) : L("StayLid · Off", "StayLid · 已关闭")))
+        let line1 = state.isOn ? (state.deadline.map { let t = Pal.clockFmt.string(from: Date(timeIntervalSince1970: $0)); return L("StayLid: Active (off at \(t))", "StayLid：运行中（\(t) 关闭）") } ?? L("StayLid: Active", "StayLid：运行中"))
+            : (state.pausedForThermal ? L("StayLid: Paused (overheating)", "StayLid：已暂停（过热）") : (state.pausedForLowBattery ? (state.isAcOnly ? L("StayLid: Paused (unplugged)", "StayLid：已暂停（未接电源）") : L("StayLid: Paused (low battery)", "StayLid：已暂停（电量低）")) : L("StayLid: Off", "StayLid：已关闭")))
         let tip = line1 + "\n" + L("Right-click or ⌥-click to toggle", "右键或 ⌥ 点按可快速开关")
         if lastIconState != next { lastIconState = next; btn.image = OwlIcon.menuBarImage(state: next, desc: line1) }
         if lastTip != tip { lastTip = tip; btn.toolTip = tip; btn.image?.accessibilityDescription = line1 }
@@ -2237,14 +2237,14 @@ struct HeroModel {
     init(state s: StayLidState, visual: DisplayPhase, backlightWarning: Bool) {
         switch visual {
         case .on, .turningOff:
-            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed · one-shot ends on reopen", "已合盖 · 再开盖结束单次会话") : L("Close lid · one-shot ends on reopen", "待合盖 · 再开盖结束单次会话")) : nil
-            let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
+            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed, ends on reopen", "已合盖，再开盖后结束单次会话") : L("Close lid, ends on reopen", "待合盖，再开盖后结束单次会话")) : nil
+            let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed (external display)", "已合盖（外接显示器）") : (s.backlightDimmed ? L("Lid closed, display off", "已合盖，屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
-        case .pausedThermal: self.init(tone: Pal.thermal, owl: .paused, symbol: "thermometer", title: L("Paused · Overheating", "过热已暂停"), subtitle: L("Resumes at Fair or lower", "降到「偏热」或更低后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false)
+        case .pausedThermal: self.init(tone: Pal.thermal, owl: .paused, symbol: "thermometer", title: L("Paused: Overheating", "过热已暂停"), subtitle: L("Resumes at Fair or lower", "降到「偏热」或更低后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false)
         case .pausedBattery:
-            if s.isAcOnly { self.init(tone: Pal.battery, owl: .paused, symbol: "bolt.slash.fill", title: L("Paused · Unplugged", "未接电源已暂停"), subtitle: L("Resumes when plugged in", "接通电源后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false) }
-            else { self.init(tone: Pal.battery, owl: .paused, symbol: "battery.25", title: L("Paused · Low Battery", "低电量已暂停"), subtitle: L("Resumes on power or at ≥\(s.batteryResumePercent)%", "接通电源或电量 ≥\(s.batteryResumePercent)% 时恢复"), resumeLabel: L("Resume Now", "立即恢复"), resumePrimary: true) }
+            if s.isAcOnly { self.init(tone: Pal.battery, owl: .paused, symbol: "bolt.slash.fill", title: L("Paused: Unplugged", "未接电源已暂停"), subtitle: L("Resumes when plugged in", "接通电源后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false) }
+            else { self.init(tone: Pal.battery, owl: .paused, symbol: "battery.25", title: L("Paused: Low Battery", "低电量已暂停"), subtitle: L("Resumes on power or at ≥\(s.batteryResumePercent)%", "接通电源或电量 ≥\(s.batteryResumePercent)% 时恢复"), resumeLabel: L("Resume Now", "立即恢复"), resumePrimary: true) }
         case .off: self.init(tone: Pal.neutral, owl: .off, symbol: nil, title: L("Off", "已关闭"), subtitle: L("Normal macOS sleep", "合盖正常休眠"), resumeLabel: nil, resumePrimary: false)
         }
     }
@@ -2444,7 +2444,7 @@ struct HomePage: View {
                         Text("\(b.percent)%").font(.system(size: 11).monospacedDigit()).foregroundColor(low ? Pal.battery.ink : Pal.secondary)
                         if b.onBattery, let m = b.minutesRemaining { Text(Pal.compactMinutes(m)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.tertiary) }
                     }.fixedSize().accessibilityElement(children: .combine).accessibility(label: Text(b.onBattery ? L("Battery \(b.percent)%", "电量 \(b.percent)%") : L("Battery \(b.percent)%, on power adapter", "电量 \(b.percent)%，已接电源"))).help(batteryTooltip(b))
-                    Text("·").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true)
+                    Rectangle().fill(Pal.hairline).frame(width: 1, height: 9).padding(.horizontal, 1).accessibility(hidden: true)
                     Button(action: { ui.nav(.settings, forward: true) }) {
                         let t = s.batteryThreshold, txt = t == 0 ? L("No Guard", "不限电量") : (s.isAcOnly ? L("AC Only", "仅插电") : L("Pause ≤\(t)%", "≤\(t)% 暂停")), near = b.onBattery && t > 0 && (s.isAcOnly || b.percent <= t + 5)
                         HStack(spacing: 3) {
@@ -2520,7 +2520,7 @@ struct HomePage: View {
                     Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(s.lidClosedSeenWhileArmed ? L("Auto-Off on Reopen", "再开盖即关") : L("Auto-Off on Reopen", "待合盖 · 再开盖即关")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(s.lidClosedSeenWhileArmed ? L("Ends on Reopen", "再开盖即结束") : L("Ends on Reopen", "待合盖，开盖后结束")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
                     }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot armed: closes lid → stays awake → ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on. Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时结束本次单次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行。点击取消（O）。")).accessibility(label: Text(L("Cancel auto-off on lid reopen", "取消单次合盖自动关闭")))
@@ -2528,7 +2528,7 @@ struct HomePage: View {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("This Close Only", "合盖一次 · 开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("This Close Only", "本次合盖后关闭")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
                         .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。"))
@@ -2579,7 +2579,7 @@ struct HomePage: View {
     private func drawerSummary(_ now: Date) -> String {
         if ui.customMode == 0 { let end = now.addingTimeInterval(TimeInterval(max(1, min(1440, ui.customMinutes)) * 60)), t = Pal.clockFmt.string(from: end); return Calendar.current.isDate(end, inSameDayAs: now) ? L("Ends at \(t)", "将于 \(t) 关闭") : L("Ends tomorrow at \(t)", "将于明天 \(t) 关闭") }
         let end = StayLidCore.deadlineForClockTime(hour: ui.untilMinuteOfDay / 60, minute: ui.untilMinuteOfDay % 60, now: now), t = Pal.clockFmt.string(from: end)
-        return "\(Calendar.current.isDate(end, inSameDayAs: now) ? L("Today", "今天") : L("Tomorrow", "明天")) \(t) · \(StayLidCore.formatCompactBadge(max(1, end.timeIntervalSince(now))))"
+        return L("\(Calendar.current.isDate(end, inSameDayAs: now) ? "Today" : "Tomorrow") \(t) (\(StayLidCore.formatCompactBadge(max(1, end.timeIntervalSince(now)))))", "\(Calendar.current.isDate(end, inSameDayAs: now) ? "今天" : "明天") \(t)（\(StayLidCore.formatCompactBadge(max(1, end.timeIntervalSince(now))))）")
     }
     private func batteryTooltip(_ b: BatteryReading) -> String {
         if b.onBattery { return b.minutesRemaining.map { L("\(Pal.spokenDuration(TimeInterval($0 * 60))) remaining", "剩余约 \(Pal.spokenDuration(TimeInterval($0 * 60)))") } ?? L("Estimating…", "正在估算…") }
@@ -2761,7 +2761,7 @@ struct AboutPage: View {
                     .help(L("Automated tests and a state-space search of the decision core. Strong evidence, not a mathematical proof.", "核心决策逻辑经过自动化测试和状态空间搜索；是有力证据，不是数学证明。"))
                 link("doc.text.magnifyingglass", L("Show Log in Finder", "在访达中显示日志"), divider: false) { Log.flush(); NSWorkspace.shared.activateFileViewerSelecting([Log.url]) }
             }.padding(.top, 16)
-            Text("MIT License · © 2026 H4Ha").font(.system(size: 11)).foregroundColor(Pal.tertiary).padding(.top, 12)
+            Text("MIT License  © 2026 H4Ha").font(.system(size: 11)).foregroundColor(Pal.tertiary).padding(.top, 12)
         }.padding(.horizontal, 12).padding(.bottom, 14)
     }
 }
