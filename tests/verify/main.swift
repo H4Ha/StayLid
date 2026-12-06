@@ -900,15 +900,22 @@ func runRegressionScenarios() {
             h3.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 84), lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(1)))
             let noReminderOnWakeAcSchedOff = !h3.s.isOn && !h3.log.contains(where: { $0.contains("unplugReminder") })
 
-            // Waking on AC after an AC-only schedule window has already ended must NOT enable StayLid
+            // Waking on AC after an AC-only schedule window has already ended must NOT enable StayLid (including thermally paused schedule)
             var s4 = StayLidState()
             s4.battery = BatteryReading(onBattery: true, percent: 80)
             _ = StayLidCore.reduce(&s4, event: .setSchedule(acSched, windowID: 1), now: 100)
             let fx4 = StayLidCore.reduce(&s4, event: .wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 90), lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil)), now: 200)
             let noEnableAfterWindowEnded = !fx4.contains(.setSleepDisabled(true)) && !s4.isOn && !s4.isBusy && s4.currentScheduleWindowID == nil
 
+            var s5 = StayLidState()
+            s5.battery = BatteryReading(onBattery: false, percent: 90)
+            s5.thermal = .critical
+            _ = StayLidCore.reduce(&s5, event: .setSchedule(acSched, windowID: 1), now: 100)
+            let fx5 = StayLidCore.reduce(&s5, event: .wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 90), thermal: .nominal, lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil)), now: 200)
+            let noResumeExpiredThermalSched = !fx5.contains(.setSleepDisabled(true)) && !s5.isOn && !s5.isPaused && !s5.isBusy && s5.scheduleHeldWindowID == nil
+
             check("S98 unplug reminder yields to AC-only schedule disable (battery & wake), catches sleep unplug, and wake respects ended window",
-                  noReminderOnAcSchedOff && firesOnWakeUnplug && noReminderOnWakeAcSchedOff && noEnableAfterWindowEnded)
+                  noReminderOnAcSchedOff && firesOnWakeUnplug && noReminderOnWakeAcSchedOff && noEnableAfterWindowEnded && noResumeExpiredThermalSched)
         }
 
         // S99: Failed scheduled enable and external pmset 0 suppress schedule fight; claimManualHold claims CLI session

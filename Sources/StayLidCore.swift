@@ -719,14 +719,19 @@ enum StayLidCore {
             let nowOnBattery = (bat?.onBattery == true)
             let unplugEdge = s.unplugReminderEnabled && s.isOn && !s.isBusy && !s.terminating && !s.isAcOnly && wasOnAC && nowOnBattery
             let adoptPausedOneShot = (on == true && s.isPaused && s.autoOffOnLidOpen && !s.isBusy && !s.terminating)
+            let wakeWindowID = scheduleWindowID ?? s.currentScheduleWindowID
             s.lidClosed = lid; s.battery = bat; s.thermal = therm; s.ruleAvailable = rule; s.manualDimActive = false
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             if !adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
+            if s.schedule.isValid && s.isPaused && !s.isBusy && !s.terminating && s.scheduleHeldWindowID != nil {
+                let acBlocked = s.schedule.acOnly && (s.battery?.onBattery != false)
+                if wakeWindowID == nil || acBlocked { s.evaluateSchedule(windowID: wakeWindowID, now: now, sink: &sink) }
+            }
             let synced = on != nil && !s.isBusy && !s.terminating
             reduceInto(&s, event: .systemSync(sleepDisabled: on, ruleAvailable: rule), now: now, sink: &sink)
             if adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if !synced { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
-            if s.schedule.isValid { s.evaluateSchedule(windowID: scheduleWindowID ?? s.currentScheduleWindowID, now: now, sink: &sink) }
+            if s.schedule.isValid { s.evaluateSchedule(windowID: wakeWindowID, now: now, sink: &sink) }
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false
