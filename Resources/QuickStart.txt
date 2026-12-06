@@ -26,10 +26,11 @@
 
 4. Key Features
    - Keep MacBook awake with the lid closed, while dimming the built-in display
-   - Turn Off Screen Now (D hotkey): available on Home while StayLid is active
-     and the lid is open; blacks out the built-in display while keeping your Mac
-     awake, with a confirmation tip (skipped after confirming with "Don't show
-     this tip again" checked) and instant wake on any key or trackpad movement
+   - Turn Off Screen Now (D hotkey): available on Home while StayLid is active,
+     the lid is open, and built-in display brightness control is available; blacks
+     out the built-in display while keeping your Mac awake, with a confirmation tip
+     (skipped after confirming with "Don't show this tip again" checked) and instant
+     wake on any key or trackpad movement
    - Until Lid Opens (O hotkey): one-shot clamshell mode that turns StayLid off
      automatically the next time you open the lid
    - Unplug Reminder & Lock on Lid Close: optional interactive notification with a
@@ -74,7 +75,7 @@
 
 4. 主要功能
    - 合盖后保持 MacBook 运行，自动关闭内建屏幕背光，开盖秒亮
-   - 立即熄灭屏幕（快捷键 D）：StayLid 运行且开盖时显示在主页，一键熄灭内建屏且保持电脑运行；确认提示勾选「以后直接熄屏，不再提示」后不再重复弹出，动鼠标或按任意键即刻亮屏
+   - 立即熄灭屏幕（快捷键 D）：StayLid 运行、开盖且支持内建屏幕亮度控制时显示在主页，一键熄灭内建屏且保持电脑运行；勾选「以后直接熄屏，不再提示」并确认后不再重复弹出，动鼠标或按任意键即刻亮屏
    - 开盖即关（快捷键 O）：一次性合盖模式，下次掀开屏幕时自动关闭 StayLid
    - 拔电防忘提醒与合盖锁屏：运行中拔掉电源推送带「关闭 StayLid」快捷按钮的通知，可选合盖瞬间立刻锁屏（系统闲置锁屏策略同样保留）
    - 每日定时日程：按每天 / 工作日 / 周末时间段自动开关（支持跨夜、夏令时与仅插电限制）

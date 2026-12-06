@@ -1689,13 +1689,18 @@ enum Pal {
 
 enum Motion {
     static var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    static let morph = 0.14, hintFade: Animation = .easeOut(duration: 0.12)
-    static var morphAnim: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: morph) }
-    static var toneCross: Animation { reduce ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.24) }
+    static let layoutDur: Double = 0.22
+    static let layoutCurve = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+    static let openCurve = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+    static let closeCurve = CAMediaTimingFunction(controlPoints: 0.40, 0.0, 1.0, 1.0)
+    static let hintFade: Animation = .easeOut(duration: 0.12)
+    static var layoutAnim: Animation { reduce ? .easeInOut(duration: 0.12) : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: layoutDur) }
+    static var morphAnim: Animation { layoutAnim }
+    static var toneCross: Animation { reduce ? .easeInOut(duration: 0.14) : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: layoutDur) }
     static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .easeOut(duration: 0.10) }
-    static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 0.88) }
+    static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.86) }
     static var badgeIn: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: 0.18) }
-    static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 8 : -8).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -8 : 8).combined(with: .opacity)) }
+    static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 10 : -10).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -10 : 10).combined(with: .opacity)) }
 }
 
 // MARK: - Panel (AppKit)
@@ -1746,7 +1751,7 @@ final class StatusPanelController {
     private let panel: StatusPanel, hosting: FirstMouseHostingView<PanelRoot>, statusItem: NSStatusItem
     private weak var store: AppStore?; let ui = PanelUI()
     private var globalMon: Any?, localMon: Any?, flagsMon: Any?, cmdHoldWork: DispatchWorkItem?, observers: [NSObjectProtocol] = []
-    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
+    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, shownX: CGFloat?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
     var isShown: Bool { panel.isVisible && !closing }
 
     init(store: AppStore) {
@@ -1800,40 +1805,56 @@ final class StatusPanelController {
         guard suppressedAt > 0 else { return false }; let cur = NSApp.currentEvent?.eventNumber, saved = suppressedEventNum, age = CACurrentMediaTime() - suppressedAt; clearSuppressedToggle()
         return (saved != nil && saved != 0 && cur != nil && cur != 0) ? (saved == cur) : (age < 0.25)
     }
-    private func slideLayer(from y0: CGFloat, to y1: CGFloat, dur: Double, timing: CAMediaTimingFunction) {
-        guard let layer = hosting.layer else { return }; let a = CABasicAnimation(keyPath: "transform")
-        a.fromValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0, y0, 0)); a.toValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0, y1, 0))
-        a.duration = dur; a.timingFunction = timing; layer.add(a, forKey: "staylidSlide")
-    }
     func show() {
         guard !isShown, Alerts.modalDepth == 0 else { return }
-        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; panel.ignoresMouseEvents = false
-        let f = frameForPanel(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }; shownTop = f.maxY
-        hosting.layer?.removeAnimation(forKey: "staylidSlide"); hosting.layer?.transform = CATransform3DIdentity
+        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; panel.ignoresMouseEvents = false
+        let f = frameForPanel(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }; shownTop = f.maxY; shownX = f.minX
         let anim = !Motion.reduce
-        NSAnimationContext.runAnimationGroup { c in c.duration = 0; panel.animator().alphaValue = anim ? 0 : 1; panel.animator().setFrame(f, display: false) }
+        let startFrame = anim ? f.offsetBy(dx: 0, dy: 6) : f
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        panel.alphaValue = anim ? 0 : 1
+        panel.setFrame(startFrame, display: false)
+        CATransaction.commit()
         panel.makeKeyAndOrderFront(nil); guard generation == gen, isShown else { return }
         if anim {
-            let ease = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-            NSAnimationContext.runAnimationGroup { c in c.duration = 0.11; c.timingFunction = ease; panel.animator().alphaValue = 1 }
-            slideLayer(from: 3, to: 0, dur: 0.14, timing: ease)
+            NSAnimationContext.runAnimationGroup({ c in
+                c.duration = 0.18
+                c.timingFunction = Motion.openCurve
+                c.allowsImplicitAnimation = true
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(f, display: true)
+            }, completionHandler: { [weak self] in
+                guard let s = self, s.generation == gen, s.isShown else { return }
+                s.panel.invalidateShadow()
+            })
+        } else {
+            panel.invalidateShadow()
         }
-        panel.invalidateShadow(); installMonitors(); store?.panelVisibilityChanged(true)
+        installMonitors(); store?.panelVisibilityChanged(true)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in guard let s = self, s.generation == gen, s.isShown else { return }; s.statusItem.button?.highlight(true) }
     }
     func dismiss(animated: Bool = true) {
         guard (panel.isVisible || closing), (!closing || !animated) else { return }
-        generation &+= 1; let gen = generation; closing = true; shownTop = nil; panel.ignoresMouseEvents = true
+        generation &+= 1; let gen = generation; closing = true; shownTop = nil; shownX = nil; panel.ignoresMouseEvents = true
         removeMonitors(); statusItem.button?.highlight(false); store?.panelVisibilityChanged(false)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in if let s = self, !s.isShown { s.statusItem.button?.highlight(false) } }
         let finish = { [weak self] in
             guard let s = self, s.generation == gen else { return }
-            s.panel.orderOut(nil); s.hosting.layer?.removeAnimation(forKey: "staylidSlide"); s.hosting.layer?.transform = CATransform3DIdentity
-            NSAnimationContext.runAnimationGroup { c in c.duration = 0; s.panel.animator().alphaValue = 1 }; s.ui.resetForNextOpen(); s.closing = false
+            s.panel.orderOut(nil)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            s.panel.alphaValue = 1
+            CATransaction.commit()
+            s.ui.resetForNextOpen(); s.closing = false
         }
         if animated && !Motion.reduce {
-            let ease = CAMediaTimingFunction(name: .easeIn); slideLayer(from: 0, to: 2, dur: 0.10, timing: ease)
-            NSAnimationContext.runAnimationGroup({ c in c.duration = 0.10; c.timingFunction = ease; panel.animator().alphaValue = 0 }, completionHandler: finish)
+            let endFrame = panel.frame.offsetBy(dx: 0, dy: 5)
+            NSAnimationContext.runAnimationGroup({ c in
+                c.duration = 0.14
+                c.timingFunction = Motion.closeCurve
+                c.allowsImplicitAnimation = true
+                panel.animator().alphaValue = 0
+                panel.animator().setFrame(endFrame, display: true)
+            }, completionHandler: finish)
         } else { finish() }
     }
     private func contentHeightDidChange(_ raw: CGFloat) {
@@ -1841,10 +1862,23 @@ final class StatusPanelController {
         if ui.needsScroll != scroll { DispatchQueue.main.async { [weak self] in if let s = self, s.ui.needsScroll != scroll { s.ui.needsScroll = scroll } } }
         guard abs(target - contentHeight) > 0.5 || abs(f.height - panel.frame.height) > 0.5 else { return }; contentHeight = target
         guard isShown, abs(f.height - panel.frame.height) > 0.5 || abs(f.origin.y - panel.frame.origin.y) > 0.5 else { return }
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        panel.setFrame(f, display: true)
-        CATransaction.commit()
-        panel.invalidateShadow()
+        if !Motion.reduce {
+            let gen = generation
+            NSAnimationContext.runAnimationGroup({ c in
+                c.duration = Motion.layoutDur
+                c.timingFunction = Motion.layoutCurve
+                c.allowsImplicitAnimation = true
+                panel.animator().setFrame(f, display: true)
+            }, completionHandler: { [weak self] in
+                guard let s = self, s.generation == gen, s.isShown else { return }
+                s.panel.invalidateShadow()
+            })
+        } else {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            panel.setFrame(f, display: true)
+            CATransaction.commit()
+            panel.invalidateShadow()
+        }
     }
     private func frameForPanel(height pref: CGFloat) -> NSRect {
         let btn = statusItem.button, rawAnchor = btn.flatMap { v in v.window.map { $0.convertToScreen(v.convert(v.bounds, to: nil)) } }
@@ -1854,7 +1888,9 @@ final class StatusPanelController {
         let anchor = rawAnchor.flatMap { $0.height > 0 && $0.minY > vf.minY + 180 ? $0 : nil }, rawTop = max(bot + 1, min(vf.maxY, (anchor?.minY ?? vf.maxY) - Pal.menuGap))
         let top = shownTop.map { max(bot + 1, min(vf.maxY, $0)) } ?? rawTop
         panelMaxHeight = max(180, top - bot); let h = min(pref, panelMaxHeight), cx = anchor?.midX ?? vf.maxX - Pal.edgeMargin - w / 2
-        return NSRect(x: min(max((cx - w / 2).rounded(), vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin), y: top - h, width: w, height: h)
+        let rawX = min(max((cx - w / 2).rounded(), vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin)
+        let x = shownX.map { min(max($0, vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin) } ?? rawX
+        return NSRect(x: x, y: top - h, width: w, height: h)
     }
     private func installMonitors() {
         removeMonitors(); let gen = generation, clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -2224,16 +2260,19 @@ struct HomePage: View {
 
     var body: some View {
         let s = store.state, model = HeroModel(state: s, visual: visual, backlightWarning: backlightWarning)
+        let canDim = s.isOn && s.lidClosed != true && store.backlight.available
+        let showLast = !s.isOn && !s.isPaused && !ui.drawerOpen && s.lastSession != nil
+        let layoutKey = "\(visual)-\(canDim)-\(s.deadline != nil)-\(ui.drawerOpen)-\(!store.cliLeaseLabels.isEmpty)-\(showLast)-\(s.isOn && backlightWarning)"
         VStack(alignment: .leading, spacing: 0) {
             statusTile(s, model).padding(.top, 12).padding(.horizontal, 12)
             powerLine(s)
             timerSection(s, model).padding(.top, 14).padding(.horizontal, 12)
-            if !s.isOn && !s.isPaused && !ui.drawerOpen, let last = s.lastSession {
+            if showLast, let last = s.lastSession {
                 HStack(spacing: 5) {
                     Image(systemName: "clock.arrow.circlepath").font(.system(size: 10, weight: .medium)).accessibility(hidden: true)
                     Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
-                }.foregroundColor(Pal.tertiary).padding(.top, 8).padding(.horizontal, 16).accessibilityElement(children: .combine)
+                }.foregroundColor(Pal.tertiary).padding(.top, 8).padding(.horizontal, 16).accessibilityElement(children: .combine).transition(.opacity)
             }
             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 14).padding(.horizontal, 12)
             HStack {
@@ -2241,7 +2280,7 @@ struct HomePage: View {
                 Spacer()
                 Button(action: { store.quitApp() }) { HStack(spacing: 5) { Image(systemName: "power").font(.system(size: 12)).accessibility(hidden: true); Text(L("Quit", "退出")).font(.system(size: 12, weight: .medium)) }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 28) }.buttonStyle(Press(kind: .plain)).keyHint("⌘Q", ui.showKeyHints)
             }.frame(height: 36).padding(.horizontal, 10).padding(.vertical, 2)
-        }
+        }.animation(Motion.layoutAnim, value: layoutKey)
     }
 
     // MARK: Status tile — state, the single switch, and actions that only exist while on
@@ -2260,7 +2299,7 @@ struct HomePage: View {
                     if switchShown { HeroSwitch(isOn: switchOn, pressed: heroPressed && !s.isBusy).opacity(showBusy ? 0.5 : 1) }
                 }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 66).contentShape(Rectangle())
                     .background(Pal.controlHover.opacity(heroHover && !s.isBusy ? 0.5 : 0))
-            }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
+            }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed))
                 .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                 .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                 .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
@@ -2291,20 +2330,21 @@ struct HomePage: View {
                 }.padding(.horizontal, 12).padding(.vertical, 12).accessibilityElement(children: .combine)
             }
             if canDim {
-                tileDivider
-                Button(action: { store.dimScreenNow() }) {
-                    HStack(spacing: 10) {
-                        rowGlyph("display", fill: Pal.control, ink: Pal.primary.opacity(0.75))
-                        Text(L("Turn Off Screen Now", "立即熄灭屏幕")).font(.system(size: 13)).foregroundColor(Pal.primary).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true).keyHint("D", ui.showKeyHints)
-                    }.padding(.horizontal, 12).frame(height: 46).contentShape(Rectangle())
-                }.buttonStyle(Press(kind: .plain, radius: 0)).disabled(s.isBusy)
-                    .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
-                    .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
-                    .transition(.opacity)
+                VStack(spacing: 0) {
+                    tileDivider
+                    Button(action: { if !store.state.isBusy { store.dimScreenNow() } }) {
+                        HStack(spacing: 10) {
+                            rowGlyph("display", fill: Pal.control, ink: Pal.primary.opacity(0.75))
+                            Text(L("Turn Off Screen Now", "立即熄灭屏幕")).font(.system(size: 13)).foregroundColor(Pal.primary).lineLimit(1)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true).keyHint("D", ui.showKeyHints)
+                        }.padding(.horizontal, 12).frame(height: 46).contentShape(Rectangle())
+                    }.buttonStyle(Press(kind: .plain, radius: 0))
+                        .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
+                        .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
+                }.clipped().transition(.opacity)
             }
-        }.animation(Motion.toneCross, value: visual)
+        }
     }
 
     private var tileDivider: some View { Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 72) }
@@ -2358,12 +2398,14 @@ struct HomePage: View {
                 }
             }.frame(height: 16).padding(.horizontal, 4)
             Card(pad: 0) {
-                if let dl = s.deadline { countdown(dl, s, model) }
+                if let dl = s.deadline { countdown(dl, s, model).transition(.opacity) }
                 else {
-                    presets(s)
+                    presets(s).transition(.opacity)
                     if ui.drawerOpen {
-                        Rectangle().fill(Pal.hairline).frame(height: 1)
-                        drawer(s).transition(Motion.reduce ? .opacity : AnyTransition.opacity.combined(with: .offset(y: -4)))
+                        VStack(spacing: 0) {
+                            Rectangle().fill(Pal.hairline).frame(height: 1)
+                            drawer(s)
+                        }.clipped().transition(.opacity)
                     }
                 }
             }
@@ -2391,8 +2433,8 @@ struct HomePage: View {
             HStack(spacing: 6) {
                 ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
                     let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
-                    Button(action: { store.startTimer(duration: TimeInterval(mins * 60)); ui.closeDrawer() }) { Text(lbl).font(.system(size: 12.5, weight: .semibold, design: .rounded).monospacedDigit()).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }
-                        .buttonStyle(Press(kind: .control, radius: 7)).disabled(s.isBusy).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
+                    Button(action: { if !store.state.isBusy { store.startTimer(duration: TimeInterval(mins * 60)); ui.closeDrawer() } }) { Text(lbl).font(.system(size: 12.5, weight: .semibold, design: .rounded).monospacedDigit()).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }
+                        .buttonStyle(Press(kind: .control, radius: 7)).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
                 }
             }
             HStack(spacing: 0) {
@@ -2405,12 +2447,12 @@ struct HomePage: View {
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
                     }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）")).accessibility(label: Text(L("Cancel auto-off on lid open", "取消开盖自动关闭")))
                 } else if !s.isPaused {
-                    Button(action: { store.enableUntilLidOpens(); ui.closeDrawer() }) {
+                    Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
                             Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
-                    }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
+                    }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.leading, -8).keyHint("O", ui.showKeyHints)
                         .help(s.isOn ? L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）") : L("Turn StayLid on now, and turn it off automatically next time you open the lid (O)", "单次开启：合盖期间保持运行，下次开盖时自动关闭（O）"))
                 }
                 Spacer(minLength: 6)
@@ -2550,7 +2592,7 @@ struct SettingsPage: View {
                             }.padding(.horizontal, 12)
                             Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
                                 .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
-                        }.transition(.opacity)
+                        }.clipped().transition(.opacity)
                     }
                 }
                 VStack(spacing: 0) {
@@ -2577,7 +2619,7 @@ struct SettingsPage: View {
                                     .padding(.leading, 44).padding(.trailing, 12)
                             }
                             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
-                        }.transition(.opacity)
+                        }.clipped().transition(.opacity)
                     }
                 }
                 VStack(spacing: 0) {
@@ -2591,7 +2633,7 @@ struct SettingsPage: View {
                                 Image(systemName: copiedURL ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedURL ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
                             }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedURL ? L("Copied", "已复制") : L("Copy Example URL", "复制示例链接")).accessibility(label: Text(L("Copy example URL", "复制示例链接")))
                             Spacer()
-                        }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).transition(.opacity)
+                        }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).clipped().transition(.opacity)
                     }
                 }
             }.padding(.horizontal, 12)
