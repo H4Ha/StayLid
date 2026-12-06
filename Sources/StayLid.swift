@@ -44,23 +44,51 @@ enum Alerts {
         if let (t, c) = checkbox { a.showsSuppressionButton = true; a.suppressionButton?.title = t; a.suppressionButton?.state = c ? .on : .off }
         return withSurfaceDismissed { NSApp.activate(ignoringOtherApps: true); return (a.runModal(), a.suppressionButton?.state == .on) }
     }
+    private final class CopyablePromptBox: NSView {
+        private let label: NSTextField
+        init(text: String, width: CGFloat = 320) {
+            label = NSTextField(wrappingLabelWithString: text)
+            super.init(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+            wantsLayer = true
+            layer?.cornerRadius = 8
+            layer?.borderWidth = 1
+            layer?.masksToBounds = true
+
+            label.isEditable = false
+            label.isSelectable = true
+            label.drawsBackground = false
+            label.isBezeled = false
+            label.font = .systemFont(ofSize: 11.5)
+            label.textColor = .labelColor
+            label.lineBreakMode = .byWordWrapping
+            label.preferredMaxLayoutWidth = width - 20
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+                label.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+                label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            ])
+            layoutSubtreeIfNeeded()
+            let fit = fittingSize
+            frame = NSRect(x: 0, y: 0, width: width, height: max(56, ceil(fit.height)))
+            updateAppearanceColors()
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateAppearanceColors() }
+        private func updateAppearanceColors() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                self.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+                self.layer?.borderColor = NSColor.separatorColor.cgColor
+            }
+        }
+    }
     @discardableResult
     static func askWithCopyableText(_ title: String, _ msg: String, copyableText: String, buttons: [String], style: NSAlert.Style = .informational) -> NSApplication.ModalResponse {
         let a = NSAlert(); a.messageText = title; a.informativeText = msg; a.alertStyle = style
         buttons.forEach { a.addButton(withTitle: $0) }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
-        scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder; scroll.drawsBackground = true
-        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 324, height: 84))
-        tv.isEditable = false; tv.isSelectable = true; tv.drawsBackground = true
-        tv.backgroundColor = .textBackgroundColor; tv.textColor = .labelColor
-        tv.font = .systemFont(ofSize: 11.5)
-        tv.textContainerInset = NSSize(width: 6, height: 6)
-        tv.autoresizingMask = [.width]
-        tv.textContainer?.widthTracksTextView = true
-        tv.string = copyableText
-        scroll.documentView = tv
-        a.accessoryView = scroll
+        a.accessoryView = CopyablePromptBox(text: copyableText)
         return withSurfaceDismissed { NSApp.activate(ignoringOtherApps: true); return a.runModal() }
     }
 }
@@ -1728,25 +1756,34 @@ final class AppStore: NSObject, ObservableObject {
             let latest = CLIInstaller.detectState()
             DispatchQueue.main.async {
                 guard let s = self else { return }
-                s.cliBusy = false
                 s.cliStateLoaded = true
-                s.cliInstallState = latest
                 if let err = res.error {
+                    s.cliBusy = false
+                    s.cliInstallState = latest
                     Alerts.ask(L("CLI Install Failed", "命令行工具安装失败"), err)
                     return
                 }
-                guard let path = res.path else { return }
+                guard let path = res.path else {
+                    s.cliBusy = false
+                    s.cliInstallState = latest
+                    return
+                }
+                s.surface?.dismiss(animated: false)
+                s.cliInstallState = latest
                 let displayPath = path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
                 let prompt = CLIInstaller.agentPrompt
-                let choice = Alerts.askWithCopyableText(
-                    L("staylid CLI Installed", "staylid 命令行已安装"),
-                    L("Installed at \(displayPath).\n\nUsing an AI coding agent (Claude Code, Codex, Cursor, Gemini)? Copy this prompt so it automatically uses StayLid task leases:", "已安装到 \(displayPath)。\n\n如果你使用 AI 编程助手（Claude Code、Codex、Cursor、Gemini），可复制下方提示词发给它，让它自动使用 StayLid 任务级保活："),
-                    copyableText: prompt,
-                    buttons: [L("Copy AI Agent Prompt", "复制 AI Agent 提示词"), L("Done", "完成")]
-                )
-                if choice == .alertFirstButtonReturn {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(prompt, forType: .string)
+                DispatchQueue.main.async {
+                    defer { s.cliBusy = false }
+                    let choice = Alerts.askWithCopyableText(
+                        L("staylid CLI Installed", "staylid 命令行已安装"),
+                        L("Installed at \(displayPath).\n\nUsing an AI coding agent (Claude Code, Codex, Cursor, Gemini)? Copy this prompt so it automatically uses StayLid task leases:", "已安装到 \(displayPath)。\n\n如果你使用 AI 编程助手（Claude Code、Codex、Cursor、Gemini），可复制下方提示词发给它，让它自动使用 StayLid 任务级保活："),
+                        copyableText: prompt,
+                        buttons: [L("Copy AI Agent Prompt", "复制 AI Agent 提示词"), L("Done", "完成")]
+                    )
+                    if choice == .alertFirstButtonReturn {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(prompt, forType: .string)
+                    }
                 }
             }
         }
@@ -2159,26 +2196,19 @@ final class StatusPanelController {
         let (f, scr) = resolvePanelFrame(height: contentHeight)
         shownTop = f.maxY; shownX = f.minX; shownScreen = scr; requestedFrame = f
         let anim = !Motion.reduce
-        let startFrame = anim ? f.offsetBy(dx: 0, dy: 6) : f
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0
             panel.animator().alphaValue = anim ? 0 : 1
-            panel.animator().setFrame(startFrame, display: false)
+            panel.animator().setFrame(f, display: false)
         }
         panel.makeKeyAndOrderFront(nil); guard generation == gen, isShown else { return }
         if anim {
-            NSAnimationContext.runAnimationGroup({ c in
-                c.duration = 0.18
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.14
                 c.timingFunction = Motion.openCurve
                 c.allowsImplicitAnimation = true
                 panel.animator().alphaValue = 1
-                panel.animator().setFrame(f, display: false)
-            }, completionHandler: { [weak self] in
-                guard let s = self, s.generation == gen, s.isShown else { return }
-                s.panel.invalidateShadow()
-            })
-        } else {
-            panel.invalidateShadow()
+            }
         }
         installMonitors(); store?.panelVisibilityChanged(true)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in guard let s = self, s.generation == gen, s.isShown else { return }; s.statusItem.button?.highlight(true) }
@@ -2197,14 +2227,17 @@ final class StatusPanelController {
             }
             s.ui.resetForNextOpen(); s.closing = false
         }
+        let closingFrame = panel.frame
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0
+            panel.animator().setFrame(closingFrame, display: false)
+        }
         if animated && !Motion.reduce {
-            let endFrame = panel.frame.offsetBy(dx: 0, dy: 5)
             NSAnimationContext.runAnimationGroup({ c in
-                c.duration = 0.14
+                c.duration = 0.10
                 c.timingFunction = Motion.closeCurve
                 c.allowsImplicitAnimation = true
                 panel.animator().alphaValue = 0
-                panel.animator().setFrame(endFrame, display: false)
             }, completionHandler: finish)
         } else { finish() }
     }
@@ -3034,7 +3067,7 @@ struct SettingsPage: View {
                                 .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
                                 .help(L("Detected an existing staylid CLI at \(cliDisplayPath ?? ""). Manage it where it was installed (for example, Homebrew).", "检测到已安装的 staylid 命令行（\(cliDisplayPath ?? "")），请通过原安装方式（如 Homebrew 或手动路径）管理。"))
                         } else {
-                            Button(action: { withAnimation(Motion.layoutAnim) { if isManagedCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
+                            Button(action: { if isManagedCLI { withAnimation(Motion.layoutAnim) { store.uninstallCLI() } } else { store.installCLI() } }) {
                                 Text(isManagedCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                             }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.cliStateLoaded || store.cliBusy)
                         }
