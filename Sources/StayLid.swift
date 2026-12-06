@@ -2528,7 +2528,7 @@ struct HomePage: View {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("This Close Only", "本次合盖后关闭")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
                         .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then ends this one-shot hold when you reopen it. An active schedule or CLI task can keep StayLid on (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时结束本次会话。生效中的日程或命令行任务仍可让 StayLid 保持运行（O）。"))
