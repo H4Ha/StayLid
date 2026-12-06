@@ -1,6 +1,6 @@
 cask "staylid" do
-  version "1.2.0"
-  sha256 :no_check # Updated automatically by scripts/render-cask.sh on release
+  version "@VERSION@"
+  sha256 "@SHA256@"
 
   url "https://github.com/H4Ha/StayLid/releases/download/v#{version}/StayLid_v#{version}.dmg"
   name "StayLid"

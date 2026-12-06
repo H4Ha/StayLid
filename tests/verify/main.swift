@@ -616,22 +616,23 @@ func runRegressionScenarios() {
                   firedOnUnplug && noRepeat && suppressedOnLowBat && respectsToggle)
         }
 
-        // S87: Lock on lid close emits .lockScreen only on open->closed edge while active & enabled
+        // S87: Lock on lid close emits .lockScreen only on open->closed edge while active & enabled (even if displayWake updated lidClosed)
         do {
             var h = Harness()
             h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
             h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
             h.log = []
-            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true, openToClosed: true))
             let offByDefault = !h.log.contains("lockScreen")
-            h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
+            h.send(.lidChanged(closed: false, clamshellCausesSleep: true, openToClosed: false))
             h.send(.setLockOnLidClose(true))
             h.log = []
-            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            h.send(.displayWake(lidClosed: true))
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true, openToClosed: true))
             let lockedOnClose = h.log.filter { $0 == "lockScreen" }.count == 1
             h.log = []
             h.send(.lidTick(lidClosed: true, clamshellCausesSleep: true))
-            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true, openToClosed: false))
             let noRepeatOnTick = !h.log.contains("lockScreen")
             check("S87 lock on lid close triggers once on open->closed edge only when enabled",
                   offByDefault && lockedOnClose && noRepeatOnTick)
@@ -746,6 +747,167 @@ func runRegressionScenarios() {
               && URLCommand.parse(URL(string: "staylid://until-open")!) == .untilOpen
               && URLCommand.parse(URL(string: "staylid://dim?minutes=10")!) == nil
               && URLCommand.parse(URL(string: "staylid://off?minutes=10")!) == nil)
+
+        // S93: A CLI lease arriving during automatic disable retains ownership and re-enables without sleeping
+        do {
+            var s = StayLidState()
+            s.battery = BatteryReading(onBattery: false, percent: 90)
+            s.lidClosed = true
+            func send(_ e: StayLidEvent) -> [StayLidEffect] { StayLidCore.reduce(&s, event: e, now: 100) }
+            _ = send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            _ = send(.enableCompleted(ok: true))
+            _ = send(.cliLeaseChanged(count: 0, ruleAvailable: true))
+            _ = send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            let fx = send(.disableCompleted(ok: true, sleepConfirmedEnabled: true))
+            let noSleepOrDrop = !fx.contains(.sleepNow) && !fx.contains(.dropCliLeases) && fx.contains(.setSleepDisabled(true))
+            _ = send(.enableCompleted(ok: true))
+            check("S93 a CLI lease arriving during automatic disable retains ownership and re-enables",
+                  noSleepOrDrop && s.isOn && s.cliLeaseCount == 1 && !s.userHeld && !s.shouldRestoreOnLaunch)
+        }
+
+        // S94: Schedule-only and CLI-only sessions never persist restoreOnLaunch or resurrect as permanent user sessions
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            let sched = DailySchedule(enabled: true, startMinute: 1320, endMinute: 360, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            h.send(.setSchedule(sched, windowID: 1))
+            let schedNoRestore = h.s.isOn && !h.s.userHeld && !h.s.shouldRestoreOnLaunch && h.s.persistedPauseReason == nil
+            h.send(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: true))
+            let exitNoRestore = !h.s.shouldRestoreOnLaunch && h.s.persistedPauseReason == nil
+            // Simulated relaunch outside the schedule window must stay off
+            var h2 = Harness()
+            h2.s.shouldRestoreOnLaunch = h.s.shouldRestoreOnLaunch
+            h2.s.pauseReason = h.s.persistedPauseReason
+            h2.s.schedule = sched
+            h2.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h2.send(.scheduleTick(windowID: nil))
+            check("S94 schedule-only sessions never persist restoreOnLaunch or resurrect as permanent user holds",
+                  schedNoRestore && exitNoRestore && !h2.s.isOn && !h2.s.userHeld)
+        }
+
+        // S95: Paused or busy Until-Open session ends when lid opens and never resumes on recovery (anti hot-bag)
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 50), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true))
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true, openToClosed: true))
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+            let pausedOneShot = h.s.isPaused && h.s.autoOffOnLidOpen && h.s.lidClosedSeenWhileArmed
+            h.send(.lidChanged(closed: false, clamshellCausesSleep: true, openToClosed: false))
+            let clearedOnOpen = !h.s.isPaused && !h.s.autoOffOnLidOpen && !h.s.userHeld
+            h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
+            let staysOffAfterPlug = !h.s.isOn && !h.s.isBusy
+
+            // Also verify lid opening during initial enable cancels via unownedEnableReason
+            var s2 = StayLidState()
+            s2.battery = BatteryReading(onBattery: false, percent: 90)
+            s2.lidClosed = true
+            _ = StayLidCore.reduce(&s2, event: .requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true), now: 10)
+            _ = StayLidCore.reduce(&s2, event: .lidChanged(closed: false, clamshellCausesSleep: true, openToClosed: false), now: 11)
+            let fx2 = StayLidCore.reduce(&s2, event: .enableCompleted(ok: true), now: 12)
+            let cancelsAfterEnable = fx2.contains(.setSleepDisabled(false))
+            _ = StayLidCore.reduce(&s2, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 13)
+            check("S95 Until-Open ends when lid opens while paused or enabling and never auto-resumes",
+                  pausedOneShot && clearedOnOpen && staysOffAfterPlug && cancelsAfterEnable && !s2.isOn && s2.lastSession?.reason == .lidOpened)
+        }
+
+        // S96: Timer expiring during safety pause clears user hold without revoking CLI lease or schedule hold
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: 60))
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+            let pausedBoth = h.s.isPaused && h.s.userHeld && h.s.cliLeaseCount == 1
+            h.advance(70)
+            let keptLease = h.s.isPaused && !h.s.userHeld && h.s.deadline == nil && h.s.cliLeaseCount == 1
+            h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
+            let resumedForLease = h.s.isOn && !h.s.userHeld && h.s.cliLeaseCount == 1
+            check("S96 timer expiring during pause drops user hold without revoking active CLI leases",
+                  pausedBoth && keptLease && resumedForLease)
+        }
+
+        // S97: Schedule identity and boundaries across year-end and spring/fall DST
+        do {
+            let iso = ISO8601DateFormatter()
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+            let yearEnd = DailySchedule(enabled: true, startMinute: 1380, endMinute: 420, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            let dec = yearEnd.activeWindowID(at: iso.date(from: "2027-01-01T07:30:00Z")!, calendar: cal)
+            let jan = yearEnd.activeWindowID(at: iso.date(from: "2027-01-01T10:00:00Z")!, calendar: cal)
+            let spring = DailySchedule(enabled: true, startMinute: 150, endMinute: 240, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            let before = iso.date(from: "2026-03-08T09:59:59Z")!
+            let fall = DailySchedule(enabled: true, startMinute: 90, endMinute: 105, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            check("S97 schedule identity and boundaries agree across year-end and spring/fall DST",
+                  dec != nil && dec == jan
+                  && spring.nextBoundaryDelay(at: before, calendar: cal) == 1
+                  && spring.activeWindowID(at: before.addingTimeInterval(1), calendar: cal) != nil
+                  && fall.activeWindowID(at: iso.date(from: "2026-11-01T08:35:00Z")!, calendar: cal) != nil
+                  && fall.activeWindowID(at: iso.date(from: "2026-11-01T09:35:00Z")!, calendar: cal) == nil)
+        }
+
+        // S98: Unplug reminder suppressed when AC-only schedule disables StayLid, and fires on wake if unplugged during sleep
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 85), ruleAvailable: true))
+            let acSched = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+            h.send(.setSchedule(acSched, windowID: 1))
+            h.log = []
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 84), ruleAvailable: true))
+            let noReminderOnAcSchedOff = !h.s.isOn && !h.log.contains(where: { $0.contains("unplugReminder") })
+
+            var h2 = Harness()
+            h2.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 85), ruleAvailable: true))
+            h2.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            h2.log = []
+            h2.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 82), lidClosed: false, ruleAvailable: true))
+            let firesOnWakeUnplug = h2.s.isOn && h2.log.contains(where: { $0.contains("unplugReminder") })
+            check("S98 unplug reminder yields to AC-only schedule disable and catches unplug during sleep",
+                  noReminderOnAcSchedOff && firesOnWakeUnplug)
+        }
+
+        // S99: Failed scheduled enable and external pmset 0 suppress schedule fight; claimManualHold claims CLI session
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            let sched = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            h.failNextPmset = 1
+            h.send(.setSchedule(sched, windowID: 42))
+            let suppressedOnFail = !h.s.isOn && h.s.suppressedScheduleWindowID == 42
+            h.failNextPmset = 0
+            h.log = []
+            h.send(.scheduleTick(windowID: 42))
+            let noRetryStorm = !h.s.isOn && !h.log.contains(where: { $0.contains("enableFailed") })
+
+            h.send(.scheduleTick(windowID: nil))
+            h.send(.scheduleTick(windowID: 43))
+            h.send(.systemSync(sleepDisabled: false, ruleAvailable: true))
+            let suppressedOnExternal = !h.s.isOn && h.s.suppressedScheduleWindowID == 43
+
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            h.send(.claimManualHold)
+            h.send(.cliLeaseChanged(count: 0, ruleAvailable: true))
+            let claimedHold = h.s.isOn && h.s.userHeld && h.s.shouldRestoreOnLaunch
+            check("S99 schedule suppresses retry storms and external-off fights; claimManualHold takes ownership",
+                  suppressedOnFail && noRetryStorm && suppressedOnExternal && claimedHold)
+        }
+
+        // S100: Immediate safety recovery still records ended session; sanitizeLeaseLabel bounds UTF-8 to 32 bytes
+        do {
+            var s = StayLidState()
+            s.battery = BatteryReading(onBattery: false, percent: 90)
+            _ = StayLidCore.reduce(&s, event: .requestEnable(safetyConsent: false, timerDuration: nil), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true), now: 200)
+            // Plug back in while disabling so safety recovers immediately on disableCompleted
+            s.battery = BatteryReading(onBattery: false, percent: 16)
+            _ = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 220)
+            let recordedBeforeRecovery = s.lastSession?.reason == .batteryPaused && s.lastSession?.durationSeconds == 120
+            let cjk = StayLidCore.sanitizeLeaseLabel(String(repeating: "测", count: 20))
+            let utf8Bounded = cjk.utf8.count <= 32 && !cjk.isEmpty
+            check("S100 immediate safety recovery records last session and sanitizeLeaseLabel bounds UTF-8 bytes",
+                  recordedBeforeRecovery && utf8Bounded)
+        }
     }
 }
 
@@ -803,11 +965,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if fx.has(EffectMask.setSleepOn) {
         switch event {
         case .requestEnable, .setTimer: break
-        case .cliLeaseChanged, .setSchedule, .scheduleTick:
-            if before.timerExpired(at: now) && after.deadline != nil { return 6 }
-            if after.thermalGuardEnabled && after.thermal == .critical { return 24 }
         default:
-            if before.timerExpired(at: now) { return 6 }
+            if before.timerExpired(at: now) && (after.userHeld || after.deadline != nil || (after.cliLeaseCount == 0 && after.scheduleHeldWindowID == nil)) { return 6 }
             if after.thermalGuardEnabled {
                 if after.thermal == .critical { return 24 }
                 if after.thermal == .serious {
@@ -836,6 +995,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
        before.pauseReason != nil, before.pendingTimerDurationOnEnable == nil, before.pendingTimerDeadlineOnEnable == nil,
        let prevDl = before.deadline, prevDl > now, after.deadline != prevDl { return 18 }
     if case .exitCleanup(false, true) = event, !before.terminating, !before.uninstalled,
+       before.userHeld, !before.autoOffOnLidOpen, !before.pendingAutoOffOnEnable,
        case .enabling? = before.op, !before.isOn,
        let pdl = before.pendingTimerDeadlineOnEnable, after.deadline != pdl { return 19 }
     if case .exitCleanup(false, _) = event, !before.terminating, !before.uninstalled,
@@ -845,9 +1005,9 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if case .backlightDimResult(true) = event, before.terminating, !before.uninstalled,
        !(fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse)) { return 22 }
     if !after.uninstalled {
-        let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened }; return false }()
-        let expectRestore = !(after.autoOffOnLidOpen || isTransientDisabling || (!after.userHeld && after.scheduleHeldWindowID == nil && after.cliLeaseCount > 0))
-        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && (!expectRestore || after.shouldRestoreOnLaunch)) { return 25 }
+        let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened || r == .schedule }; return false }()
+        let expectRestore = after.userHeld && !after.autoOffOnLidOpen && !isTransientDisabling
+        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && after.shouldRestoreOnLaunch == expectRestore) { return 25 }
         if after.isOn && after.thermalGuardEnabled && after.thermal != .critical && !after.thermalArmed { return 26 }
         if after.isOn && after.batteryThreshold > 0 && after.battery.map({ !$0.onBattery }) == true && !after.batteryArmed { return 27 }
         if !after.isOn && !after.isBusy && !after.terminating && after.pauseReason == nil && !after.shouldRestoreOnLaunch && after.deadline != nil { return 28 }
@@ -855,11 +1015,14 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         if after.manualDimActive && (!after.isOn || after.terminating || after.lidClosed == true) { return 29 }
         // I31: lockScreen only on open->closed lidChanged while active & lockOnLidClose
         if fx.has(EffectMask.lockScreen) {
-            if case .lidChanged(true, _) = event, before.lidClosed != true, before.lockOnLidClose, before.isOn, !before.terminating {} else { return 31 }
+            if case .lidChanged(true, _, true) = event, before.lockOnLidClose, before.isOn, !before.terminating {} else { return 31 }
         }
-        // I32: unplugReminder only on AC->battery edge while active, unpaused, non-AC-Only
+        // I32: unplugReminder only on AC->battery edge (batteryChanged or wake) while active, unpaused, non-AC-Only
         if fx.has(EffectMask.unplugNotify) {
-            if case .batteryChanged(let b?, _) = event, before.unplugReminderEnabled, before.isOn, !before.isAcOnly, before.battery?.onBattery == false, b.onBattery, !after.isBusy, after.isOn {} else { return 32 }
+            var ok = false
+            if case .batteryChanged(let b?, _) = event, b.onBattery { ok = true }
+            if case .wake(_, let b?, _, _, _) = event, b.onBattery { ok = true }
+            if ok && before.unplugReminderEnabled && before.isOn && !before.isAcOnly && before.battery?.onBattery == false && !after.isBusy && after.isOn {} else { return 32 }
         }
         // I33: no dangling CLI leases when completely off, idle, not retrying restore, and unpaused
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.cliLeaseCount > 0 { return 33 }
@@ -925,7 +1088,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
             var before = s
             now += [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
             let ev: StayLidEvent
-            switch rng.int(35) {
+            switch rng.int(38) {
             case 0:
                 let durOpt: TimeInterval? = [nil, -10.0, 0.0, 60.0][rng.int(4)]
                 let dlOpt: TimeInterval? = rng.int(4) == 0 ? now + [-5.0, 60.0][rng.int(2)] : nil
@@ -940,7 +1103,9 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 6: ev = .setBatteryThreshold(thresholds[rng.int(thresholds.count)])
             case 7: ev = .setThermalGuard(rng.bool())
             case 8: ev = .thermalChanged(thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0)
-            case 9: ev = .lidChanged(closed: rng.bool(), clamshellCausesSleep: rng.bool())
+            case 9:
+                let nextClosed = rng.bool()
+                ev = .lidChanged(closed: nextClosed, clamshellCausesSleep: rng.bool(), openToClosed: nextClosed && s.lidClosed == false)
             case 10: ev = .lidDebounceFired
             case 11: ev = .lidTick(lidClosed: [nil, false, true][rng.int(3)], clamshellCausesSleep: rng.bool())
             case 12: ev = .backlightDimResult(ok: rng.bool())
@@ -969,10 +1134,15 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 31: ev = .setLockOnLidClose(rng.bool())
             case 32: ev = .setUnplugReminder(rng.bool())
             case 33: ev = .cliLeaseChanged(count: [0, 1, 2][rng.int(3)], ruleAvailable: rng.int(5) != 0)
+            case 34:
+                let sched = DailySchedule(enabled: rng.bool(), startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: rng.bool())
+                ev = .setSchedule(sched, windowID: sched.isValid && rng.bool() ? 1 : nil)
+            case 35: ev = .scheduleTick(windowID: [nil, 1, 2][rng.int(3)])
+            case 36: ev = .claimManualHold
             default:
                 if s.uninstalled { ev = .timerTick; break } // uninstalled app never relaunches
                 var persisted = StayLidState()
-                persisted.shouldRestoreOnLaunch = s.shouldRestoreOnLaunch; persisted.pauseReason = s.pauseReason
+                persisted.shouldRestoreOnLaunch = s.shouldRestoreOnLaunch; persisted.pauseReason = s.persistedPauseReason
                 persisted.deadline = s.deadline; persisted.timerTotalDuration = s.timerTotalDuration
                 persisted.batteryThreshold = s.batteryThreshold; persisted.thermalGuardEnabled = s.thermalGuardEnabled
                 let wasDimmed = s.backlightDimmed; s = persisted; before = persisted
@@ -1023,12 +1193,12 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let wid = sched.activeWindowID(at: nowD, calendar: cal)
         if !sched.isValid && wid != nil { propertyFailure = "DailySchedule invalid returned non-nil wid"; return }
         if sched.isValid {
-            guard let nd = sched.nextBoundaryDelay(at: nowD, calendar: cal), nd >= 0.5 && nd <= 86401 else {
+            guard let nd = sched.nextBoundaryDelay(at: nowD, calendar: cal), nd > 0 && nd <= 7 * 86400 + 3600 else {
                 propertyFailure = "DailySchedule nextBoundaryDelay out of bounds"; return
             }
         }
         let lbl = StayLidCore.sanitizeLeaseLabel("test_\(m)_\n\t")
-        guard !lbl.isEmpty && lbl.count <= 32 else { propertyFailure = "sanitizeLeaseLabel invalid"; return }
+        guard !lbl.isEmpty && lbl.utf8.count <= 32 else { propertyFailure = "sanitizeLeaseLabel invalid"; return }
         helperChecks += 2
     }
 }
@@ -1115,11 +1285,12 @@ func packCanonical(_ s: StayLidState, at eventTime: TimeInterval, includeThermal
             opCode = 1 + (consent ? 1 : 0) + (imm ? 2 : 0) + (silent ? 4 : 0) + fpC * 8 + attC * 24
             if thermConsent { k |= 1 << 49 }
         case .disabling(let reason, let th):
-            let rC: UInt64 = reason == .user ? 0 : (reason == .timer ? 1 : (reason == .battery ? 2 : 3))
+            let rC: UInt64 = { switch reason { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6 } }()
             let thC: UInt64 = th == 0 ? 0 : (th == StayLidState.acOnlyThreshold ? 2 : 1)
             opCode = 97 + rC * 3 + thC
         }
     }
+    if s.userHeld { k |= 1 << 50 }
     k |= (opCode & 0x7F) << 7
     @inline(__always) func tCode(_ t: TimeInterval?) -> UInt64 { t == nil ? 0 : (t! <= eventTime ? 1 : 2) }
     k |= tCode(s.deadline) << 14
@@ -1189,10 +1360,11 @@ func unpackCanonical(_ k: UInt64, origin: TimeInterval, includeThermalAndAcOnly:
     } else if opCode >= 97 {
         let v = opCode - 97
         let rC = v / 3, thC = v % 3
-        let reason: OffReason = rC == 0 ? .user : (rC == 1 ? .timer : (rC == 2 ? .battery : .thermal))
+        let reason: OffReason = { switch rC { case 0: return .user; case 1: return .timer; case 2: return .battery; case 3: return .thermal; case 4: return .lidOpened; case 5: return .schedule; default: return .cli } }()
         let th = thC == 0 ? 0 : (thC == 2 ? StayLidState.acOnlyThreshold : 20)
         s.op = .disabling(reason: reason, thresholdAtStart: th)
     }
+    s.userHeld = (k & (1 << 50)) != 0
     @inline(__always) func unTime(_ c: UInt64, nom: TimeInterval) -> TimeInterval? { c == 0 ? nil : (c == 1 ? origin : origin + nom) }
     s.deadline = unTime((k >> 14) & 0x3, nom: 100)
     s.pendingDimAt = unTime((k >> 16) & 0x3, nom: 0.5)
@@ -1606,7 +1778,7 @@ let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
 print("=== StayLid v1.2.0 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S92): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print(String(format: "1. Regression Scenarios (S1–S100): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
 print(String(format: "2. Property-Based Tests (B1–B22, I1–I33): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))

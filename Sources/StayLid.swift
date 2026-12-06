@@ -3,6 +3,7 @@
 
 import Carbon.HIToolbox
 import Cocoa
+import Darwin
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -213,6 +214,8 @@ enum CrashWatchdog {
                 if !ok && Power.sleepDisabledFast != false { Thread.sleep(forTimeInterval: 0.25); ok = Privileged.setSleepDisabled(false) }
                 Log.write(ok ? "🛡️ Watchdog restored normal sleep after unexpected exit" : "⚠️ Watchdog could not restore normal sleep after unexpected exit"); Log.flush()
             }
+            let bl = Backlight()
+            if bl.isDimmed { _ = bl.restore(wakeDisplay: false) }
         }
         _exit(0)
     }
@@ -276,7 +279,8 @@ final class Backlight {
         Log.write("Dimmed backlight (\(String(format: "%.2f", cur)))"); return true
     }
     @discardableResult func restore(wakeDisplay: Bool = true) -> Bool {
-        guard isDimmed else { return true }; guard let setFn = setFn else { defaults.removeObject(forKey: Self.savedKey); return true }
+        guard isDimmed else { return true }
+        guard let setFn = setFn else { return false }
         let saved = Float(defaults.double(forKey: Self.savedKey)), target = saved.isFinite && saved > 0.02 ? min(saved, 1) : 0.5
         let d = builtinDisplay() ?? CGDirectDisplayID(defaults.integer(forKey: Self.savedDisplayKey))
         guard setFn(d, target) == 0 && (brightness(d) ?? 0) > 0.01 else { return false }
@@ -307,31 +311,30 @@ enum ScreenLocker {
 
 final class ManualDimMonitor {
     private var timer: DispatchSourceTimer?
-    private var armedNs: UInt64 = 0, lastIdle: TimeInterval = 0
-    private let graceSeconds: TimeInterval = 1.2
 
-    private static func currentIdleSeconds() -> TimeInterval {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    private static func idleSeconds() -> TimeInterval {
+        // kCGAnyInputEventType and kCGEventTapDisabledByUserInput share UINT32_MAX.
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .tapDisabledByUserInput)
     }
 
     func start(onActivity: @escaping () -> Void) {
         guard timer == nil else { return }
-        armedNs = DispatchTime.now().uptimeNanoseconds
-        lastIdle = Self.currentIdleSeconds()
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(120), leeway: .milliseconds(30))
-        t.setEventHandler { [weak self] in
-            guard let s = self else { return }
-            let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- s.armedNs) / 1_000_000_000.0
-            let cur = Self.currentIdleSeconds()
-            if elapsed >= s.graceSeconds && (cur < 0.35 || cur + 0.12 < s.lastIdle) {
-                s.stop()
+        let armed = DispatchTime.now().uptimeNanoseconds + 350_000_000
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(350), repeating: .milliseconds(120), leeway: .milliseconds(30))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now > armed else { return }
+            let elapsed = Double(now - armed) / 1e9
+            let idle = Self.idleSeconds()
+            if !idle.isFinite || idle < 0 || idle < elapsed {
+                self.stop()
                 onActivity()
-                return
             }
-            s.lastIdle = cur
         }
-        timer = t; t.resume()
+        self.timer = timer
+        timer.resume()
     }
     func stop() { timer?.cancel(); timer = nil }
     deinit { stop() }
@@ -354,9 +357,20 @@ enum CLIProtocol {
         let exeName = URL(fileURLWithPath: arguments[0]).lastPathComponent
         if arguments.count >= 2 && arguments[1] == CrashWatchdog.flag { return false }
         if arguments.count >= 2 && arguments[1].hasPrefix("-psn_") { return false }
+        if arguments.count >= 2 && arguments[1] == "--lease-parent" { return true }
         if exeName == "staylid" { return true }
         if arguments.count >= 2 && knownSubcommands.contains(arguments[1].lowercased()) { return true }
         return false
+    }
+
+    static func configureSocket(_ fd: Int32) -> Bool {
+        let descriptorFlags = fcntl(fd, F_GETFD)
+        let statusFlags = fcntl(fd, F_GETFL)
+        var noSigPipe: Int32 = 1
+        return descriptorFlags >= 0 && statusFlags >= 0
+            && fcntl(fd, F_SETFD, descriptorFlags | FD_CLOEXEC) == 0
+            && fcntl(fd, F_SETFL, statusFlags | O_NONBLOCK) == 0
+            && setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
     static func makeSockAddr(path: String) -> (sockaddr_un, socklen_t)? {
@@ -374,29 +388,55 @@ enum CLIProtocol {
     }
 
     static func readLine(fd: Int32, maxBytes: Int = maxLineBytes, timeoutMs: Int32 = 2000) -> String? {
-        var buf: [UInt8] = []; buf.reserveCapacity(128)
+        guard maxBytes > 0, timeoutMs > 0 else { return nil }
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var bytes: [UInt8] = []
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        var byte: UInt8 = 0
-        while buf.count < maxBytes {
-            let pr = Darwin.poll(&pfd, 1, timeoutMs)
-            if pr < 0 && errno == EINTR { continue }
-            guard pr > 0 else { return nil }
-            let n = Darwin.read(fd, &byte, 1)
-            if n < 0 && errno == EINTR { continue }
-            guard n == 1 else { break }
-            if byte == UInt8(ascii: "\n") { break }
-            if byte != UInt8(ascii: "\r") { buf.append(byte) }
+
+        while bytes.count <= maxBytes {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { return nil }
+            let remaining = Int32((deadline - now + 999_999) / 1_000_000)
+            let ready = Darwin.poll(&pfd, 1, remaining)
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { return nil }
+
+            var byte: UInt8 = 0
+            let count = Darwin.read(fd, &byte, 1)
+            if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+            guard count == 1 else { return nil }
+            if byte == 10 {
+                if bytes.last == 13 { bytes.removeLast() }
+                guard !bytes.isEmpty, !bytes.contains(13) else { return nil }
+                return String(bytes: bytes, encoding: .utf8)
+            }
+            guard bytes.count < maxBytes else { return nil }
+            bytes.append(byte)
         }
-        return buf.isEmpty ? nil : String(decoding: buf, as: UTF8.self)
+        return nil
     }
 
     @discardableResult
-    static func writeLine(fd: Int32, _ text: String) -> Bool {
+    static func writeLine(fd: Int32, _ text: String, timeoutMs: Int32 = 1000) -> Bool {
         let data = Array((text + "\n").utf8)
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(1, timeoutMs)) * 1_000_000
         var sent = 0
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
         while sent < data.count {
             let n = data.withUnsafeBytes { ptr in Darwin.write(fd, ptr.baseAddress!.advanced(by: sent), data.count - sent) }
-            if n < 0 && errno == EINTR { continue }
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    guard now < deadline else { return false }
+                    let rem = Int32((deadline - now + 999_999) / 1_000_000)
+                    let pr = Darwin.poll(&pfd, 1, rem)
+                    if pr < 0 && errno == EINTR { continue }
+                    guard pr > 0 else { return false }
+                    continue
+                }
+                return false
+            }
             guard n > 0 else { return false }
             sent += n
         }
@@ -412,113 +452,227 @@ enum CLIProtocol {
 final class CLIServer {
     private let socketPath: String
     private let queue = DispatchQueue(label: "staylid.cli.server")
+    private let readers = DispatchQueue(label: "staylid.cli.readers", attributes: .concurrent)
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private var listenFD: Int32 = -1
+    private var directoryFD: Int32 = -1
+    private var lockFD: Int32 = -1
+    private var boundSocket: stat?
     private var acceptSource: DispatchSourceRead?
+    private var handshakes: [Int32: UUID] = [:]
+    private var commands: [Int32: UUID] = [:]
     private var leaseSources: [Int32: DispatchSourceRead] = [:]
     private var leaseLabels: [Int32: String] = [:]
     private var leaseOrder: [Int32] = []
+    private var pendingLeaseReplies: Set<Int32> = []
+    private var leaseGeneration: UInt64 = 0
+    private var socketName: String { (socketPath as NSString).lastPathComponent }
 
     var onCommand: ((String, @escaping (String) -> Void) -> Void)?
     var onLeasesChanged: (([String]) -> Void)?
 
-    init(socketPath: String = CLIProtocol.defaultSocketPath) { self.socketPath = socketPath }
+    init(socketPath: String = CLIProtocol.defaultSocketPath) {
+        self.socketPath = socketPath
+        queue.setSpecific(key: queueKey, value: 1)
+    }
+
+    private func onQueue<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return work() }
+        return queue.sync(execute: work)
+    }
+
+    private func unlinkBoundSocket() {
+        guard directoryFD >= 0, let bound = boundSocket else { return }
+        var current = stat()
+        if fstatat(directoryFD, socketName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+           current.st_dev == bound.st_dev, current.st_ino == bound.st_ino,
+           current.st_mode & S_IFMT == S_IFSOCK {
+            unlinkat(directoryFD, socketName, 0)
+        }
+        boundSocket = nil
+    }
 
     @discardableResult
     func start() -> Bool {
-        guard listenFD < 0 else { return true }
-        let dir = (socketPath as NSString).deletingLastPathComponent
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        _ = chmod(dir, 0o700)
-        var st = stat()
-        guard lstat(dir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
-            Log.write("⚠️ Refusing CLI socket dir with unsafe ownership/type: \(dir)"); return false
-        }
-        if lstat(socketPath, &st) == 0 {
-            guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else {
-                Log.write("⚠️ Refusing to unlink non-socket or foreign path: \(socketPath)"); return false
+        onQueue {
+            guard listenFD < 0 else { return true }
+            let dir = (socketPath as NSString).deletingLastPathComponent
+            if mkdir(dir, 0o700) != 0 && errno != EEXIST {
+                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             }
-            unlink(socketPath)
-        }
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { Log.write("⚠️ CLI socket() failed: \(errno)"); return false }
-        let flags = fcntl(fd, F_GETFD); if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
-        guard let sa = CLIProtocol.makeSockAddr(path: socketPath) else { close(fd); return false }
-        var addr = sa.0; let addrLen = sa.1
-        let bindRes = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, addrLen) }
-        }
-        guard bindRes == 0 else { Log.write("⚠️ CLI bind() failed: \(errno)"); close(fd); return false }
-        _ = chmod(socketPath, 0o600)
-        guard Darwin.listen(fd, 16) == 0 else { Log.write("⚠️ CLI listen() failed: \(errno)"); close(fd); unlink(socketPath); return false }
-        listenFD = fd
+            let directory = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard directory >= 0 else { Log.write("⚠️ Refusing CLI socket dir: \(dir)"); return false }
+            directoryFD = directory
+            var started = false
+            defer {
+                if !started {
+                    unlinkBoundSocket()
+                    if lockFD >= 0 { close(lockFD); lockFD = -1 }
+                    close(directory)
+                    directoryFD = -1
+                }
+            }
 
-        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        src.setEventHandler { [weak self] in self?.acceptOne() }
-        src.setCancelHandler { [weak self] in
-            if let s = self, s.listenFD >= 0 { close(s.listenFD); s.listenFD = -1 }
+            var info = stat()
+            guard fstat(directory, &info) == 0, info.st_uid == getuid(),
+                  info.st_mode & 0o022 == 0, fchmod(directory, 0o700) == 0 else {
+                Log.write("⚠️ Refusing CLI socket dir with unsafe ownership/permissions: \(dir)"); return false
+            }
+
+            lockFD = openat(directory, ".\(socketName).lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            var lockInfo = stat()
+            guard lockFD >= 0, fstat(lockFD, &lockInfo) == 0,
+                  lockInfo.st_mode & S_IFMT == S_IFREG, lockInfo.st_uid == getuid(),
+                  lockInfo.st_nlink == 1, lockInfo.st_mode & 0o077 == 0,
+                  flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { return false }
+
+            var entry = stat()
+            if fstatat(directory, socketName, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard entry.st_mode & S_IFMT == S_IFSOCK, entry.st_uid == getuid(),
+                      unlinkat(directory, socketName, 0) == 0 else {
+                    Log.write("⚠️ Refusing to unlink non-socket or foreign path: \(socketPath)"); return false
+                }
+            } else if errno != ENOENT {
+                return false
+            }
+
+            guard let address = CLIProtocol.makeSockAddr(path: socketPath) else { return false }
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { Log.write("⚠️ CLI socket() failed: \(errno)"); return false }
+            defer { if !started { close(fd) } }
+            guard CLIProtocol.configureSocket(fd) else { return false }
+
+            var namedDirectory = stat()
+            guard lstat(dir, &namedDirectory) == 0, namedDirectory.st_dev == info.st_dev,
+                  namedDirectory.st_ino == info.st_ino else { return false }
+            var addr = address.0
+            let result = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, address.1)
+                }
+            }
+            guard result == 0,
+                  fstatat(directory, socketName, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+                  entry.st_mode & S_IFMT == S_IFSOCK, entry.st_uid == getuid() else {
+                Log.write("⚠️ CLI bind() failed: \(errno)"); return false
+            }
+            boundSocket = entry
+            guard fchmodat(directory, socketName, 0o600, AT_SYMLINK_NOFOLLOW) == 0,
+                  Darwin.listen(fd, 16) == 0 else {
+                Log.write("⚠️ CLI listen() failed: \(errno)"); return false
+            }
+
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            source.setEventHandler { [weak self] in
+                guard let self = self, self.listenFD == fd else { return }
+                self.acceptOne()
+            }
+            source.setCancelHandler { close(fd) }
+            listenFD = fd
+            acceptSource = source
+            started = true
+            source.resume()
+            return true
         }
-        acceptSource = src; src.resume()
-        return true
     }
 
-    func stop() {
-        queue.sync {
-            dropAllLeasesLocked(notifyCallback: false)
-            if let src = acceptSource { acceptSource = nil; src.cancel() }
-            else if listenFD >= 0 { close(listenFD); listenFD = -1 }
-            var st = stat()
-            if lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() { unlink(socketPath) }
+    func stop() { onQueue { stopLocked() } }
+
+    private func stopLocked() {
+        for fd in handshakes.keys { shutdown(fd, SHUT_RDWR) }
+        handshakes.removeAll()
+        for fd in commands.keys { close(fd) }
+        commands.removeAll()
+        dropAllLeasesLocked(notifyCallback: false)
+        let source = acceptSource
+        acceptSource = nil
+        listenFD = -1
+        source?.cancel()
+        unlinkBoundSocket()
+        if lockFD >= 0 { close(lockFD); lockFD = -1 }
+        if directoryFD >= 0 { close(directoryFD); directoryFD = -1 }
+    }
+
+    private func removeLeaseLocked(_ fd: Int32) {
+        pendingLeaseReplies.remove(fd)
+        leaseOrder.removeAll { $0 == fd }
+        leaseLabels.removeValue(forKey: fd)
+        if let src = leaseSources.removeValue(forKey: fd) { src.cancel() } else { close(fd) }
+    }
+
+    func resolvePendingLeases(awake: Bool) {
+        onQueue {
+            var removed = false
+            for fd in Array(pendingLeaseReplies) {
+                pendingLeaseReplies.remove(fd)
+                if awake, let label = leaseLabels[fd], CLIProtocol.writeLine(fd: fd, "OK LEASE \(label)") { continue }
+                if !awake { _ = CLIProtocol.writeLine(fd: fd, "ERR safety_pause") }
+                removeLeaseLocked(fd)
+                removed = true
+            }
+            if removed { emitLabelsLocked() }
         }
     }
 
-    func dropAllLeases() {
-        queue.async { [weak self] in self?.dropAllLeasesLocked(notifyCallback: true) }
-    }
+    func dropAllLeases() { onQueue { dropAllLeasesLocked(notifyCallback: true) } }
 
     private func dropAllLeasesLocked(notifyCallback: Bool) {
-        let fds = leaseOrder
-        leaseOrder.removeAll(); leaseLabels.removeAll()
-        for fd in fds {
-            _ = CLIProtocol.writeLine(fd: fd, "CANCELLED")
-            if let src = leaseSources.removeValue(forKey: fd) { src.cancel() } else { close(fd) }
+        leaseGeneration &+= 1
+        for fd in Array(leaseOrder) {
+            _ = CLIProtocol.writeLine(fd: fd, pendingLeaseReplies.contains(fd) ? "ERR cancelled" : "CANCELLED")
+            removeLeaseLocked(fd)
         }
         if notifyCallback { emitLabelsLocked() }
     }
 
     private func emitLabelsLocked() {
+        let generation = leaseGeneration
         let labels = leaseOrder.compactMap { leaseLabels[$0] }
-        let cb = onLeasesChanged
-        DispatchQueue.main.async { cb?(labels) }
+        let callback = onLeasesChanged
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.onQueue({ self.leaseGeneration == generation }) else { return }
+            callback?(labels)
+        }
     }
 
     private func acceptOne() {
         guard listenFD >= 0 else { return }
         let cfd = Darwin.accept(listenFD, nil, nil)
         guard cfd >= 0 else { return }
-        let fl = fcntl(cfd, F_GETFD); if fl >= 0 { _ = fcntl(cfd, F_SETFD, fl | FD_CLOEXEC) }
-        var noSigPipe: Int32 = 1; _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        guard CLIProtocol.peerMatchesCurrentUID(fd: cfd) else { close(cfd); return }
-        guard let line = CLIProtocol.readLine(fd: cfd, timeoutMs: 1500) else { close(cfd); return }
+        guard CLIProtocol.configureSocket(cfd), CLIProtocol.peerMatchesCurrentUID(fd: cfd),
+              handshakes.count + commands.count < 16 else { close(cfd); return }
+        let token = UUID(), q = queue
+        handshakes[cfd] = token
+        readers.async { [weak self] in
+            let line = CLIProtocol.readLine(fd: cfd, timeoutMs: 1500)
+            q.async { [weak self] in
+                guard let self = self, self.handshakes.removeValue(forKey: cfd) == token, let line = line else {
+                    close(cfd)
+                    return
+                }
+                self.handleLine(line, fd: cfd)
+            }
+        }
+    }
 
+    private func handleLine(_ line: String, fd cfd: Int32) {
         if line == "HOLD" || line.hasPrefix("HOLD ") {
             guard leaseOrder.count < StayLidState.maxCliLeases else {
                 _ = CLIProtocol.writeLine(fd: cfd, "ERR max_leases"); close(cfd); return
             }
             let rawLabel = line.count > 5 ? String(line.dropFirst(5)) : "task"
             let label = StayLidCore.sanitizeLeaseLabel(rawLabel)
-            guard CLIProtocol.writeLine(fd: cfd, "OK LEASE \(label)") else { close(cfd); return }
+            pendingLeaseReplies.insert(cfd)
             leaseOrder.append(cfd); leaseLabels[cfd] = label
             let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: queue)
             rsrc.setEventHandler { [weak self] in
                 var discard = [UInt8](repeating: 0, count: 64)
                 let n = Darwin.read(cfd, &discard, discard.count)
+                if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { return }
                 if n <= 0 {
-                    guard let s = self else { return }
-                    s.leaseOrder.removeAll { $0 == cfd }
-                    s.leaseLabels.removeValue(forKey: cfd)
-                    if let src = s.leaseSources.removeValue(forKey: cfd) { src.cancel() }
-                    s.emitLabelsLocked()
+                    guard let self = self else { return }
+                    self.removeLeaseLocked(cfd)
+                    self.emitLabelsLocked()
                 }
             }
             rsrc.setCancelHandler { close(cfd) }
@@ -527,26 +681,50 @@ final class CLIServer {
             return
         }
 
-        guard let handler = onCommand else { _ = CLIProtocol.writeLine(fd: cfd, "ERR unavailable"); close(cfd); return }
-        DispatchQueue.main.async {
-            handler(line) { reply in
-                self.queue.async { _ = CLIProtocol.writeLine(fd: cfd, reply); close(cfd) }
+        guard let handler = onCommand else {
+            _ = CLIProtocol.writeLine(fd: cfd, "ERR unavailable")
+            close(cfd)
+            return
+        }
+        let token = UUID(), q = queue
+        commands[cfd] = token
+        q.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self = self, self.commands[cfd] == token else { return }
+            self.commands.removeValue(forKey: cfd)
+            close(cfd)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.onQueue({ self.commands[cfd] == token }) else { return }
+            handler(line) { [weak self] reply in
+                q.async { [weak self] in
+                    guard let self = self, self.commands[cfd] == token else { return }
+                    self.commands.removeValue(forKey: cfd)
+                    _ = CLIProtocol.writeLine(fd: cfd, reply)
+                    close(cfd)
+                }
             }
         }
     }
-    deinit { stop() }
+
+    // Never queue.sync in deinit: the last strong reference can be dropped on `queue` itself.
+    deinit { stopLocked() }
 }
 
 enum CLIInstaller {
     static let usrLocalPath = "/usr/local/bin/staylid"
     static var userLocalPath: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/staylid").path }
     static var candidates: [String] { [usrLocalPath, userLocalPath] }
+    private static let managedPathKey = "cliManagedPath"
+    private static let managedDestinationKey = "cliManagedDestination"
 
-    static func pointsToStayLid(_ linkPath: String) -> Bool {
-        guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath) else { return false }
-        return dest.hasSuffix("/StayLid.app/Contents/MacOS/StayLid") || dest == Bundle.main.executablePath
+    static var installedPath: String? {
+        let defaults = UserDefaults.standard
+        guard let path = defaults.string(forKey: managedPathKey), candidates.contains(path),
+              let destination = defaults.string(forKey: managedDestinationKey),
+              (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) == destination
+        else { return nil }
+        return path
     }
-    static var installedPath: String? { candidates.first { pointsToStayLid($0) } }
     static var isInStandardPath: Bool {
         guard let p = installedPath else { return false }
         let dir = (p as NSString).deletingLastPathComponent
@@ -567,49 +745,108 @@ enum CLIInstaller {
             catch { return (nil, error.localizedDescription) }
             target = userLocalPath
         }
-        if fm.fileExists(atPath: target) || (try? fm.destinationOfSymbolicLink(atPath: target)) != nil {
-            guard pointsToStayLid(target) else {
-                return (nil, L("A different file already exists at \(target).", "\(target) 已存在其他文件，未覆盖。"))
-            }
-            try? fm.removeItem(atPath: target)
+        if installedPath == target { return (target, nil) }
+        do {
+            try fm.createSymbolicLink(atPath: target, withDestinationPath: exe)
+            UserDefaults.standard.set(target, forKey: managedPathKey)
+            UserDefaults.standard.set(exe, forKey: managedDestinationKey)
+            return (target, nil)
+        } catch {
+            return (nil, error.localizedDescription)
         }
-        do { try fm.createSymbolicLink(atPath: target, withDestinationPath: exe); return (target, nil) }
-        catch { return (nil, error.localizedDescription) }
     }
 
     static func uninstall() {
-        let fm = FileManager.default
-        for p in candidates where pointsToStayLid(p) { try? fm.removeItem(atPath: p) }
+        guard let path = installedPath, Darwin.unlink(path) == 0 else { return }
+        UserDefaults.standard.removeObject(forKey: managedPathKey)
+        UserDefaults.standard.removeObject(forKey: managedDestinationKey)
     }
 }
 
 enum CLIClient {
-    private static var childPidToForward: pid_t = 0
-    private static var stopRequested: sig_atomic_t = 0
+    final class PIDWatcher {
+        private let queue: Int32
+        private let pid: pid_t
+
+        private static func identity(_ pid: pid_t) -> (UInt64, UInt64)? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+            return (info.pbi_start_tvsec, info.pbi_start_tvusec)
+        }
+
+        init?(_ pid: pid_t) {
+            guard pid > 1, let before = Self.identity(pid) else { return nil }
+            let fd = kqueue()
+            guard fd >= 0 else { return nil }
+            var change = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
+                                flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT),
+                                data: 0, udata: nil)
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+                  kevent(fd, &change, 1, nil, 0, nil) == 0,
+                  let after = Self.identity(pid), before == after else {
+                close(fd)
+                return nil
+            }
+            self.queue = fd
+            self.pid = pid
+        }
+
+        func wait(timeoutSeconds: Int? = nil) -> Bool {
+            while true {
+                var event = kevent()
+                var timeout = timespec(tv_sec: timeoutSeconds ?? 0, tv_nsec: 0)
+                let count = withUnsafePointer(to: &timeout) {
+                    kevent(queue, nil, 0, &event, 1, timeoutSeconds == nil ? nil : $0)
+                }
+                if count < 0 && errno == EINTR { continue }
+                return count == 1 && event.ident == UInt(pid)
+                    && event.filter == Int16(EVFILT_PROC)
+                    && event.flags & UInt16(EV_ERROR) == 0
+                    && event.fflags & UInt32(NOTE_EXIT) != 0
+            }
+        }
+
+        deinit { close(queue) }
+    }
+
+    static var appBundleURL: URL? {
+        if Bundle.main.bundleURL.pathExtension == "app" { return Bundle.main.bundleURL }
+        guard let resolved = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
+        let candidate = resolved.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return candidate.pathExtension == "app" ? candidate : nil
+    }
 
     static func connect(socketPath: String = CLIProtocol.defaultSocketPath) -> Int32? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
-        var noSigPipe: Int32 = 1; _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        guard CLIProtocol.configureSocket(fd) else { close(fd); return nil }
         guard let sa = CLIProtocol.makeSockAddr(path: socketPath) else { close(fd); return nil }
         var addr = sa.0; let addrLen = sa.1
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, addrLen) }
         }
-        guard rc == 0 else { close(fd); return nil }
+        if rc != 0 {
+            guard errno == EINPROGRESS else { close(fd); return nil }
+            var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var error: Int32 = 0
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            guard Darwin.poll(&event, 1, 1000) == 1,
+                  getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0,
+                  error == 0 else { close(fd); return nil }
+        }
+        guard CLIProtocol.peerMatchesCurrentUID(fd: fd) else { close(fd); return nil }
         return fd
     }
 
     private static func connectOrLaunchApp(socketPath: String = CLIProtocol.defaultSocketPath) -> Int32? {
         if let fd = connect(socketPath: socketPath) { return fd }
-        let bundlePath = Bundle.main.bundlePath
-        if bundlePath.hasSuffix(".app") {
-            _ = run("/usr/bin/open", ["-g", "-a", bundlePath])
-            let deadline = Date().addingTimeInterval(3.0)
-            while Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.1)
-                if let fd = connect(socketPath: socketPath) { return fd }
-            }
+        guard let bundlePath = appBundleURL?.path else { return nil }
+        guard run("/usr/bin/open", ["-g", "-a", bundlePath]).status == 0 else { return nil }
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+            if let fd = connect(socketPath: socketPath) { return fd }
         }
         return nil
     }
@@ -618,29 +855,7 @@ enum CLIClient {
         guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else { return nil }
         defer { close(fd) }
         guard CLIProtocol.writeLine(fd: fd, command) else { return nil }
-        return CLIProtocol.readLine(fd: fd, timeoutMs: 3000)
-    }
-
-    static func waitForPIDExit(_ pid: pid_t) {
-        let kq = kqueue()
-        if kq >= 0 {
-            defer { close(kq) }
-            var ev = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
-            if kevent(kq, &ev, 1, nil, 0, nil) == 0 {
-                while stopRequested == 0 {
-                    var out = kevent()
-                    var ts = timespec(tv_sec: 0, tv_nsec: 250_000_000)
-                    let n = kevent(kq, nil, 0, &out, 1, &ts)
-                    if n > 0 { return }
-                    if n < 0 && errno != EINTR { break }
-                }
-                return
-            }
-        }
-        while stopRequested == 0 {
-            if kill(pid, 0) != 0 && errno == ESRCH { return }
-            Thread.sleep(forTimeInterval: 0.25)
-        }
+        return CLIProtocol.readLine(fd: fd, maxBytes: 4096, timeoutMs: 3000)
     }
 
     private static func usage() -> String {
@@ -666,7 +881,8 @@ enum CLIClient {
         case "help", "--help", "-h":
             print(usage()); exit(0)
         case "version", "--version", "-v":
-            let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+            let v = (appBundleURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String })
+                ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "unknown"
             print("StayLid \(v)"); exit(0)
         case "status":
             guard let reply = sendOneShot("STATUS", launchIfNeeded: false) else {
@@ -692,26 +908,39 @@ enum CLIClient {
         case "dim":
             guard let reply = sendOneShot("DIM") else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
             print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+        case "--lease-parent":
+            let parent = getppid()
+            guard args.count == 3, pid_t(args[1]) == parent,
+                  let watcher = PIDWatcher(parent), getppid() == parent else { exit(1) }
+            _ = setpgid(0, 0)
+            guard let fd = connectOrLaunchApp() else { exit(1) }
+            guard CLIProtocol.writeLine(fd: fd, "HOLD \(StayLidCore.sanitizeLeaseLabel(args[2]))"),
+                  CLIProtocol.readLine(fd: fd, timeoutMs: 8000)?.hasPrefix("OK LEASE ") == true,
+                  CLIProtocol.writeLine(fd: STDOUT_FILENO, "OK") else {
+                close(fd)
+                exit(1)
+            }
+            close(STDOUT_FILENO)
+            let ended = watcher.wait()
+            close(fd)
+            exit(ended ? 0 : 1)
         case "watch":
             guard args.count >= 2, let rawPid = Int32(args[1]), rawPid > 1 else {
                 fputs("Usage: staylid watch <pid> [--label NAME]\n", stderr); exit(2)
             }
-            guard kill(rawPid, 0) == 0 || errno == EPERM else {
-                fputs("Process \(rawPid) is not running.\n", stderr); exit(1)
+            guard let watcher = PIDWatcher(rawPid) else {
+                fputs("Cannot watch the specified process.\n", stderr); exit(1)
             }
             var label = "pid \(rawPid)"
             if let idx = args.firstIndex(of: "--label"), idx + 1 < args.count { label = args[idx + 1] }
             guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
             guard CLIProtocol.writeLine(fd: fd, "HOLD \(StayLidCore.sanitizeLeaseLabel(label))"),
-                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 3000), reply.hasPrefix("OK") else {
+                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
                 close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
             }
-            stopRequested = 0
-            let handler: @convention(c) (Int32) -> Void = { _ in CLIClient.stopRequested = 1 }
-            signal(SIGINT, handler); signal(SIGTERM, handler); signal(SIGHUP, handler)
-            waitForPIDExit(rawPid)
+            let ended = watcher.wait()
             close(fd)
-            exit(0)
+            exit(ended ? 0 : 1)
         case "run":
             var idx = 1, customLabel: String? = nil
             while idx < args.count {
@@ -722,30 +951,35 @@ enum CLIClient {
             guard idx < args.count else { fputs("Usage: staylid run [--label NAME] -- <command> [args...]\n", stderr); exit(2) }
             let cmdArgs = Array(args[idx...])
             let label = customLabel ?? URL(fileURLWithPath: cmdArgs[0]).lastPathComponent
-            guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            guard CLIProtocol.writeLine(fd: fd, "HOLD \(StayLidCore.sanitizeLeaseLabel(label))"),
-                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 3000), reply.hasPrefix("OK") else {
-                close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
+            let ready = Pipe()
+            let helper = Process()
+            guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() ?? Bundle.main.executableURL else { exit(1) }
+            helper.executableURL = executable
+            helper.arguments = ["--lease-parent", String(getpid()), label]
+            helper.standardInput = FileHandle.nullDevice
+            helper.standardOutput = ready
+            do { try helper.run() }
+            catch { fputs("Could not start StayLid lease helper.\n", stderr); exit(1) }
+
+            try? ready.fileHandleForWriting.close()
+            let acknowledgement = CLIProtocol.readLine(fd: ready.fileHandleForReading.fileDescriptor, timeoutMs: 12000)
+            try? ready.fileHandleForReading.close()
+            guard acknowledgement == "OK" else {
+                if helper.isRunning { helper.terminate() }
+                helper.waitUntilExit()
+                fputs("StayLid did not grant an awake lease.\n", stderr)
+                exit(1)
             }
-            let proc = Process()
-            if cmdArgs[0].contains("/") {
-                proc.executableURL = URL(fileURLWithPath: cmdArgs[0])
-                proc.arguments = Array(cmdArgs.dropFirst())
-            } else {
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                proc.arguments = cmdArgs
+
+            var argv = cmdArgs.map { strdup($0) }
+            guard argv.allSatisfy({ $0 != nil }) else { exit(1) }
+            argv.append(nil)
+            let error = argv.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                execvp(buffer[0]!, buffer.baseAddress!)
+                return errno
             }
-            do { try proc.run() } catch { close(fd); fputs("Failed to launch \(cmdArgs[0]): \(error.localizedDescription)\n", stderr); exit(127) }
-            childPidToForward = proc.processIdentifier
-            let fwd: @convention(c) (Int32) -> Void = { sig in
-                let p = CLIClient.childPidToForward
-                if p > 0 { kill(p, sig) }
-            }
-            signal(SIGINT, fwd); signal(SIGTERM, fwd); signal(SIGHUP, fwd)
-            proc.waitUntilExit()
-            childPidToForward = 0
-            close(fd)
-            exit(proc.terminationReason == .uncaughtSignal ? (128 + proc.terminationStatus) : proc.terminationStatus)
+            fputs("Could not execute \(cmdArgs[0]): \(String(cString: strerror(error)))\n", stderr)
+            exit(error == ENOENT ? 127 : 126)
         default:
             fputs("Unknown subcommand: \(sub)\n\n\(usage())\n", stderr); exit(2)
         }
@@ -753,7 +987,7 @@ enum CLIClient {
 }
 
 final class LidWatcher {
-    var onChange: ((Bool) -> Void)?, onTick: (() -> Void)?
+    var onChange: ((Bool, Bool) -> Void)?, onTick: (() -> Void)?
     private var lastClosed: Bool?, port: IONotificationPortRef?, notifier: io_object_t = 0, timer: Timer?
     func start() {
         guard timer == nil else { return }; lastClosed = nil
@@ -770,7 +1004,7 @@ final class LidWatcher {
         DispatchQueue.main.async { [self] in if n != 0 { IOObjectRelease(n) }; if let p = p { IONotificationPortDestroy(p) }; withExtendedLifetime(self) {} }
     }
     deinit { timer?.invalidate(); if notifier != 0 { IOObjectRelease(notifier) }; if let p = port { IONotificationPortDestroy(p) } }
-    func check() { guard timer != nil, let c = Power.lidClosed, c != lastClosed else { return }; lastClosed = c; onChange?(c) }
+    func check() { guard timer != nil, let c = Power.lidClosed, c != lastClosed else { return }; let wasOpen = lastClosed == false; lastClosed = c; onChange?(c, wasOpen && c) }
 }
 
 final class PowerSourceWatcher {
@@ -902,7 +1136,7 @@ final class AppStore: NSObject, ObservableObject {
         } else { shortcut = (defaults.object(forKey: "hotkeyEnabled") as? Bool) == false ? nil : .defaultShortcut }
 
         cleanupLegacyTmp()
-        lidWatcher.onChange = { [weak self] c in self?.dispatch(.lidChanged(closed: c, clamshellCausesSleep: Power.clamshellCausesSleep)) }
+        lidWatcher.onChange = { [weak self] c, openToClosed in self?.dispatch(.lidChanged(closed: c, clamshellCausesSleep: Power.clamshellCausesSleep, openToClosed: openToClosed)) }
         lidWatcher.onTick = { [weak self] in self?.dispatch(.lidTick(lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep)) }
         powerWatcher.onChange = { [weak self] in self?.dispatch(.batteryChanged(Power.battery(), ruleAvailable: Privileged.anyRuleAvailable)) }
         hotKey.onTrigger = { [weak self] in DispatchQueue.main.async { guard let s = self, s.hotkeyRegistered, Alerts.modalDepth == 0 else { return }; s.toggleFromUser() } }
@@ -932,6 +1166,7 @@ final class AppStore: NSObject, ObservableObject {
             nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.thermalChanged(Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable)) },
             nc.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.reconcileTimersAndWatchers(); if s.state.deadline != nil { s.dispatch(.timerTick) }; s.evaluateScheduleNow() },
+            nc.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in self?.evaluateScheduleNow() },
         ]
         if Privileged.legacyRulePresent { let d = defaults.double(forKey: "upgradeDeclinedAt"); if d == 0 || Date().timeIntervalSince1970 - d > 7 * 86400 { DispatchQueue.main.async { [weak self] in self?.offerSecurityUpgrade() } } }
     }
@@ -991,10 +1226,17 @@ final class AppStore: NSObject, ObservableObject {
         }
         let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970)
         if next != state { state = next }
-        reconcileTimersAndWatchers(); fx.forEach(execute); refreshStatusBar()
+        reconcileTimersAndWatchers(); fx.forEach(execute)
+        if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true) }
+        else if !state.isBusy && state.isPaused { cliServer.resolvePendingLeases(awake: false) }
+        applyNotificationOff()
+        refreshStatusBar()
     }
     private func syncNow() {
         guard !state.terminating, !state.uninstalled else { return }
+        if state.schedule.isValid, state.schedule.activeWindowID(at: Date()) != state.currentScheduleWindowID {
+            evaluateScheduleNow()
+        }
         let rule = Privileged.anyRuleAvailable
         dispatch(.batteryChanged(Power.battery(), ruleAvailable: rule))
         if let dl = state.deadline, Date().timeIntervalSince1970 >= dl { dispatch(.timerTick) }
@@ -1013,8 +1255,9 @@ final class AppStore: NSObject, ObservableObject {
     }
     private func persistState() {
         let sb: (Bool, String) -> Void = { v, k in if v { self.defaults.set(true, forKey: k) } else { self.defaults.removeObject(forKey: k) } }
-        sb(state.shouldRestoreOnLaunch, "restoreOnLaunch"); sb(state.pausedForLowBattery, "pausedForLowBattery")
-        if let pr = state.pauseReason { defaults.set(pr.rawValue, forKey: "pauseReason") } else { defaults.removeObject(forKey: "pauseReason") }
+        let persistedPause = state.persistedPauseReason
+        sb(state.shouldRestoreOnLaunch, "restoreOnLaunch"); sb(persistedPause == .battery, "pausedForLowBattery")
+        if let pr = persistedPause { defaults.set(pr.rawValue, forKey: "pauseReason") } else { defaults.removeObject(forKey: "pauseReason") }
         if let dl = state.deadline { defaults.set(dl, forKey: "autoOffDeadline"); defaults.set(state.timerTotalDuration, forKey: "autoOffTotalDuration") }
         else { defaults.removeObject(forKey: "autoOffDeadline"); defaults.removeObject(forKey: "autoOffTotalDuration") }
         defaults.set(state.batteryThreshold, forKey: "batteryThreshold"); defaults.set(state.thermalGuardEnabled, forKey: "thermalGuardEnabled")
@@ -1040,10 +1283,11 @@ final class AppStore: NSObject, ObservableObject {
         if let pr = state.pendingRestore { let w = DispatchWorkItem { [weak self] in self?.dispatch(.restoreRetryFired(ruleAvailable: Privileged.anyRuleAvailable)) }; retryWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, pr.at - Date().timeIntervalSince1970), execute: w) }
         if running && state.manualDimActive { manualDimMonitor.start { [weak self] in self?.dispatch(.userInputWhileManualDim) } }
         else { manualDimMonitor.stop() }
-        scheduleTimer?.cancel(); scheduleTimer = nil
-        if running, let delay = state.schedule.nextBoundaryDelay(at: Date()) {
+        if !running {
+            scheduleTimer?.cancel(); scheduleTimer = nil
+        } else if scheduleTimer == nil, let delay = state.schedule.nextBoundaryDelay(at: Date()) {
             let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(wallDeadline: .now() + delay, leeway: .seconds(2))
+            t.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(250))
             t.setEventHandler { [weak self] in self?.evaluateScheduleNow() }
             scheduleTimer = t; t.resume()
         }
@@ -1106,8 +1350,19 @@ final class AppStore: NSObject, ObservableObject {
         }; surface?.toggle()
     }
     private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn }
+    private var notificationOffPending = false
     func toggleFromUser() { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil) } }
-    func disableFromNotification() { guard !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) } }
+    func disableFromNotification() {
+        guard canUpdateLoginItem else { return }
+        notificationOffPending = true
+        applyNotificationOff()
+    }
+    private func applyNotificationOff() {
+        guard notificationOffPending, canUpdateLoginItem, !state.isBusy else { return }
+        notificationOffPending = false
+        if state.isOn { dispatch(.requestDisable) }
+        else { dispatch(.cancelSafetyPause) }
+    }
     func startTimer(duration: TimeInterval, deadline: Date? = nil) {
         guard !manualEnable.isOpen, !state.terminating else { return }; let end = deadline?.timeIntervalSince1970
         if state.isOn { dispatch(.setTimer(duration: duration, deadline: end)) } else { enableWithChecks(timerDuration: deadline == nil ? duration : nil, timerDeadline: end) }
@@ -1122,9 +1377,11 @@ final class AppStore: NSObject, ObservableObject {
         if state.isOn { dispatch(.requestManualDim) } else { enableWithChecks(timerDuration: nil, manualDim: true) }
     }
     func updateSchedule(_ sched: DailySchedule) {
+        scheduleTimer?.cancel(); scheduleTimer = nil
         dispatch(.setSchedule(sched, windowID: sched.activeWindowID(at: Date())))
     }
     func evaluateScheduleNow() {
+        scheduleTimer?.cancel(); scheduleTimer = nil
         guard !state.terminating, !state.uninstalled else { return }
         dispatch(.scheduleTick(windowID: state.schedule.activeWindowID(at: Date())))
     }
@@ -1134,9 +1391,31 @@ final class AppStore: NSObject, ObservableObject {
         if let err = res.error { Alerts.ask(L("CLI Install Failed", "命令行工具安装失败"), err) }
     }
     func uninstallCLI() { CLIInstaller.uninstall(); cliInstalledPath = CLIInstaller.installedPath }
+    private func cliEnableError() -> String? {
+        guard Privileged.anyRuleAvailable else { return "ERR missing_rule" }
+        var sampled = state
+        sampled.battery = Power.battery()
+        sampled.thermal = Power.thermalLevel
+        if sampled.needsThermalConsent() || (sampled.pausedForThermal && !sampled.isThermalRecovered()) {
+            return "ERR thermal"
+        }
+        if sampled.batteryThreshold > 0 && sampled.battery == nil {
+            return "ERR battery_unavailable"
+        }
+        if sampled.needsLowBatteryConsent() || (sampled.pausedForLowBattery && !sampled.isBatteryRecovered()) {
+            return "ERR battery"
+        }
+        return nil
+    }
     private func handleCLICommand(_ line: String, reply: @escaping (String) -> Void) {
         let parts = line.split(separator: " ").map(String.init)
         guard let cmd = parts.first?.uppercased() else { reply("ERR empty"); return }
+        if cmd != "STATUS" {
+            guard canUpdateLoginItem, !state.isBusy, !manualEnable.isOpen, Alerts.modalDepth == 0 else {
+                reply("ERR busy")
+                return
+            }
+        }
         switch cmd {
         case "STATUS":
             let phase = state.isOn ? "active" : (state.pausedForLowBattery ? "paused:battery" : (state.pausedForThermal ? "paused:thermal" : "off"))
@@ -1145,33 +1424,64 @@ final class AppStore: NSObject, ObservableObject {
             let extra = (rem > 0 ? " timer=\(StayLidCore.formatCompactBadge(TimeInterval(rem)))" : "") + (state.autoOffOnLidOpen ? " until_open=1" : "") + (cliLeaseLabels.isEmpty ? "" : " leases=\(cliLeaseLabels.count)(\(cliLeaseLabels.joined(separator: ",")))")
             reply("OK status=\(phase) battery=\(bat)\(extra)")
         case "ON":
-            guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
-            if parts.count >= 2 && parts[1].uppercased() == "UNTIL_OPEN" {
-                if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true)) }
-                reply("OK until_open"); return
+            guard parts.count <= 2 else { reply("ERR usage"); return }
+            if let error = cliEnableError() { reply(error); return }
+            if parts.count == 1 {
+                if state.isOn {
+                    dispatch(.claimManualHold)
+                    reply("OK on")
+                } else {
+                    dispatch(.requestEnable(safetyConsent: false, timerDuration: nil))
+                    reply("OK accepted")
+                }
+            } else if parts[1].uppercased() == "UNTIL_OPEN" {
+                if state.isOn {
+                    dispatch(.setAutoOffOnLidOpen(true))
+                    reply("OK until_open")
+                } else {
+                    dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true))
+                    reply("OK accepted")
+                }
+            } else if let minutes = Int(parts[1]), minutes > 0 {
+                let duration = TimeInterval(min(1440, minutes) * 60)
+                if state.isOn {
+                    dispatch(.setTimer(duration: duration))
+                    reply("OK timer=\(min(1440, minutes))m")
+                } else {
+                    dispatch(.requestEnable(safetyConsent: false, timerDuration: duration))
+                    reply("OK accepted")
+                }
+            } else {
+                reply("ERR usage")
             }
-            if parts.count >= 2, let mins = Int(parts[1]), mins >= 1 {
-                let dur = TimeInterval(min(1440, mins) * 60)
-                if state.isOn { dispatch(.setTimer(duration: dur)) } else { dispatch(.requestEnable(safetyConsent: false, timerDuration: dur)) }
-                reply("OK timer=\(min(1440, mins))m"); return
+        case "OFF",
+             "TOGGLE" where state.isOn:
+            guard parts.count == 1 else { reply("ERR usage"); return }
+            if state.isOn {
+                dispatch(.requestDisable)
+                reply("OK accepted")
+            } else {
+                dispatch(.cancelSafetyPause)
+                reply("OK off")
             }
-            if !state.isOn { dispatch(.requestEnable(safetyConsent: false, timerDuration: nil)) }
-            reply("OK on")
-        case "OFF":
-            if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) }
-            reply("OK off")
         case "TOGGLE":
-            if state.isOn { dispatch(.requestDisable); reply("OK off") }
-            else {
-                guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
-                dispatch(.requestEnable(safetyConsent: false, timerDuration: nil)); reply("OK on")
-            }
+            guard parts.count == 1 else { reply("ERR usage"); return }
+            if let error = cliEnableError() { reply(error); return }
+            dispatch(.requestEnable(safetyConsent: false, timerDuration: nil))
+            reply("OK accepted")
         case "DIM":
-            guard backlight.available else { reply("ERR backlight_unavailable"); return }
-            if state.isOn { dispatch(.requestManualDim); reply("OK dim") }
-            else {
-                guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
-                dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true)); reply("OK dim")
+            guard parts.count == 1 else { reply("ERR usage"); return }
+            guard backlight.available, Power.lidClosed == false else {
+                reply("ERR backlight_unavailable")
+                return
+            }
+            if state.isOn {
+                dispatch(.requestManualDim)
+                reply(state.manualDimActive && state.backlightDimmed ? "OK dim" : "ERR dim_failed")
+            } else {
+                if let error = cliEnableError() { reply(error); return }
+                dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true))
+                reply("OK accepted")
             }
         default: reply("ERR unknown_command")
         }
@@ -1245,6 +1555,7 @@ final class AppStore: NSObject, ObservableObject {
         let finish = { [self] in
             surface?.dismiss(animated: false); cliServer.stop(); CLIInstaller.uninstall()
             if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }; Log.removeAll()
+            _ = rmdir(CLIProtocol.supportDir.path)
             let url = Bundle.main.bundleURL
             NSWorkspace.shared.recycle([url]) { _, err in DispatchQueue.main.async { if err != nil { Alerts.ask(L("Cleanup Complete", "清理完成"), L("System settings were restored. Please drag StayLid.app to Trash manually:\n\(url.path)", "系统设置已恢复，请手动将 StayLid 拖到废纸篓：\n\(url.path)")) }; NSApp.terminate(nil) } }
         }
@@ -2034,7 +2345,7 @@ struct HomePage: View {
         return s.thermalGuardEnabled ? L("Thermal pressure: \(name). StayLid pauses at Critical.", "系统温度：\(name)。达到「过热」时 StayLid 会暂停。") : L("Thermal pressure: \(name). Overheat Pause is off.", "系统温度：\(name)。过热暂停已关闭。")
     }
     private func lastSessionLine(_ ls: LastSessionSummary) -> String {
-        let dur = StayLidCore.formatCompactBadge(max(60, ls.durationSeconds))
+        let dur = StayLidCore.formatCompactBadge(ls.durationSeconds)
         let at = Pal.clockFmt.string(from: Date(timeIntervalSince1970: ls.endedAt))
         let why: String = { switch ls.reason {
         case .user: return L("turned off", "手动关闭")
@@ -2077,11 +2388,13 @@ struct SettingsPage: View {
                     .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal, subtitle: L("Pauses when critically hot", "温度过高时自动暂停")))
                     .help(L("Pauses StayLid at Critical thermal pressure and resumes automatically once it drops to Fair or lower.", "系统温度达到「过热」时暂停 StayLid，降到「偏热」或更低后自动恢复。"))
                 Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { store.dispatch(.setUnplugReminder($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), subtitle: L("Alerts when unplugged while active", "运行中拔掉电源时提醒关闭")))
+                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), subtitle: L("Alerts when unplugged while active", "运行中拔掉电源时提醒关闭"), divider: ScreenLocker.available))
                     .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
-                Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), subtitle: L("Locks immediately when closing lid", "合上盖子即刻锁屏保护隐私"), divider: false))
-                    .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
+                if ScreenLocker.available {
+                    Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
+                        .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), subtitle: L("Locks immediately when closing lid", "合上盖子即刻锁屏保护隐私"), divider: false))
+                        .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
+                }
             }.padding(.horizontal, 12)
 
             Card(title: L("Daily Schedule", "每日定时日程")) {
@@ -2134,15 +2447,21 @@ struct SettingsPage: View {
                         }.buttonStyle(Press(kind: .chip, radius: 11))
                     }
                     if store.cliInstalledPath != nil {
-                        VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text("staylid run -- make build").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
                                 Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
                                     Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
                                 }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedCLI ? L("Copied", "已复制") : L("Copy CLI Example", "复制命令示例"))
                                 Spacer()
-                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 10)
-                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
+                            if store.cliInstalledPath == CLIInstaller.userLocalPath {
+                                Text(#"export PATH="$HOME/.local/bin:$PATH""#)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(Pal.tertiary)
+                                    .padding(.leading, 44).padding(.trailing, 12)
+                            }
+                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 6)
                         }.transition(.opacity)
                     }
                 }
@@ -2210,9 +2529,9 @@ struct AboutPage: View {
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static func main() {
-        signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == CrashWatchdog.flag { CrashWatchdog.runChild() }
         if CLIProtocol.shouldRunAsCLI() { CLIClient.main() }
+        signal(SIGPIPE, SIG_IGN)
         WatchdogController.enabled = true; AppStore.cliServerEnabled = true
         let app = NSApplication.shared; let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
     }
@@ -2250,7 +2569,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let changed = [ctime(Bundle.main.executablePath), ctime(Bundle.main.bundlePath)].compactMap { $0 }.max()
         guard others.contains(where: { o in guard o.bundleURL == Bundle.main.bundleURL, let c = changed, let l = o.launchDate else { return true }; return l < c }) else { return false }
         guard Alerts.ask(L("Another StayLid Is Already Running", "另一个「StayLid」正在菜单栏运行"), L("Click 'Switch to This Version' to quit the running instance and start this one.", "点「改用这个版本」会先让正在运行的那个退出，再启动当前这个。"), buttons: [L("Switch to This Version", "改用这个版本"), L("Cancel", "取消")]).0 == .alertFirstButtonReturn else { return false }
-        if Power.sleepDisabled { UserDefaults.standard.set(true, forKey: "restoreOnLaunch") }
         others.forEach { $0.terminate() }; let until = Date().addingTimeInterval(8)
         while others.contains(where: { !$0.isTerminated }) && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
         guard !others.contains(where: { !$0.isTerminated }) else { Alerts.ask(L("Previous Version Still Running", "旧版尚未退出"), L("Please wait for the previous version to quit, then open StayLid again.", "请等旧版退出后，再打开 StayLid。")); return false }
@@ -2258,8 +2576,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner]) }
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler h: @escaping () -> Void) {
-        if response.actionIdentifier == CLIProtocol.actionTurnOffID { DispatchQueue.main.async { [weak self] in self?.store?.disableFromNotification() } }
-        h()
+        guard response.actionIdentifier == CLIProtocol.actionTurnOffID else { h(); return }
+        DispatchQueue.main.async { [weak self] in
+            self?.store?.disableFromNotification()
+            h()
+        }
     }
     func applicationWillTerminate(_ n: Notification) { store?.cleanupForExit(interactive: store?.state.userQuit ?? false) }
 }

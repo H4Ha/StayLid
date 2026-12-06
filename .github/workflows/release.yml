@@ -45,6 +45,9 @@ jobs:
           hdiutil verify "$DMG"
           (cd build && shasum -a 256 -c "$(basename "$SHA")")
 
+      - name: Render checksummed Homebrew cask
+        run: ./scripts/render-cask.sh
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -52,6 +55,7 @@ jobs:
           path: |
             build/StayLid_v*.dmg
             build/StayLid_v*.dmg.sha256
+            build/staylid.rb
 
   publish:
     name: Create Draft GitHub Release

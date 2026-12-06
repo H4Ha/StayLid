@@ -1,5 +1,5 @@
 ============================================================
-  StayLid v1.1.1 — Quick Start / 快速使用说明
+  StayLid v1.2.0 — Quick Start / 快速使用说明
   https://github.com/H4Ha/StayLid
 ============================================================
 
@@ -26,19 +26,28 @@
 
 4. Key Features
    - Keep MacBook awake with the lid closed, while dimming the built-in display
-   - macOS Lock Screen still applies after idle so your desktop stays protected while tasks keep running
-   - Instant wake & brightness restore when opening the lid
-   - Auto-off timers: presets (30m–8h), custom duration (1m–24h), or a clock time (+15m/+30m quick extend)
-   - Menu bar countdown badge, customizable Global Shortcut (default ⌃⌥⌘L), & keyboard-first panel (hold ⌘ for hints)
-   - Safety & Power: Low-Battery Pause (5%–80% or AC Only mode) & Overheat Pause (auto-pauses at Critical thermal pressure)
-   - Optional URL Automation (staylid://on?minutes=60, off, toggle, timer; off by default in Settings)
-   - Auto-restore the next time StayLid starts after a restart, logout, or app upgrade
-     (turn on Launch at Login to make it automatic)
-   - Launch at Login (macOS 13+) & Bilingual UI (Auto / EN / 中文)
-   - Clean one-click Uninstall (panel -> Settings -> Uninstall)
+   - Dim Now (D hotkey): black out the built-in display while the lid stays open;
+     any key press or trackpad movement restores brightness right away
+   - Until Lid Opens (O hotkey): one-shot clamshell mode that turns StayLid off
+     automatically the next time you open the lid
+   - Unplug Reminder & Lock on Lid Close: optional interactive notification with a
+     one-click "Turn Off StayLid" button if you unplug while active, plus optional
+     immediate Lock Screen when closing the lid (macOS idle Lock Screen still applies)
+   - Daily Schedule: automatically turn StayLid on and off on a daily/weekday/weekend
+     window (with overnight wrap, DST awareness, and optional AC-Only guard)
+   - `staylid` CLI & Task Leases: install from Settings to run
+       staylid run -- xcodebuild ...
+       staylid watch <pid>
+       staylid on [30m | --until-open] / off / toggle / dim / status
+     StayLid holds awake while tasks run and releases automatically on exit
+   - Auto-off timers: presets (30m–8h), custom duration (1m–24h), or a clock time
+     (+15m/+30m quick extend) plus quiet Last Session summary when off
+   - Safety & Power: Low-Battery Pause (5%–80% or AC Only mode) & Overheat Pause
+   - Optional URL Automation (staylid://on?minutes=60, off, toggle, timer, dim, until-open)
+   - Launch at Login (macOS 13+), Bilingual UI (Auto / EN / 中文), & Clean Uninstall
 
 5. Logs & Issues
-   Log file: ~/Library/Logs/StayLid.log (panel -> Settings -> About -> View Log)
+   Log file: ~/Library/Logs/StayLid.log (panel -> Settings -> About -> Show Log)
    GitHub:   https://github.com/H4Ha/StayLid/issues
 
 
@@ -63,17 +72,22 @@
 
 4. 主要功能
    - 合盖后保持 MacBook 运行，自动关闭内建屏幕背光，开盖秒亮
-   - 闲置后仍会按 macOS 锁定屏幕设置自动锁屏，后台任务全程不中断，同时保护桌面隐私
-   - 定时关闭：快捷预设（30m–8h）、自定义任意时长（1m–24h）或指定关闭时刻（支持一键 +15m/+30m 续时）
-   - 菜单栏倒计时角标、可自定义全局快捷键（默认 ⌃⌥⌘L）与面板键盘操作（长按 ⌘ 查看快捷键提示）
-   - 安全与电源保护：低电量暂停（5%–80% 或「仅插电」模式）与过热暂停（系统温度达到「过热」时自动暂停）
-   - 可选 URL 自动化（staylid://on?minutes=60、off、toggle、timer；默认关闭，可在设置中开启）
-   - 系统重启 / 注销 / 升级替换后，下次启动 StayLid 时自动恢复开启（建议打开「开机自动启动」）
-   - 开机自动启动（macOS 13+）& 中英文切换（自动 / EN / 中文）
-   - 一键干净卸载（面板 → 设置 → 卸载）
+   - 开盖主动息屏（快捷键 D）：不合盖也能一键熄灭内建屏，任意按键或触控板操作即刻亮屏
+   - 开盖自动关（快捷键 O）：一次性合盖模式，下次掀开屏幕时自动关闭 StayLid
+   - 拔电防忘提醒与合盖锁屏：运行中拔掉电源推送带「关闭 StayLid」快捷按钮的通知，可选合盖瞬间立刻锁屏（系统闲置锁屏策略同样保留）
+   - 每日定时日程：按每天 / 工作日 / 周末时间段自动开关（支持跨夜、夏令时与仅插电限制）
+   - `staylid` 命令行与任务租约：在设置页一键安装后，可在终端运行：
+       staylid run -- xcodebuild ...
+       staylid watch <pid>
+       staylid on [30m | --until-open] / off / toggle / dim / status
+     命令运行期间自动保活，退出后自动释放
+   - 灵活定时与上次会话摘要：快捷预设（30m–8h）、自定义时长（1m–24h）或指定关闭时刻（+15m/+30m 续时），关闭状态安静显示上次运行时长与结束原因
+   - 安全与电源保护：低电量暂停（5%–80% 或「仅插电」模式）与过热暂停
+   - 可选 URL 自动化（staylid://on?minutes=60、off、toggle、timer、dim、until-open；默认关闭）
+   - 开机自动启动（macOS 13+）、中英文切换（自动 / EN / 中文）与一键干净卸载
 
 5. 日志与反馈
-   日志路径：~/Library/Logs/StayLid.log（面板 → 设置 → 关于 → 查看日志）
+   日志路径：~/Library/Logs/StayLid.log（面板 → 设置 → 关于 → 在访达中显示日志）
    GitHub：  https://github.com/H4Ha/StayLid/issues
 
 ============================================================

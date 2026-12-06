@@ -1,30 +1,30 @@
-# StayLid v1.1.1 Verification: Model Checking & Property-Based Testing
+# StayLid v1.2.0 Verification: Model Checking & Property-Based Testing
 
-StayLid keeps its sleep, backlight, timer, low-battery/AC-Only, thermal-guard, power-off recovery, URL command parsing, shortcut validation, and uninstall decisions in a pure, zero-IO reducer (`Sources/StayLidCore.swift`). Both the shipping Universal Binary and `./scripts/test.sh` compile the **same `StayLidCore.swift`**, so the logic that is verified is the logic that ships.
+StayLid keeps its sleep, backlight, timer, low-battery/AC-Only, thermal-guard, power-off recovery, manual blackout, unplug reminder, lock-on-lid-close, one-shot "until lid opens", daily schedule, CLI lease ownership, session summary, URL command parsing, shortcut validation, and uninstall decisions in a pure, zero-IO reducer (`Sources/StayLidCore.swift`). Both the shipping Universal Binary and `./scripts/test.sh` compile the **same `StayLidCore.swift`**, so the logic that is verified is the logic that ships.
 
-**What this is, and what it is not.** Everything below is automated testing: **84 deterministic regression checks** (`S1`–`S84` + `S-UI1`–`S-UI4`), **25,000 seeded random traces** (**950,622 transitions**) plus **50,000 pure-helper property checks**, and a multi-core bit-packed breadth-first search (BFS) over a canonicalized finite abstraction of the reducer state. This is strong automated evidence — **not** a mathematical proof. It covers the pure reducer and helpers; the system-facing shell in `Sources/StayLid.swift` is covered by the **22 offline checks** in `tests/verify/shell_checks.swift` (sudoers scripts, AppleScript quoting, `CrashWatchdog.classify`, `CrashWatchdog.runLoop` over real pipes with an injected recovery callback, `WatchdogController` clean-disarm delivery against a `/bin/sh` stand-in, `Privileged.waitForSleepDisabled` with injected clock/reader, vnode-cached rule check benchmark, static OwlIcon cache, bilingual switching, `ManualEnableGate` reentry, macOS 11.0 CoreGlyphs SF Symbol catalog, `Power.thermalLevel`, and IOKit vs `pmset -g` benchmark).
+**What this is, and what it is not.** Everything below is automated testing: **100 deterministic regression checks** (`S1`–`S100`), **25,000 seeded random traces** (**949,527 transitions**) plus **70,000 pure-helper property checks**, and a multi-core bit-packed breadth-first search (BFS) over a canonicalized finite abstraction of the core reducer state. This is strong automated evidence — **not** a mathematical proof. It covers the pure reducer and helpers; the system-facing shell in `Sources/StayLid.swift` is covered by the **27 offline checks** in `tests/verify/shell_checks.swift` (sudoers scripts, AppleScript quoting, `CrashWatchdog.classify`, `CrashWatchdog.runLoop` over real pipes with an injected recovery callback, `WatchdogController` clean-disarm delivery against a `/bin/sh` stand-in, `Privileged.waitForSleepDisabled` with injected clock/reader, vnode-cached rule check benchmark, static OwlIcon cache, bilingual switching, `ManualEnableGate` reentry, macOS 11.0 CoreGlyphs SF Symbol catalog across all 35 symbols, `Power.thermalLevel`, IOKit vs `pmset -g` benchmark, real Unix domain socket `CLIServer`/`CLIClient` permissions/peer-UID/deferred-ack/EOF-release/cancellation, pipe-gated `CLIClient.PIDWatcher` kqueue exit detection, and fail-closed Homebrew Cask template validation).
 
 ---
 
-## 1. Step Invariants (`I1`–`I28`)
+## 1. Step Invariants (`I1`–`I33`)
 
 Each step invariant is evaluated on every single transition by two engines in `tests/verify/main.swift`:
 
-- **Property-Based Fuzzing**: 25,000 seeded random traces (**950,622 transitions**) exercising all 28 reducer event variants (including persisted pre-launch states, mid-trace relaunches, absolute deadlines, `extendTimer`, `setThermalGuard`, `thermalChanged`, AC-Only threshold `100`, non-interactive exits, stale power-off tokens, and separate battery/thermal consents), plus **50,000 randomized property checks** over `stepCustomMinutes`, `stepClockMinute`, `clampBatteryThreshold`, `deadlineForClockTime`, and `nextTimerWakeDelay`.
-- **Multi-Core Bit-Packed BFS**: Packs each canonicalized reducer state into a 50-bit `UInt64` key (`FlatUInt64Set`, zero-allocation `StayLidEffectSink`, sharded level-synchronous parallel BFS across all CPU cores):
-  - **3A (v1.0.2-domain speed benchmark)**: **130,354 abstract states / 3,722,002 transitions** in **~0.057 s** (**>100× faster** than v1.0.2's 5.80 s single-threaded BFS), plus bounded SafeOff reachability in **~0.001 s**.
-  - **3B (v1.1 domain — Thermal Guard + AC-Only + Persisted Launch Seeds + Timer Expiry / Wake Matrix / Relaunch)**: **3,038,498 abstract states / 276,757,206 transitions** in **~4.50 s**, plus bounded SafeOff reachability in **~0.024 s** (`recovery=0`, `stuck=0`, `0` counterexamples).
+- **Property-Based Fuzzing**: 25,000 seeded random traces (**949,527 transitions**) exercising all reducer event variants (including persisted pre-launch states via `persistedPauseReason`, mid-trace relaunches, absolute deadlines, `extendTimer`, `setThermalGuard`, `thermalChanged`, AC-Only threshold `100`, non-interactive exits, stale power-off tokens, separate battery/thermal consents, manual blackout, one-shot until-lid-opens, lock-on-lid-close, unplug reminder, `setSchedule`, `scheduleTick`, `cliLeaseChanged`, and `claimManualHold`), plus **70,000 randomized property checks** over `stepCustomMinutes`, `stepClockMinute`, `clampBatteryThreshold`, `deadlineForClockTime`, `nextTimerWakeDelay`, `DailySchedule.activeWindowID`/`nextBoundaryDelay`, and `sanitizeLeaseLabel`.
+- **Multi-Core Bit-Packed BFS**: Packs each canonicalized reducer state into a 51-bit `UInt64` key (`FlatUInt64Set`, zero-allocation `StayLidEffectSink`, sharded level-synchronous parallel BFS across all CPU cores, encoding `userHeld` and all 7 `OffReason` values):
+  - **3A (v1.0.2-domain speed benchmark)**: **130,674 abstract states / 3,729,842 transitions** in **~0.08 s**, plus bounded SafeOff reachability in **~0.002 s**.
+  - **3B (v1.1 core domain — Thermal Guard + AC-Only + Persisted Launch Seeds + Timer Expiry / Wake Matrix / Relaunch)**: **3,449,042 abstract states / 313,958,742 transitions** in **~6–8 s**, plus bounded SafeOff reachability in **~0.04 s** (`recovery=0`, `stuck=0`, `0` counterexamples).
 
-Because `packCanonical` abstracts continuous timestamps into `{none, due, future}`, battery thresholds into `{0, 20, AC-Only}`, and battery levels into `{AC, ≤20%, 21–24%, ≥25%, unreadable}`, this is a finite abstraction rather than a formal bisimulation over arbitrary clock schedules.
+Because `packCanonical` abstracts continuous timestamps into `{none, due, future}`, battery thresholds into `{0, 20, AC-Only}`, and battery levels into `{AC, ≤20%, 21–24%, ≥25%, unreadable}`, this is a finite abstraction rather than a formal bisimulation over arbitrary clock schedules. **Important scope boundary**: CLI lease counts, daily schedule windows/holds, `manualDimActive`, `lockOnLidClose`, and `unplugReminderEnabled` are **not** encoded in the BFS 3A/3B state space; those v1.2 features are verified by the deterministic regression suite (`S85`–`S100`), the 25,000-trace randomized property fuzzer (`I1`–`I33`), and the 27 offline shell checks.
 
 | ID | Invariant | Category |
 |---|---|---|
 | **I1** | `restoreBacklight(wakeDisplay: true)` is never emitted while `lidClosed == true` | Safety |
 | **I2** | Whenever `sleepNow` is emitted while closed & dimmed, `restoreBacklight(wakeDisplay: false)` precedes it in the same step | Safety |
 | **I3** | A debounce firing before `pendingDimAt` never emits `dimBacklight` | Safety |
-| **I4** | While `clamshellCausesSleep == false` (external-display clamshell mode), `dimBacklight` and `sleepNow` are never emitted | Safety |
+| **I4** | While `clamshellCausesSleep == false` (external-display clamshell mode), clamshell `dimBacklight` (outside `manualDimActive`) and `sleepNow` are never emitted | Safety |
 | **I5** | Interactive exit (`Quit`) always clears `shouldRestoreOnLaunch`, `pauseReason`, and `deadline` | Safety |
-| **I6** | No non-manual path (`launch`, `wake`, `batteryChanged`, `thermalChanged`, `restoreRetryFired`, `powerOffGraceElapsed`, etc.) ever emits `setSleepDisabled(true)` when `deadline <= now` | Safety |
+| **I6** | No non-manual path (`launch`, `wake`, `batteryChanged`, `thermalChanged`, `restoreRetryFired`, `powerOffGraceElapsed`, `cliLeaseChanged`, `setSchedule`, `scheduleTick`, etc.) ever emits `setSleepDisabled(true)` while `deadline <= now` unless the expired user hold & timer have been cleared and a CLI lease or schedule hold still wants awake | Safety |
 | **I7** | While paused for low battery (`threshold > 0`), a `batteryChanged` reading on battery below `batteryResumePercent` (or any on-battery reading in AC-Only mode) never auto-resumes | Stability |
 | **I8** | While paused for low battery (`threshold > 0`), an unreadable battery (`batteryChanged(nil)`) never auto-resumes (fails closed) | Safety |
 | **I9** | Whenever `!isOn`, `idleAssertionHeld` is `false` | Safety |
@@ -37,37 +37,43 @@ Because `packCanonical` abstracts continuous timestamps into `{none, due, future
 | **I16** | `batteryThreshold` always lies in `(0...80) ∪ {100}` (`100` = AC-Only) | Bounds |
 | **I17** | `uninstalled == true` is absorbing (never re-enables, starts watchers, dims, or sleeps) | Safety |
 | **I18** | Manual resume (`enableCompleted(true)` with `attempt == 0`) from a safety pause preserves an unexpired `deadline` when no replacement timer was supplied | Safety |
-| **I19** | Non-interactive exit while `.enabling` with a pending absolute deadline & `beforeCleanup == true` persists that deadline (including expired ones, so relaunch never restores indefinitely) | Safety |
+| **I19** | Non-interactive exit while `.enabling` a restorable user session (`userHeld && !autoOffOnLidOpen && !pendingAutoOffOnEnable`) with a pending absolute deadline & `beforeCleanup == true` persists that deadline | Safety |
 | **I20** | Non-interactive exit while `.disabling(.user)` or `.disabling(.timer)` is in flight clears `shouldRestoreOnLaunch` and `pauseReason` | Safety |
 | **I21** | `requestEnable` with a non-positive `timerDuration` and `nil` deadline never emits `setSleepDisabled(true)` | Bounds |
 | **I22** | Late `backlightDimResult(true)` arriving while `terminating` immediately emits `restoreBacklight` | Safety |
-| **I23** | No non-manual path auto-resumes from a thermal pause (or in-flight thermal disable) while `thermal == .serious` and `thermalGuardEnabled` is on | Stability |
+| **I23** | No non-manual path (including CLI lease and schedule events) auto-resumes from a thermal pause or in-flight thermal disable while `thermal == .serious` and `thermalGuardEnabled` is on | Stability |
 | **I24** | No non-manual path emits `setSleepDisabled(true)` while `thermal == .critical` and `thermalGuardEnabled` is on | Safety |
-| **I25** | Whenever `isOn && !terminating && !uninstalled`, `powerWatcherActive`, `lidWatcherActive`, and `shouldRestoreOnLaunch` are all `true` | Consistency |
+| **I25** | Whenever `isOn && !terminating && !uninstalled`, `powerWatcherActive` and `lidWatcherActive` are `true`, and `shouldRestoreOnLaunch == (userHeld && !autoOffOnLidOpen && !isTransientDisabling)` | Consistency |
 | **I26** | Whenever `isOn && thermalGuardEnabled && thermal != .critical`, `thermalArmed` is `true` | Safety |
 | **I27** | Whenever `isOn && batteryThreshold > 0` on AC power, `batteryArmed` is `true` | Safety |
 | **I28** | Whenever `!isOn && !isBusy && !terminating && pauseReason == nil && !shouldRestoreOnLaunch`, `deadline` is `nil` | Consistency |
+| **I29** | `manualDimActive` is never `true` when `!isOn`, `terminating`, or `lidClosed == true` | Safety |
+| **I30** | `uninstalled == true` clears all v1.2 state (`cliLeaseCount == 0`, `!manualDimActive`, `!autoOffOnLidOpen`, `!schedule.enabled`, `lastSession == nil`) | Consistency |
+| **I31** | `lockScreen` is emitted only on an explicit open-to-closed `lidChanged(closed: true, openToClosed: true)` transition while `lockOnLidClose && isOn && !terminating` | Safety |
+| **I32** | `unplugReminder` is emitted only on an AC-to-battery transition (`batteryChanged` or `wake`) while `unplugReminderEnabled && isOn && !isAcOnly && !isBusy` | Consistency |
+| **I33** | No dangling `cliLeaseCount > 0` remains when completely off, idle, not retrying restore, and unpaused | Consistency |
 
 ---
 
-## 2. Real Defects Found & Fixed in v1.1
+## 2. Real Defects Found & Fixed Across v1.1 & v1.2.0
 
-In addition to the 5 defects caught in v1.0.1, our v1.1 invariant audit and three-way cross-model review (Claude Fable 5.2, Codex GPT-6.2 Sol, Claude Sonnet 5.5) uncovered and fixed **10 real defects**:
+In addition to the 5 defects caught in v1.0.1 and the 10 defects (`B17`–`B22` and safety/URL hardening) fixed in v1.1, independent dual-model reviews and property fuzzing on v1.2.0 caught and resolved the following real defects before release:
 
-1. **B17 (`I18`, S69)**: Clicking **Resume Now** while paused for low battery with an active timer cleared `deadline` (`attempt == 0`), turning a timed session into an indefinite one.
-2. **B18 (`I19`, S70)**: Non-interactive exit (`SIGTERM`/logout) while `.enabling` with a pending timer dropped the pending deadline when persisting `shouldRestoreOnLaunch` (or dropped an already-expired deadline into an untimed restore).
-3. **B19 (`I20`, S71)**: Non-interactive exit while `.disabling(.user)` or `.disabling(.timer)` was still in flight left `shouldRestoreOnLaunch = true`, resurrecting an intentionally turned-off session on next login.
-4. **B20 (`I21`, S72)**: `requestEnable(timerDuration: <= 0)` was not rejected when `timerDeadline == nil`.
-5. **B21 (`I22`, S73)**: Late `backlightDimResult(true)` arriving during `terminating` left the screen dark without emitting `restoreBacklight`.
-6. **B22 (S74)**: In-flight safety recovery failures attributed the failure notification to a restart instead of the safety pause, and a canceled logout while already paused re-sent a duplicate pause notification.
-7. **Separate battery & thermal consent (S78)**: A single shared consent flag allowed confirming the thermal critical warning to silently disarm Low-Battery / AC-Only protection; split into independent `safetyConsent` and `thermalConsent` flags.
-8. **`cancelSafetyPause` while active (S79)**: Calling `cancelSafetyPause` while `isOn` cleared the active timer and stopped `powerWatcherActive`; guarded with `!s.isOn`.
-9. **Wake re-arm with unknown sleep reading (S80)**: `wake(sleepDisabled: nil, thermal: .serious)` skipped `checkSafety`, leaving `thermalArmed = false`; now runs `checkSafety` whenever `systemSync` could not run.
-10. **Manual enable during launch-restore retry (S81)** & **URL Automation hardening (S77)**: Manual enable during a 2-second launch-restore retry gap now preserves an unexpired saved timer; malformed `staylid://` query parameters fail closed (`nil`) instead of becoming an untimed enable; rapid URL commands queue cleanly while an operation or alert is active; cold-launch `kAEGetURL` events are buffered in `applicationWillFinishLaunching`.
+1. **CLIServer deallocation trap**: `CLIServer.deinit` called `queue.sync` when the accept source cancel handler dropped the last strong reference on `staylid.cli.server`; fixed with `onQueue` (`DispatchSpecificKey`), non-capturing cancel handler `{ close(fd) }`, and `deinit { stopLocked() }`.
+2. **CLI lease dropped during automatic disable (`S93`)**: A new `HOLD` lease arriving during `.disabling(.cli/.timer/.schedule/.lidOpened)` was cleared by `resetIntent` on `disableCompleted`; fixed with `releaseLastOwner`, `unownedEnableReason`, and re-enabling on completion whenever `wantsAwake` is true.
+3. **Automatic holds turning into permanent user holds on relaunch (`S94`)**: Schedule-only and CLI-only sessions persisted `restoreOnLaunch` / `pauseReason`; fixed so only restorable user holds (`userHeld && !autoOffOnLidOpen`) persist across relaunches (`persistedPauseReason`).
+4. **Paused / busy Until-Open resuming after lid open (`S95`)**: Opening the lid while paused, enabling, or thermally disabling failed to cancel one-shot mode; fixed with unified `observeOneShotLid` across `lidChanged`, `lidTick`, `wake`, and `displayWake`.
+5. **Timer expiring during pause revoking CLI leases (`S96`)**: Expired timers during safety pause called `resetIntent` unconditionally; fixed with `expireTimer` preserving active CLI/schedule holds.
+6. **DST schedule membership vs timer deadline mismatch (`S97`)**: Unified `activeWindowID` and `nextBoundaryDelay` over shared `DailySchedule.occurrence(startingOn:calendar:)`, stopped canceling `scheduleTimer` on unrelated dispatches, added `.NSSystemTimeZoneDidChange`, and checked window transitions in `syncNow`.
+7. **Unplug reminder vs AC-only schedule & wake (`S98`)**: Reordered `evaluateSchedule` ahead of unplug notifications in `batteryChanged`, and added unplug edge detection in `.wake`.
+8. **Schedule retry storm & external-off fighting (`S99`)**: Suppressed the active schedule window on failed attempt-0 enable and on external `pmset disablesleep 0`, and added `claimManualHold` for CLI `ON` against automatic sessions.
+9. **Lock-on-lid-close edge loss (`S87`)**: Computed `openToClosed` inside `LidWatcher` so prior `displayWake`/`wake` updates to `lidClosed` cannot swallow the lock trigger; hid the toggle when `SACLockScreenImmediate` is unavailable.
+10. **CLI socket concurrency, security, deferred lease ack & foreground `run`**: Added non-blocking concurrent handshake readers with total-deadline `readLine`, `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `flock` + `fstatat`/`unlinkat` inode matching, client `peerMatchesCurrentUID`, deferred `OK LEASE` acknowledgement via `resolvePendingLeases` + `leaseGeneration`, safety/busy checks (`cliEnableError`), pipe-verified `PIDWatcher` (`proc_pidinfo` + `kqueue`), foreground `execvp` + `--lease-parent` companion for `staylid run`, fail-closed `Backlight.restore`, managed symlink tracking in `CLIInstaller`, and fail-closed `packaging/homebrew/staylid.rb.in`.
+11. **External `systemSync(true)` over paused one-shot (`I25`, fuzzer trace #24,607)**: External enable while paused in one-shot mode set `shouldRestoreOnLaunch = true`; fixed to `!s.autoOffOnLidOpen`.
 
 ---
 
-## 3. Historical Bug → Automated Check Mapping (`B1`–`B22`)
+## 3. Historical Bug to Automated Check Mapping (`B1`–`B22` + v1.2 `S85`–`S100`)
 
 - **B1** Busy/disabled menu lockout (`I12`)
 - **B2** Half-closed lid flicker (`I3` + S4)
@@ -91,11 +97,13 @@ In addition to the 5 defects caught in v1.0.1, our v1.1 invariant audit and thre
 - **B20** Non-positive duration accepted on `requestEnable` (`I21` + S72)
 - **B21** Late backlight dim completing during termination (`I22` + S73)
 - **B22** Misattributed in-flight recovery failure & duplicate logout-grace pause notification (S74)
+- **v1.2 (`S85`–`S100`, `I29`–`I33`, Shell 11–14)**: Manual screen blackout & wake (`S85`, `I29`), unplug reminder & wake unplug (`S86`, `S98`, `I32`), lock on lid close edge (`S87`, `I31`), one-shot until lid opens including pause/enabling (`S88`, `S95`), daily schedule DST/year-end/suppression (`S89`, `S97`, `S99`), CLI lease handoff & ownership (`S90`, `S93`, `S94`, `S96`, `I33`), session summary & UTF-8 label clamping (`S91`, `S92`, `S100`), Unix socket lifecycle & `PIDWatcher` (Shell 11–13), fail-closed Cask template (Shell 14).
 
 ---
 
 ## 4. Not Covered
 
-- **Live system mutation & AppKit runtime**: `pmset` mutations, `DisplayServices` private API calls, IOKit lid notifications, administrator dialogs, and real macOS window/URL launch delivery are not driven by the offline suite.
-- **Crash-recovery watchdog end to end**: the real `--watchdog` child (`CrashWatchdog.runChild`), its `sudo -n pmset -a disablesleep 0` recovery after a crash or `kill -9`, and the `AppStore` code that arms/disarms it and schedules `DispatchSourceTimer` wakeups are not executed by the offline suite (running them would change the host's sleep setting). They require manual live testing.
+- **Live system mutation & AppKit runtime**: `pmset` mutations, `DisplayServices` private API calls, `SACLockScreenImmediate` screen lock, `CGEventSource.secondsSinceLastEventType` manual-dim input wake, IOKit lid notifications, administrator dialogs, interactive `UNUserNotificationCenter` actions, and real macOS window/URL launch delivery are not driven by the offline suite.
+- **BFS coverage boundary**: As noted in Section 1, CLI lease counts, daily schedules, manual blackout, lock-on-lid-close, and unplug reminder are not encoded in the BFS 3A/3B abstract state; they are covered by regression tests (`S85`–`S100`), randomized property tests (`I1`–`I33`), and shell checks rather than exhaustive BFS.
+- **Crash-recovery watchdog end to end**: The real `--watchdog` child (`CrashWatchdog.runChild`), its `sudo -n pmset -a disablesleep 0` and brightness restoration after a crash or `kill -9`, and the `AppStore` code that arms/disarms it and schedules `DispatchSourceTimer` wakeups are not executed by the offline suite (running them would mutate host power settings). They require manual live testing.
 - **Note on `staylid://` registration**: Because `CFBundleURLTypes` registers the `staylid` URL scheme in `Info.plist`, opening any `staylid://` link launches StayLid even when URL Automation is turned off (no URL command executes while it is off, though normal launch behavior still applies).

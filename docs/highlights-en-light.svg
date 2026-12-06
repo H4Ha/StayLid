@@ -82,7 +82,7 @@
     <text x="278" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Only 5 tiny views redraw while panel is open.</text>
 
     <rect x="528" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
-    <text x="542" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">3.04M-State Core Check</text>
-    <text x="542" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">276.8M transitions, 84 regressions, 22 shell.</text>
+    <text x="542" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">3.45M-State Core Check</text>
+    <text x="542" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">314M transitions, 100 regressions, 27 shell.</text>
   </g>
 </svg>
