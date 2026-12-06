@@ -1751,7 +1751,8 @@ final class StatusPanelController {
     private let panel: StatusPanel, hosting: FirstMouseHostingView<PanelRoot>, statusItem: NSStatusItem
     private weak var store: AppStore?; let ui = PanelUI()
     private var globalMon: Any?, localMon: Any?, flagsMon: Any?, cmdHoldWork: DispatchWorkItem?, observers: [NSObjectProtocol] = []
-    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, shownX: CGFloat?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
+    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, shownX: CGFloat?, requestedFrame: NSRect?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
+    private weak var shownScreen: NSScreen?
     var isShown: Bool { panel.isVisible && !closing }
 
     init(store: AppStore) {
@@ -1807,14 +1808,16 @@ final class StatusPanelController {
     }
     func show() {
         guard !isShown, Alerts.modalDepth == 0 else { return }
-        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; panel.ignoresMouseEvents = false
-        let f = frameForPanel(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }; shownTop = f.maxY; shownX = f.minX
+        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; panel.ignoresMouseEvents = false
+        let (f, scr) = resolvePanelFrame(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }
+        shownTop = f.maxY; shownX = f.minX; shownScreen = scr; requestedFrame = f
         let anim = !Motion.reduce
         let startFrame = anim ? f.offsetBy(dx: 0, dy: 6) : f
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        panel.alphaValue = anim ? 0 : 1
-        panel.setFrame(startFrame, display: false)
-        CATransaction.commit()
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0
+            panel.animator().alphaValue = anim ? 0 : 1
+            panel.animator().setFrame(startFrame, display: false)
+        }
         panel.makeKeyAndOrderFront(nil); guard generation == gen, isShown else { return }
         if anim {
             NSAnimationContext.runAnimationGroup({ c in
@@ -1835,15 +1838,16 @@ final class StatusPanelController {
     }
     func dismiss(animated: Bool = true) {
         guard (panel.isVisible || closing), (!closing || !animated) else { return }
-        generation &+= 1; let gen = generation; closing = true; shownTop = nil; shownX = nil; panel.ignoresMouseEvents = true
+        generation &+= 1; let gen = generation; closing = true; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; panel.ignoresMouseEvents = true
         removeMonitors(); statusItem.button?.highlight(false); store?.panelVisibilityChanged(false)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in if let s = self, !s.isShown { s.statusItem.button?.highlight(false) } }
         let finish = { [weak self] in
             guard let s = self, s.generation == gen else { return }
             s.panel.orderOut(nil)
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            s.panel.alphaValue = 1
-            CATransaction.commit()
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0
+                s.panel.animator().alphaValue = 1
+            }
             s.ui.resetForNextOpen(); s.closing = false
         }
         if animated && !Motion.reduce {
@@ -1858,10 +1862,11 @@ final class StatusPanelController {
         } else { finish() }
     }
     private func contentHeightDidChange(_ raw: CGFloat) {
-        let target = max(180, ceil(raw)), f = frameForPanel(height: target), scroll = target > panelMaxHeight + 0.5
+        let target = max(180, ceil(raw)), (f, _) = resolvePanelFrame(height: target), scroll = target > panelMaxHeight + 0.5
         if ui.needsScroll != scroll { DispatchQueue.main.async { [weak self] in if let s = self, s.ui.needsScroll != scroll { s.ui.needsScroll = scroll } } }
-        guard abs(target - contentHeight) > 0.5 || abs(f.height - panel.frame.height) > 0.5 else { return }; contentHeight = target
-        guard isShown, abs(f.height - panel.frame.height) > 0.5 || abs(f.origin.y - panel.frame.origin.y) > 0.5 else { return }
+        contentHeight = target
+        guard isShown, requestedFrame != f else { return }
+        requestedFrame = f
         if !Motion.reduce {
             let gen = generation
             NSAnimationContext.runAnimationGroup({ c in
@@ -1874,23 +1879,24 @@ final class StatusPanelController {
                 s.panel.invalidateShadow()
             })
         } else {
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            panel.setFrame(f, display: true)
-            CATransaction.commit()
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0
+                panel.animator().setFrame(f, display: true)
+            }
             panel.invalidateShadow()
         }
     }
-    private func frameForPanel(height pref: CGFloat) -> NSRect {
+    private func resolvePanelFrame(height pref: CGFloat) -> (NSRect, NSScreen?) {
         let btn = statusItem.button, rawAnchor = btn.flatMap { v in v.window.map { $0.convertToScreen(v.convert(v.bounds, to: nil)) } }
         let anchorScr = rawAnchor.flatMap { r in r.width > 0 && r.height > 0 ? NSScreen.screens.first { $0.frame.intersects(r) } : nil }
-        guard let scr = anchorScr ?? btn?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return panel.frame }
+        guard let scr = shownScreen ?? anchorScr ?? btn?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return (panel.frame, nil) }
         let vf = scr.visibleFrame, w = min(Pal.panelWidth, max(1, vf.width - 2 * Pal.edgeMargin)), bot = vf.minY + Pal.edgeMargin
         let anchor = rawAnchor.flatMap { $0.height > 0 && $0.minY > vf.minY + 180 ? $0 : nil }, rawTop = max(bot + 1, min(vf.maxY, (anchor?.minY ?? vf.maxY) - Pal.menuGap))
         let top = shownTop.map { max(bot + 1, min(vf.maxY, $0)) } ?? rawTop
         panelMaxHeight = max(180, top - bot); let h = min(pref, panelMaxHeight), cx = anchor?.midX ?? vf.maxX - Pal.edgeMargin - w / 2
         let rawX = min(max((cx - w / 2).rounded(), vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin)
         let x = shownX.map { min(max($0, vf.minX + Pal.edgeMargin), vf.maxX - w - Pal.edgeMargin) } ?? rawX
-        return NSRect(x: x, y: top - h, width: w, height: h)
+        return (NSRect(x: x, y: top - h, width: w, height: h), scr)
     }
     private func installMonitors() {
         removeMonitors(); let gen = generation, clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -1946,10 +1952,10 @@ struct Card<C: View>: View {
 
 struct Press: ButtonStyle {
     enum Kind { case chip, control, knob, primary, plain, bare, circle, danger }
-    var kind: Kind = .control, radius: CGFloat = Pal.ctrlRadius, hoverBind: Binding<Bool>? = nil, pressBind: Binding<Bool>? = nil
-    func makeBody(configuration: Configuration) -> some View { Inner(cfg: configuration, kind: kind, radius: radius, hoverBind: hoverBind, pressBind: pressBind) }
+    var kind: Kind = .control, radius: CGFloat = Pal.ctrlRadius, dimsWhenDisabled = true, hoverBind: Binding<Bool>? = nil, pressBind: Binding<Bool>? = nil
+    func makeBody(configuration: Configuration) -> some View { Inner(cfg: configuration, kind: kind, radius: radius, dimsWhenDisabled: dimsWhenDisabled, hoverBind: hoverBind, pressBind: pressBind) }
     private struct Inner: View {
-        let cfg: Configuration; let kind: Kind; let radius: CGFloat; let hoverBind: Binding<Bool>?; let pressBind: Binding<Bool>?
+        let cfg: Configuration; let kind: Kind; let radius: CGFloat; let dimsWhenDisabled: Bool; let hoverBind: Binding<Bool>?; let pressBind: Binding<Bool>?
         @State private var hover = false; @Environment(\.isEnabled) private var enabled
         private var bg: Color { switch kind { case .chip: return hover ? Pal.chipHover : Pal.chip; case .control, .circle: return hover ? Pal.controlHover : Pal.control; case .knob: return Pal.knob; case .primary: return cfg.isPressed ? Pal.ctaPress : (hover ? Pal.ctaHover : Pal.cta); case .plain: return hover ? Pal.controlHover : .clear; case .bare: return .clear; case .danger: return hover ? Pal.danger.opacity(0.08) : .clear } }
         var body: some View {
@@ -1959,7 +1965,7 @@ struct Press: ButtonStyle {
                     else if kind != .bare && radius >= 10 { let s = Capsule(style: .circular); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
                     else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
                 })
-                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled || kind == .bare ? 1 : 0.42)
+                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled || kind == .bare || !dimsWhenDisabled ? 1 : 0.42)
                 .animation(Motion.reduce ? nil : .easeOut(duration: 0.08), value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover)
                 .onHover { hover = $0; hoverBind?.wrappedValue = $0 }.onChange(of: cfg.isPressed) { pressBind?.wrappedValue = $0 }
         }
@@ -2299,7 +2305,7 @@ struct HomePage: View {
                     if switchShown { HeroSwitch(isOn: switchOn, pressed: heroPressed && !s.isBusy).opacity(showBusy ? 0.5 : 1) }
                 }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 66).contentShape(Rectangle())
                     .background(Pal.controlHover.opacity(heroHover && !s.isBusy ? 0.5 : 0))
-            }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed))
+            }.buttonStyle(Press(kind: .bare, hoverBind: $heroHover, pressBind: $heroPressed)).disabled(s.isBusy)
                 .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                 .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                 .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
@@ -2339,7 +2345,7 @@ struct HomePage: View {
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true).keyHint("D", ui.showKeyHints)
                         }.padding(.horizontal, 12).frame(height: 46).contentShape(Rectangle())
-                    }.buttonStyle(Press(kind: .plain, radius: 0))
+                    }.buttonStyle(Press(kind: .plain, radius: 0, dimsWhenDisabled: false)).disabled(s.isBusy)
                         .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
                         .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
                 }.clipped().transition(.opacity)
@@ -2434,7 +2440,7 @@ struct HomePage: View {
                 ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
                     let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
                     Button(action: { if !store.state.isBusy { store.startTimer(duration: TimeInterval(mins * 60)); ui.closeDrawer() } }) { Text(lbl).font(.system(size: 12.5, weight: .semibold, design: .rounded).monospacedDigit()).lineLimit(1).frame(maxWidth: .infinity).frame(height: 28) }
-                        .buttonStyle(Press(kind: .control, radius: 7)).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
+                        .buttonStyle(Press(kind: .control, radius: 7, dimsWhenDisabled: false)).disabled(s.isBusy).keyHint(key, ui.showKeyHints).help(L("Keep awake for \(spoken) (\(key))", "保持运行 \(spoken)（\(key)）")).accessibility(label: Text(spoken))
                 }
             }
             HStack(spacing: 0) {
@@ -2452,7 +2458,7 @@ struct HomePage: View {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
                             Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
-                    }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.leading, -8).keyHint("O", ui.showKeyHints)
+                    }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
                         .help(s.isOn ? L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）") : L("Turn StayLid on now, and turn it off automatically next time you open the lid (O)", "单次开启：合盖期间保持运行，下次开盖时自动关闭（O）"))
                 }
                 Spacer(minLength: 6)
@@ -2660,7 +2666,7 @@ struct SettingsPage: View {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 10)
-        }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
+        }.animation(Motion.layoutAnim, value: store.loginItemStatus).onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
 
