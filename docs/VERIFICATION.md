@@ -8,7 +8,7 @@ StayLid keeps its sleep, backlight, timer, low-battery/AC-Only, thermal-guard, p
 
 ## 1. Step Invariants (`I1`–`I51`)
 
-Each step invariant is evaluated on every single transition by two engines in `tests/verify/main.swift`:
+The randomized traces evaluate all 51 invariants. The BFS layers evaluate the invariant function within their documented state and event abstractions:
 
 - **Property-Based Fuzzing (`B1`–`B41`, `I1`–`I51`)**: 25,000 seeded random traces (**948,425 transitions**) exercising all reducer event variants (including persisted pre-launch states via `persistedPauseReason`, mid-trace relaunches, absolute deadlines, `extendTimer`, `setThermalGuard`, `thermalChanged`, AC-Only threshold `100`, non-interactive exits, stale power-off tokens, separate battery/thermal consents, manual blackout, open-lid `Keep Display Awake` / `displayAssertionResult`, one-shot until-lid-reopens, lock-on-lid-close, unplug reminder, `setSchedule`, `scheduleTick`, `cliLeaseChanged`, `claimManualHold`, and randomized `wake` schedule windows), plus **124,077 randomized property checks** covering every fixed v1.2.x bug (`B23`–`B41`) and differential oracles for `DailySchedule.activeWindowID`/`nextBoundaryDelay`, `deadlineForClockTime` (DST/non-DST/leap-day/pre-1970/fractional seconds/fixed-offset GMT aliasing), `parseDurationMinutes`, `sanitizeLeaseLabel`, `formatCompactBadge`, `URLCommand.parse` (including relative URLs and bracketed hosts), and `formatRemaining` (including `NaN`/`±Inf`).
 - **Multi-Core Bit-Packed BFS (Layers 3A, 3B, 3C)**: Zero-allocation `StayLidEffectSink`, `FlatUInt64Set`, 4-slot register recent-key filter, and sharded level-synchronous parallel BFS across all CPU cores:
@@ -49,7 +49,7 @@ Because `packCanonical` and `packV120` abstract continuous timestamps into `{non
 | **I27** | Whenever `isOn && batteryThreshold > 0` on AC power, `batteryArmed` is `true` | Safety |
 | **I28** | Whenever `!isOn && !isBusy && !terminating && pauseReason == nil && !shouldRestoreOnLaunch`, `deadline` is `nil` | Consistency |
 | **I29** | `manualDimActive` is never `true` when `!isOn`, `terminating`, or `lidClosed == true` | Safety |
-| **I30** | `uninstalled == true` clears all v1.2 state (`cliLeaseCount == 0`, `!manualDimActive`, `!autoOffOnLidOpen`, `!schedule.enabled`, `lastSession == nil`, `unownedEnableReason == nil`, pending enable/timer flags cleared) | Consistency |
+| **I30** | `uninstalled == true` clears all v1.2+ state (`cliLeaseCount == 0`, `!manualDimActive`, `!autoOffOnLidOpen`, `!schedule.enabled`, `!keepDisplayAwakeWhileOpen`, `!displayAssertionHeld`, `lastSession == nil`, `unownedEnableReason == nil`, pending enable/timer flags cleared) | Consistency |
 | **I31** | `lockScreen` is emitted only on an explicit open-to-closed `lidChanged(closed: true, openToClosed: true)` transition while `lockOnLidClose && isOn && !terminating` | Safety |
 | **I32** | `unplugReminder` is emitted only on an AC-to-battery transition (`batteryChanged` or `wake`) while `unplugReminderEnabled && isOn && !isAcOnly && !isBusy` | Consistency |
 | **I33** | No dangling `cliLeaseCount > 0` remains when completely off, idle, not retrying restore, and unpaused | Consistency |

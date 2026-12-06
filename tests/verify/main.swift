@@ -1019,9 +1019,35 @@ func runRegressionScenarios() {
             _ = h.send(.systemSync(sleepDisabled: true, ruleAvailable: true))
             let healedOnSync = h.s.displayAssertionHeld
 
-            check("S102 keepDisplayAwakeWhileOpen lifecycle (default off, toggle, lid close/open, manual dim/wake, disable, sync self-heal)",
+            // Synchronous open-lid watcher callback between enableCompleted(manualDim) and dimBacklight must not cancel blackout or acquire display assertion
+            var sDim = StayLidState()
+            sDim.keepDisplayAwakeWhileOpen = true; sDim.lidClosed = false; sDim.battery = ac
+            _ = StayLidCore.reduce(&sDim, event: .requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true), now: 100)
+            let enFx = StayLidCore.reduce(&sDim, event: .enableCompleted(ok: true), now: 101)
+            let lidOpenFx = StayLidCore.reduce(&sDim, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: 101)
+            let dimResFx = StayLidCore.reduce(&sDim, event: .backlightDimResult(ok: true), now: 101)
+            let syncOpenSafe = enFx.contains(.dimBacklight) && !enFx.contains(.acquireDisplayAssertion)
+                && sDim.manualDimActive && !lidOpenFx.contains(.acquireDisplayAssertion)
+                && sDim.backlightDimmed && !dimResFx.contains(.restoreBacklight(wakeDisplay: true))
+
+            // Wake with sleepDisabled=true while missing display assertion emits exactly one acquireDisplayAssertion
+            var sWake = StayLidState()
+            sWake.isOn = true; sWake.userHeld = true; sWake.keepDisplayAwakeWhileOpen = true; sWake.lidClosed = false; sWake.battery = ac
+            let wakeFx = StayLidCore.reduce(&sWake, event: .wake(sleepDisabled: true, battery: ac, thermal: .nominal, lidClosed: false, ruleAvailable: true), now: 200)
+            let singleWakeAcquire = wakeFx.filter { $0 == .acquireDisplayAssertion }.count == 1
+
+            // Safety-triggered disable never acquires a fresh display assertion, and interactive exit releases display assertion before syncDisableSleepOnExit
+            var sExit = StayLidState()
+            sExit.isOn = true; sExit.userHeld = true; sExit.keepDisplayAwakeWhileOpen = true; sExit.displayAssertionHeld = true; sExit.lidClosed = false; sExit.battery = ac
+            let exitFx = StayLidCore.reduce(&sExit, event: .exitCleanup(interactive: true, beforeCleanupSleepDisabled: true), now: 300)
+            let relIdx = exitFx.firstIndex(of: .releaseDisplayAssertion) ?? 999
+            let syncIdx = exitFx.firstIndex(of: .syncDisableSleepOnExit(interactive: true)) ?? -1
+            let releaseBeforeBlockingExit = relIdx < syncIdx
+
+            check("S102 keepDisplayAwakeWhileOpen lifecycle (default off, toggle, lid close/open, manual dim/wake, disable, sync self-heal, sync-open dim, single wake acquire, exit order)",
                   defaultOff && acquiredOnToggle && releasedOnClose && dimmedClosedNoDisplay && reacquiredOnOpen
-                  && releasedOnManualDim && reacquiredAfterManualWake && releasedOnDisable && failedInitialAcquire && healedOnSync)
+                  && releasedOnManualDim && reacquiredAfterManualWake && releasedOnDisable && failedInitialAcquire && healedOnSync
+                  && syncOpenSafe && singleWakeAcquire && releaseBeforeBlockingExit)
         }
     }
 }

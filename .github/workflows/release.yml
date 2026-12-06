@@ -80,6 +80,10 @@ jobs:
           DMG="build/StayLid_${TAG}.dmg"
           SHA="${DMG}.sha256"
           test -f "$DMG" && test -f "$SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Published release $TAG already exists; skipping duplicate draft creation."
+            exit 0
+          fi
           gh release create "$TAG" "$DMG" "$SHA" \
             --verify-tag \
             --draft \

@@ -395,7 +395,7 @@ struct StayLidState: Equatable, Hashable {
     }
     @inline(__always) fileprivate mutating func syncDisplayAssertion<S: StayLidEffectSink>(sink: inout S) {
         if shouldHoldDisplayAssertion {
-            if !displayAssertionHeld { sink.emit(.acquireDisplayAssertion) }
+            if !displayAssertionHeld && !isBusy { sink.emit(.acquireDisplayAssertion) }
         } else if displayAssertionHeld {
             displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion)
         }
@@ -517,9 +517,9 @@ struct StayLidState: Equatable, Hashable {
             if !shouldRestoreOnLaunch && pauseReason == nil { clearTimer(); clearOneShot(); userHeld = false }
         }
         op = nil; isOn = false; sessionStartedAt = nil
+        if displayAssertionHeld { displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion) }
         if beforeCleanup != false { sink.emit(.syncDisableSleepOnExit(interactive: interactive)) }
         if idleAssertionHeld { idleAssertionHeld = false; sink.emit(.releaseIdleAssertion) }
-        if displayAssertionHeld { displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion) }
         sink.emit(.persistState)
     }
 }
@@ -967,6 +967,7 @@ enum StayLidCore {
         case .setThermalGuard(let on): guard !s.terminating else { return }; s.thermalGuardEnabled = on; s.thermalArmed = true; sink.emit(.persistState); s.checkSafety(immediateBattery: false, now: now, sink: &sink)
         case .thermalChanged(let lvl, let rule): s.thermal = lvl; s.ruleAvailable = rule; s.checkSafety(immediateBattery: false, now: now, sink: &sink)
         case .lidChanged(let closed, let causes, let openToClosed):
+            let wasClosed = s.lidClosed == true
             s.lidClosed = closed; s.clamshellCausesSleep = causes; s.pendingDimAt = nil
             s.observeOneShotLid(closed, sink: &sink)
             if closed {
@@ -976,8 +977,8 @@ enum StayLidCore {
                     s.dimFailures = 0; if s.canDimNow { s.pendingDimAt = now + StayLidState.lidDebounceSeconds }
                 }
             } else {
-                s.manualDimActive = false
-                if s.backlightDimmed { sink.emit(.restoreBacklight(wakeDisplay: true)) }
+                if wasClosed { s.manualDimActive = false }
+                if s.backlightDimmed && !s.manualDimActive { sink.emit(.restoreBacklight(wakeDisplay: true)) }
                 if !s.isOn && !s.backlightDimmed { s.lidWatcherActive = false }
             }
             s.syncDisplayAssertion(sink: &sink)
@@ -1024,7 +1025,7 @@ enum StayLidCore {
         case .systemSync(let actual, let rule):
             s.ruleAvailable = rule; guard !s.isBusy, !s.terminating, let actual = actual else { return }
             if actual == s.isOn {
-                if s.isOn { if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }; s.syncDisplayAssertion(sink: &sink); s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
+                if s.isOn { if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }; s.checkSafety(immediateBattery: false, now: now, sink: &sink); s.syncDisplayAssertion(sink: &sink) }
                 else if s.pauseReason != nil { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
                 return
             }
@@ -1159,6 +1160,7 @@ enum StayLidCore {
                     s.userHeld = true; s.shouldRestoreOnLaunch = false; sink.emit(.persistState)
                     if !alerted { sink.emit(.alert(.disableFailed)) }
                 }
+                s.syncDisplayAssertion(sink: &sink)
             }
         case .wake(let on, let bat, let therm, let lid, let rule, let scheduleWindowID):
             let wasOnAC = (s.battery?.onBattery == false)
@@ -1179,7 +1181,7 @@ enum StayLidCore {
             if adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if !synced { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
             if s.schedule.isValid { s.evaluateSchedule(windowID: wakeWindowID, now: now, sink: &sink) }
-            s.syncDisplayAssertion(sink: &sink)
+            if !synced { s.syncDisplayAssertion(sink: &sink) }
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false
