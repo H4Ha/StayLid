@@ -195,6 +195,97 @@ enum ShellChecks {
                    okImmediate && calls == 3 && !failOnNilOn && !failOnNilOff && nilCalls > 1)
         }
 
+        // 11. CLI dispatch rules & offline server guard
+        sCheck("CLIProtocol.shouldRunAsCLI distinguishes GUI launch, watchdog, and CLI subcommands",
+               !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid"])
+               && !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "-psn_0_12345"])
+               && !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "--watchdog"])
+               && CLIProtocol.shouldRunAsCLI(arguments: ["/usr/local/bin/staylid"])
+               && CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "status"])
+               && CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "run", "--", "echo", "hi"]))
+        sCheck("AppStore.cliServerEnabled is disabled by default in offline tests", !AppStore.cliServerEnabled)
+
+        // 12. Real CLIServer + CLIClient Unix socket test: permissions, peer UID, command round-trip, lease hold/release & dropAllLeases
+        do {
+            let cliDir = NSTemporaryDirectory() + "slcli-\(getpid())"
+            let sockPath = cliDir + "/cli.sock"
+            try? FileManager.default.removeItem(atPath: cliDir)
+            defer { try? FileManager.default.removeItem(atPath: cliDir) }
+
+            let srv = CLIServer(socketPath: sockPath)
+            var latestLabels: [String] = []
+            let leaseLock = NSLock()
+            srv.onLeasesChanged = { labels in leaseLock.lock(); latestLabels = labels; leaseLock.unlock() }
+            srv.onCommand = { line, reply in reply(line == "STATUS" ? "OK status=off" : "ERR unknown") }
+            let started = srv.start()
+            var stSock = stat(), stDir = stat()
+            let permsOK = lstat(sockPath, &stSock) == 0 && (stSock.st_mode & 0o777) == 0o600
+                && lstat(cliDir, &stDir) == 0 && (stDir.st_mode & 0o777) == 0o700
+            var statusReply: String? = nil, statusDone = false
+            DispatchQueue.global().async {
+                let r = CLIClient.sendOneShot("STATUS", socketPath: sockPath, launchIfNeeded: false)
+                DispatchQueue.main.async { statusReply = r; statusDone = true }
+            }
+            let dl0 = Date().addingTimeInterval(2.0)
+            while !statusDone && Date() < dl0 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+
+            // Hold lease, verify label updates, then drop FD and verify immediate lease release
+            var leaseAcquired = false, leaseReleased = false, cancelReceived = false
+            if let fd = CLIClient.connect(socketPath: sockPath) {
+                let wrote = CLIProtocol.writeLine(fd: fd, "HOLD xcodebuild")
+                let rep = CLIProtocol.readLine(fd: fd, timeoutMs: 2000)
+                let dl1 = Date().addingTimeInterval(1.5)
+                while Date() < dl1 {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    leaseLock.lock(); let cur = latestLabels; leaseLock.unlock()
+                    if cur == ["xcodebuild"] { leaseAcquired = wrote && (rep?.hasPrefix("OK LEASE xcodebuild") == true); break }
+                }
+                close(fd)
+                let dl2 = Date().addingTimeInterval(1.5)
+                while Date() < dl2 {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    leaseLock.lock(); let cur = latestLabels; leaseLock.unlock()
+                    if cur.isEmpty { leaseReleased = true; break }
+                }
+            }
+            if let fd2 = CLIClient.connect(socketPath: sockPath) {
+                _ = CLIProtocol.writeLine(fd: fd2, "HOLD build2")
+                _ = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000)
+                srv.dropAllLeases()
+                cancelReceived = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000) == "CANCELLED"
+                close(fd2)
+            }
+            srv.stop()
+            let cleanedUp = !FileManager.default.fileExists(atPath: sockPath)
+            sCheck("CLIServer Unix socket enforces 0700/0600, handles commands, tracks leases on EOF, and cancels cleanly",
+                   started && permsOK && statusReply == "OK status=off" && leaseAcquired && leaseReleased && cancelReceived && cleanedUp)
+        }
+
+        // 13. CLIClient.waitForPIDExit (kqueue EVFILT_PROC/NOTE_EXIT) detects child process termination promptly
+        do {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = ["-c", "sleep 0.08"]
+            try? p.run()
+            let tStart = Date()
+            CLIClient.waitForPIDExit(p.processIdentifier)
+            p.waitUntilExit()
+            let elapsed = Date().timeIntervalSince(tStart)
+            sCheck("CLIClient.waitForPIDExit detects process exit via kqueue promptly", elapsed >= 0.05 && elapsed < 1.5)
+        }
+
+        // 14. Homebrew Cask template matches Info.plist version
+        if let srcPath = ProcessInfo.processInfo.environment["STAYLID_SRC"] {
+            let repoRoot = ((srcPath as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            let caskPath = repoRoot + "/packaging/homebrew/staylid.rb"
+            let infoPath = repoRoot + "/Resources/Info.plist"
+            let cask = (try? String(contentsOfFile: caskPath, encoding: .utf8)) ?? ""
+            let info = NSDictionary(contentsOfFile: infoPath)
+            let ver = info?["CFBundleShortVersionString"] as? String ?? ""
+            sCheck("Homebrew Cask template exists, matches Info.plist version, and links staylid binary",
+                   !ver.isEmpty && cask.contains("version \"\(ver)\"") && cask.contains("StayLid_v#{version}.dmg") && cask.contains("target: \"staylid\""))
+        } else {
+            sCheck("Homebrew Cask template exists and matches Info.plist version", false)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

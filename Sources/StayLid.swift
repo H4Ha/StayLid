@@ -1,4 +1,4 @@
-// StayLid v1.1.1 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.2.0 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
@@ -288,6 +288,470 @@ final class Backlight {
     func reassertLastRestore() { guard !isDimmed, let (d, v) = lastRestore, let setFn = setFn else { return }; lastRestore = nil; if let now = brightness(d), now < 0.01 { _ = setFn(d, v) } }
 }
 
+enum ScreenLocker {
+    private typealias LockFn = @convention(c) () -> Void
+    private static let lockFn: LockFn? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY),
+              let sym = dlsym(h, "SACLockScreenImmediate") else {
+            Log.write("⚠️ SACLockScreenImmediate unavailable"); return nil
+        }
+        return unsafeBitCast(sym, to: LockFn.self)
+    }()
+    static var available: Bool { lockFn != nil }
+    static func lockNow() {
+        guard let fn = lockFn else { return }
+        Log.write("🔒 Locking screen on lid close")
+        fn()
+    }
+}
+
+final class ManualDimMonitor {
+    private var timer: DispatchSourceTimer?
+    private var armedNs: UInt64 = 0, lastIdle: TimeInterval = 0
+    private let graceSeconds: TimeInterval = 1.2
+
+    private static func currentIdleSeconds() -> TimeInterval {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    }
+
+    func start(onActivity: @escaping () -> Void) {
+        guard timer == nil else { return }
+        armedNs = DispatchTime.now().uptimeNanoseconds
+        lastIdle = Self.currentIdleSeconds()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(120), leeway: .milliseconds(30))
+        t.setEventHandler { [weak self] in
+            guard let s = self else { return }
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- s.armedNs) / 1_000_000_000.0
+            let cur = Self.currentIdleSeconds()
+            if elapsed >= s.graceSeconds && (cur < 0.35 || cur + 0.12 < s.lastIdle) {
+                s.stop()
+                onActivity()
+                return
+            }
+            s.lastIdle = cur
+        }
+        timer = t; t.resume()
+    }
+    func stop() { timer?.cancel(); timer = nil }
+    deinit { stop() }
+}
+
+enum CLIProtocol {
+    static let knownSubcommands: Set<String> = ["run", "watch", "on", "off", "toggle", "status", "dim", "help", "--help", "-h", "version", "--version", "-v"]
+    static let maxLineBytes = 1024
+    static let unplugCategoryID = "STAYLID_UNPLUG"
+    static let actionTurnOffID = "STAYLID_TURN_OFF"
+    static let actionKeepAwakeID = "STAYLID_KEEP_AWAKE"
+
+    static var supportDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/StayLid", isDirectory: true)
+    }
+    static var defaultSocketPath: String { supportDir.appendingPathComponent("cli.sock").path }
+
+    static func shouldRunAsCLI(arguments: [String] = CommandLine.arguments) -> Bool {
+        guard !arguments.isEmpty else { return false }
+        let exeName = URL(fileURLWithPath: arguments[0]).lastPathComponent
+        if arguments.count >= 2 && arguments[1] == CrashWatchdog.flag { return false }
+        if arguments.count >= 2 && arguments[1].hasPrefix("-psn_") { return false }
+        if exeName == "staylid" { return true }
+        if arguments.count >= 2 && knownSubcommands.contains(arguments[1].lowercased()) { return true }
+        return false
+    }
+
+    static func makeSockAddr(path: String) -> (sockaddr_un, socklen_t)? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < maxLen else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + bytes.count + 1)
+        return (addr, len)
+    }
+
+    static func readLine(fd: Int32, maxBytes: Int = maxLineBytes, timeoutMs: Int32 = 2000) -> String? {
+        var buf: [UInt8] = []; buf.reserveCapacity(128)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        var byte: UInt8 = 0
+        while buf.count < maxBytes {
+            let pr = Darwin.poll(&pfd, 1, timeoutMs)
+            if pr < 0 && errno == EINTR { continue }
+            guard pr > 0 else { return nil }
+            let n = Darwin.read(fd, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            guard n == 1 else { break }
+            if byte == UInt8(ascii: "\n") { break }
+            if byte != UInt8(ascii: "\r") { buf.append(byte) }
+        }
+        return buf.isEmpty ? nil : String(decoding: buf, as: UTF8.self)
+    }
+
+    @discardableResult
+    static func writeLine(fd: Int32, _ text: String) -> Bool {
+        let data = Array((text + "\n").utf8)
+        var sent = 0
+        while sent < data.count {
+            let n = data.withUnsafeBytes { ptr in Darwin.write(fd, ptr.baseAddress!.advanced(by: sent), data.count - sent) }
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { return false }
+            sent += n
+        }
+        return true
+    }
+
+    static func peerMatchesCurrentUID(fd: Int32) -> Bool {
+        var euid: uid_t = 0, egid: gid_t = 0
+        return getpeereid(fd, &euid, &egid) == 0 && euid == getuid()
+    }
+}
+
+final class CLIServer {
+    private let socketPath: String
+    private let queue = DispatchQueue(label: "staylid.cli.server")
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var leaseSources: [Int32: DispatchSourceRead] = [:]
+    private var leaseLabels: [Int32: String] = [:]
+    private var leaseOrder: [Int32] = []
+
+    var onCommand: ((String, @escaping (String) -> Void) -> Void)?
+    var onLeasesChanged: (([String]) -> Void)?
+
+    init(socketPath: String = CLIProtocol.defaultSocketPath) { self.socketPath = socketPath }
+
+    @discardableResult
+    func start() -> Bool {
+        guard listenFD < 0 else { return true }
+        let dir = (socketPath as NSString).deletingLastPathComponent
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = chmod(dir, 0o700)
+        var st = stat()
+        guard lstat(dir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+            Log.write("⚠️ Refusing CLI socket dir with unsafe ownership/type: \(dir)"); return false
+        }
+        if lstat(socketPath, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else {
+                Log.write("⚠️ Refusing to unlink non-socket or foreign path: \(socketPath)"); return false
+            }
+            unlink(socketPath)
+        }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { Log.write("⚠️ CLI socket() failed: \(errno)"); return false }
+        let flags = fcntl(fd, F_GETFD); if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
+        guard let sa = CLIProtocol.makeSockAddr(path: socketPath) else { close(fd); return false }
+        var addr = sa.0; let addrLen = sa.1
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, addrLen) }
+        }
+        guard bindRes == 0 else { Log.write("⚠️ CLI bind() failed: \(errno)"); close(fd); return false }
+        _ = chmod(socketPath, 0o600)
+        guard Darwin.listen(fd, 16) == 0 else { Log.write("⚠️ CLI listen() failed: \(errno)"); close(fd); unlink(socketPath); return false }
+        listenFD = fd
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in self?.acceptOne() }
+        src.setCancelHandler { [weak self] in
+            if let s = self, s.listenFD >= 0 { close(s.listenFD); s.listenFD = -1 }
+        }
+        acceptSource = src; src.resume()
+        return true
+    }
+
+    func stop() {
+        queue.sync {
+            dropAllLeasesLocked(notifyCallback: false)
+            if let src = acceptSource { acceptSource = nil; src.cancel() }
+            else if listenFD >= 0 { close(listenFD); listenFD = -1 }
+            var st = stat()
+            if lstat(socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() { unlink(socketPath) }
+        }
+    }
+
+    func dropAllLeases() {
+        queue.async { [weak self] in self?.dropAllLeasesLocked(notifyCallback: true) }
+    }
+
+    private func dropAllLeasesLocked(notifyCallback: Bool) {
+        let fds = leaseOrder
+        leaseOrder.removeAll(); leaseLabels.removeAll()
+        for fd in fds {
+            _ = CLIProtocol.writeLine(fd: fd, "CANCELLED")
+            if let src = leaseSources.removeValue(forKey: fd) { src.cancel() } else { close(fd) }
+        }
+        if notifyCallback { emitLabelsLocked() }
+    }
+
+    private func emitLabelsLocked() {
+        let labels = leaseOrder.compactMap { leaseLabels[$0] }
+        let cb = onLeasesChanged
+        DispatchQueue.main.async { cb?(labels) }
+    }
+
+    private func acceptOne() {
+        guard listenFD >= 0 else { return }
+        let cfd = Darwin.accept(listenFD, nil, nil)
+        guard cfd >= 0 else { return }
+        let fl = fcntl(cfd, F_GETFD); if fl >= 0 { _ = fcntl(cfd, F_SETFD, fl | FD_CLOEXEC) }
+        var noSigPipe: Int32 = 1; _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        guard CLIProtocol.peerMatchesCurrentUID(fd: cfd) else { close(cfd); return }
+        guard let line = CLIProtocol.readLine(fd: cfd, timeoutMs: 1500) else { close(cfd); return }
+
+        if line == "HOLD" || line.hasPrefix("HOLD ") {
+            guard leaseOrder.count < StayLidState.maxCliLeases else {
+                _ = CLIProtocol.writeLine(fd: cfd, "ERR max_leases"); close(cfd); return
+            }
+            let rawLabel = line.count > 5 ? String(line.dropFirst(5)) : "task"
+            let label = StayLidCore.sanitizeLeaseLabel(rawLabel)
+            guard CLIProtocol.writeLine(fd: cfd, "OK LEASE \(label)") else { close(cfd); return }
+            leaseOrder.append(cfd); leaseLabels[cfd] = label
+            let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: queue)
+            rsrc.setEventHandler { [weak self] in
+                var discard = [UInt8](repeating: 0, count: 64)
+                let n = Darwin.read(cfd, &discard, discard.count)
+                if n <= 0 {
+                    guard let s = self else { return }
+                    s.leaseOrder.removeAll { $0 == cfd }
+                    s.leaseLabels.removeValue(forKey: cfd)
+                    if let src = s.leaseSources.removeValue(forKey: cfd) { src.cancel() }
+                    s.emitLabelsLocked()
+                }
+            }
+            rsrc.setCancelHandler { close(cfd) }
+            leaseSources[cfd] = rsrc; rsrc.resume()
+            emitLabelsLocked()
+            return
+        }
+
+        guard let handler = onCommand else { _ = CLIProtocol.writeLine(fd: cfd, "ERR unavailable"); close(cfd); return }
+        DispatchQueue.main.async {
+            handler(line) { reply in
+                self.queue.async { _ = CLIProtocol.writeLine(fd: cfd, reply); close(cfd) }
+            }
+        }
+    }
+    deinit { stop() }
+}
+
+enum CLIInstaller {
+    static let usrLocalPath = "/usr/local/bin/staylid"
+    static var userLocalPath: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/staylid").path }
+    static var candidates: [String] { [usrLocalPath, userLocalPath] }
+
+    static func pointsToStayLid(_ linkPath: String) -> Bool {
+        guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath) else { return false }
+        return dest.hasSuffix("/StayLid.app/Contents/MacOS/StayLid") || dest == Bundle.main.executablePath
+    }
+    static var installedPath: String? { candidates.first { pointsToStayLid($0) } }
+    static var isInStandardPath: Bool {
+        guard let p = installedPath else { return false }
+        let dir = (p as NSString).deletingLastPathComponent
+        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        return dir == "/usr/local/bin" || envPath.split(separator: ":").contains { String($0) == dir }
+    }
+
+    @discardableResult
+    static func install() -> (path: String?, error: String?) {
+        guard let exe = Bundle.main.executablePath else { return (nil, L("Could not locate StayLid executable.", "无法定位 StayLid 可执行文件。")) }
+        let fm = FileManager.default
+        let target: String
+        if fm.isWritableFile(atPath: "/usr/local/bin") {
+            target = usrLocalPath
+        } else {
+            let dir = (userLocalPath as NSString).deletingLastPathComponent
+            do { try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755]) }
+            catch { return (nil, error.localizedDescription) }
+            target = userLocalPath
+        }
+        if fm.fileExists(atPath: target) || (try? fm.destinationOfSymbolicLink(atPath: target)) != nil {
+            guard pointsToStayLid(target) else {
+                return (nil, L("A different file already exists at \(target).", "\(target) 已存在其他文件，未覆盖。"))
+            }
+            try? fm.removeItem(atPath: target)
+        }
+        do { try fm.createSymbolicLink(atPath: target, withDestinationPath: exe); return (target, nil) }
+        catch { return (nil, error.localizedDescription) }
+    }
+
+    static func uninstall() {
+        let fm = FileManager.default
+        for p in candidates where pointsToStayLid(p) { try? fm.removeItem(atPath: p) }
+    }
+}
+
+enum CLIClient {
+    private static var childPidToForward: pid_t = 0
+    private static var stopRequested: sig_atomic_t = 0
+
+    static func connect(socketPath: String = CLIProtocol.defaultSocketPath) -> Int32? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var noSigPipe: Int32 = 1; _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        guard let sa = CLIProtocol.makeSockAddr(path: socketPath) else { close(fd); return nil }
+        var addr = sa.0; let addrLen = sa.1
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, addrLen) }
+        }
+        guard rc == 0 else { close(fd); return nil }
+        return fd
+    }
+
+    private static func connectOrLaunchApp(socketPath: String = CLIProtocol.defaultSocketPath) -> Int32? {
+        if let fd = connect(socketPath: socketPath) { return fd }
+        let bundlePath = Bundle.main.bundlePath
+        if bundlePath.hasSuffix(".app") {
+            _ = run("/usr/bin/open", ["-g", "-a", bundlePath])
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+                if let fd = connect(socketPath: socketPath) { return fd }
+            }
+        }
+        return nil
+    }
+
+    static func sendOneShot(_ command: String, socketPath: String = CLIProtocol.defaultSocketPath, launchIfNeeded: Bool = true) -> String? {
+        guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else { return nil }
+        defer { close(fd) }
+        guard CLIProtocol.writeLine(fd: fd, command) else { return nil }
+        return CLIProtocol.readLine(fd: fd, timeoutMs: 3000)
+    }
+
+    static func waitForPIDExit(_ pid: pid_t) {
+        let kq = kqueue()
+        if kq >= 0 {
+            defer { close(kq) }
+            var ev = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+            if kevent(kq, &ev, 1, nil, 0, nil) == 0 {
+                while stopRequested == 0 {
+                    var out = kevent()
+                    var ts = timespec(tv_sec: 0, tv_nsec: 250_000_000)
+                    let n = kevent(kq, nil, 0, &out, 1, &ts)
+                    if n > 0 { return }
+                    if n < 0 && errno != EINTR { break }
+                }
+                return
+            }
+        }
+        while stopRequested == 0 {
+            if kill(pid, 0) != 0 && errno == ESRCH { return }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+
+    private static func usage() -> String {
+        """
+        StayLid CLI — Keep your MacBook running safely with the lid closed
+
+        Usage:
+          staylid status                       Show current StayLid state
+          staylid on [duration | --until-open] Turn on (e.g. 30m, 2h, 90, or --until-open)
+          staylid off                          Turn off and restore normal sleep
+          staylid toggle                       Toggle StayLid on/off
+          staylid dim                          Dim built-in display now while staying awake
+          staylid run [--label NAME] -- <cmd>  Hold awake while <cmd> runs, then release
+          staylid watch <pid> [--label NAME]   Hold awake until <pid> exits, then release
+          staylid version                      Print StayLid version
+        """
+    }
+
+    static func main(arguments: [String] = CommandLine.arguments) -> Never {
+        let args = Array(arguments.dropFirst())
+        guard let sub = args.first?.lowercased() else { print(usage()); exit(0) }
+        switch sub {
+        case "help", "--help", "-h":
+            print(usage()); exit(0)
+        case "version", "--version", "-v":
+            let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+            print("StayLid \(v)"); exit(0)
+        case "status":
+            guard let reply = sendOneShot("STATUS", launchIfNeeded: false) else {
+                fputs("StayLid is not running.\n", stderr); exit(1)
+            }
+            print(reply); exit(0)
+        case "on":
+            var cmd = "ON"
+            if args.count >= 2 {
+                let arg = args[1]
+                if arg == "--until-open" || arg == "--oneshot" { cmd = "ON UNTIL_OPEN" }
+                else if let mins = StayLidCore.parseDurationMinutes(arg) { cmd = "ON \(mins)" }
+                else { fputs("Invalid duration: \(arg) (examples: 30m, 2h, 90, --until-open)\n", stderr); exit(2) }
+            }
+            guard let reply = sendOneShot(cmd) else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
+            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+        case "off":
+            guard let reply = sendOneShot("OFF", launchIfNeeded: false) else { fputs("StayLid is not running.\n", stderr); exit(1) }
+            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+        case "toggle":
+            guard let reply = sendOneShot("TOGGLE") else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
+            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+        case "dim":
+            guard let reply = sendOneShot("DIM") else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
+            print(reply); exit(reply.hasPrefix("OK") ? 0 : 1)
+        case "watch":
+            guard args.count >= 2, let rawPid = Int32(args[1]), rawPid > 1 else {
+                fputs("Usage: staylid watch <pid> [--label NAME]\n", stderr); exit(2)
+            }
+            guard kill(rawPid, 0) == 0 || errno == EPERM else {
+                fputs("Process \(rawPid) is not running.\n", stderr); exit(1)
+            }
+            var label = "pid \(rawPid)"
+            if let idx = args.firstIndex(of: "--label"), idx + 1 < args.count { label = args[idx + 1] }
+            guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
+            guard CLIProtocol.writeLine(fd: fd, "HOLD \(StayLidCore.sanitizeLeaseLabel(label))"),
+                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 3000), reply.hasPrefix("OK") else {
+                close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
+            }
+            stopRequested = 0
+            let handler: @convention(c) (Int32) -> Void = { _ in CLIClient.stopRequested = 1 }
+            signal(SIGINT, handler); signal(SIGTERM, handler); signal(SIGHUP, handler)
+            waitForPIDExit(rawPid)
+            close(fd)
+            exit(0)
+        case "run":
+            var idx = 1, customLabel: String? = nil
+            while idx < args.count {
+                if args[idx] == "--" { idx += 1; break }
+                if args[idx] == "--label", idx + 1 < args.count { customLabel = args[idx + 1]; idx += 2; continue }
+                break
+            }
+            guard idx < args.count else { fputs("Usage: staylid run [--label NAME] -- <command> [args...]\n", stderr); exit(2) }
+            let cmdArgs = Array(args[idx...])
+            let label = customLabel ?? URL(fileURLWithPath: cmdArgs[0]).lastPathComponent
+            guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
+            guard CLIProtocol.writeLine(fd: fd, "HOLD \(StayLidCore.sanitizeLeaseLabel(label))"),
+                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 3000), reply.hasPrefix("OK") else {
+                close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
+            }
+            let proc = Process()
+            if cmdArgs[0].contains("/") {
+                proc.executableURL = URL(fileURLWithPath: cmdArgs[0])
+                proc.arguments = Array(cmdArgs.dropFirst())
+            } else {
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                proc.arguments = cmdArgs
+            }
+            do { try proc.run() } catch { close(fd); fputs("Failed to launch \(cmdArgs[0]): \(error.localizedDescription)\n", stderr); exit(127) }
+            childPidToForward = proc.processIdentifier
+            let fwd: @convention(c) (Int32) -> Void = { sig in
+                let p = CLIClient.childPidToForward
+                if p > 0 { kill(p, sig) }
+            }
+            signal(SIGINT, fwd); signal(SIGTERM, fwd); signal(SIGHUP, fwd)
+            proc.waitUntilExit()
+            childPidToForward = 0
+            close(fd)
+            exit(proc.terminationReason == .uncaughtSignal ? (128 + proc.terminationStatus) : proc.terminationStatus)
+        default:
+            fputs("Unknown subcommand: \(sub)\n\n\(usage())\n", stderr); exit(2)
+        }
+    }
+}
+
 final class LidWatcher {
     var onChange: ((Bool) -> Void)?, onTick: (() -> Void)?
     private var lastClosed: Bool?, port: IONotificationPortRef?, notifier: io_object_t = 0, timer: Timer?
@@ -392,14 +856,17 @@ final class AppStore: NSObject, ObservableObject {
     @Published var state = StayLidState(); @Published var language = AppLanguage.current
     @Published var loginItemStatus = 0; @Published var loginItemBusy = false
     @Published private(set) var hotkeyRegistered = false; @Published var shortcut: ShortcutSpec? = nil
+    @Published private(set) var cliLeaseLabels: [String] = []; @Published private(set) var cliInstalledPath: String? = CLIInstaller.installedPath
     @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
     @Published var urlAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "urlAutomationEnabled") as? Bool ?? false { didSet { defaults.set(urlAutomationEnabled, forKey: "urlAutomationEnabled") } }
 
+    static var cliServerEnabled = false
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let clock = TickClock(), backlight = Backlight(), lidWatcher = LidWatcher(), powerWatcher = PowerSourceWatcher(), hotKey = GlobalHotKey(), defaults = UserDefaults.standard
     weak var surface: StatusPanelController?; private(set) var panelVisible = false; var now = Date()
     private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), manualEnable = ManualEnableGate(), watchdog = WatchdogController()
-    private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
+    private let manualDimMonitor = ManualDimMonitor(), cliServer = CLIServer()
+    private var idleAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, scheduleTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
     private var canUpdateLoginItem: Bool { !uninstallInProgress && !state.terminating && !state.uninstalled }
@@ -413,6 +880,21 @@ final class AppStore: NSObject, ObservableObject {
         let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = (dl.isFinite && dl > 0 && dl < 1e11) ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
         state.batteryThreshold = StayLidCore.clampBatteryThreshold(defaults.object(forKey: "batteryThreshold") as? Int ?? 20)
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
+        state.unplugReminderEnabled = defaults.object(forKey: "unplugReminderEnabled") as? Bool ?? true
+        state.lockOnLidClose = defaults.object(forKey: "lockOnLidClose") as? Bool ?? false
+        state.schedule = DailySchedule(
+            enabled: defaults.object(forKey: "scheduleEnabled") as? Bool ?? false,
+            startMinute: defaults.object(forKey: "scheduleStartMinute") as? Int ?? 540,
+            endMinute: defaults.object(forKey: "scheduleEndMinute") as? Int ?? 1080,
+            weekdayMask: defaults.object(forKey: "scheduleWeekdayMask") as? Int ?? DailySchedule.maskWeekdays,
+            acOnly: defaults.object(forKey: "scheduleAcOnly") as? Bool ?? true
+        )
+        if let rStr = defaults.string(forKey: "lastSessionReason"), let r = SessionEndReason(rawValue: rStr) {
+            let ended = defaults.double(forKey: "lastSessionEndedAt"), dur = defaults.double(forKey: "lastSessionDuration")
+            if ended.isFinite && ended > 0 && dur.isFinite && dur >= 0 {
+                state.lastSession = LastSessionSummary(endedAt: ended, durationSeconds: dur, reason: r)
+            }
+        }
         loginItemStatus = defaults.integer(forKey: "loginItemStatusCache")
         if defaults.object(forKey: "shortcutKeyCode") != nil, defaults.object(forKey: "shortcutModifiers") != nil {
             let loaded = ShortcutSpec(keyCode: UInt32(defaults.integer(forKey: "shortcutKeyCode")), modifiers: UInt32(defaults.integer(forKey: "shortcutModifiers")))
@@ -427,16 +909,29 @@ final class AppStore: NSObject, ObservableObject {
         hotkeyRegistered = hotKey.register(shortcut)
         if let btn = statusItem.button { btn.target = self; btn.action = #selector(statusBarClicked(_:)); btn.sendAction(on: [.leftMouseDown, .rightMouseDown]); btn.imagePosition = .imageLeading; btn.imageHugsTitle = true }
         dispatch(.launch(sleepDisabled: Power.sleepDisabled, backlightDimmed: backlight.isDimmed, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, battery: Power.battery(), thermal: Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable))
+        evaluateScheduleNow()
+        if Self.cliServerEnabled {
+            cliServer.onLeasesChanged = { [weak self] labels in
+                guard let s = self else { return }
+                s.cliLeaseLabels = labels
+                s.dispatch(.cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable))
+            }
+            cliServer.onCommand = { [weak self] line, reply in
+                guard let s = self else { reply("ERR gone"); return }
+                s.handleCLICommand(line, reply: reply)
+            }
+            _ = cliServer.start()
+        }
         refreshStatusBar()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.refreshLoginStatusAsync() }
         let ws = NSWorkspace.shared.notificationCenter, nc = NotificationCenter.default
         observers = [
-            ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: Power.battery(), thermal: Power.thermalLevel, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable)) },
+            ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: Power.battery(), thermal: Power.thermalLevel, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable)); s.evaluateScheduleNow() },
             ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             ws.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.workQueue.sync {}; self?.dispatch(.powerOffRequested(beforeCleanupSleepDisabled: Power.sleepDisabledReading)) },
             nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.thermalChanged(Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable)) },
-            nc.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.reconcileTimersAndWatchers(); if s.state.deadline != nil { s.dispatch(.timerTick) } },
+            nc.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.reconcileTimersAndWatchers(); if s.state.deadline != nil { s.dispatch(.timerTick) }; s.evaluateScheduleNow() },
         ]
         if Privileged.legacyRulePresent { let d = defaults.double(forKey: "upgradeDeclinedAt"); if d == 0 || Date().timeIntervalSince1970 - d > 7 * 86400 { DispatchQueue.main.async { [weak self] in self?.offerSecurityUpgrade() } } }
     }
@@ -471,6 +966,8 @@ final class AppStore: NSObject, ObservableObject {
         case .off: if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) }
         case .toggle: toggleFromUser()
         case .timer(let m): startTimer(duration: TimeInterval(m * 60))
+        case .dim: dimScreenNow()
+        case .untilOpen: enableUntilLidOpens()
         }
         if !urlQueue.isEmpty { DispatchQueue.main.async { [weak self] in self?.drainURLQueue() } }
     }
@@ -521,6 +1018,15 @@ final class AppStore: NSObject, ObservableObject {
         if let dl = state.deadline { defaults.set(dl, forKey: "autoOffDeadline"); defaults.set(state.timerTotalDuration, forKey: "autoOffTotalDuration") }
         else { defaults.removeObject(forKey: "autoOffDeadline"); defaults.removeObject(forKey: "autoOffTotalDuration") }
         defaults.set(state.batteryThreshold, forKey: "batteryThreshold"); defaults.set(state.thermalGuardEnabled, forKey: "thermalGuardEnabled")
+        defaults.set(state.unplugReminderEnabled, forKey: "unplugReminderEnabled"); defaults.set(state.lockOnLidClose, forKey: "lockOnLidClose")
+        defaults.set(state.schedule.enabled, forKey: "scheduleEnabled"); defaults.set(state.schedule.startMinute, forKey: "scheduleStartMinute")
+        defaults.set(state.schedule.endMinute, forKey: "scheduleEndMinute"); defaults.set(state.schedule.weekdayMask, forKey: "scheduleWeekdayMask")
+        defaults.set(state.schedule.acOnly, forKey: "scheduleAcOnly")
+        if let ls = state.lastSession {
+            defaults.set(ls.endedAt, forKey: "lastSessionEndedAt"); defaults.set(ls.durationSeconds, forKey: "lastSessionDuration"); defaults.set(ls.reason.rawValue, forKey: "lastSessionReason")
+        } else {
+            defaults.removeObject(forKey: "lastSessionEndedAt"); defaults.removeObject(forKey: "lastSessionDuration"); defaults.removeObject(forKey: "lastSessionReason")
+        }
     }
     private func reconcileTimersAndWatchers() {
         let running = !state.terminating && !state.uninstalled
@@ -532,6 +1038,15 @@ final class AppStore: NSObject, ObservableObject {
         if let due = state.pendingDimAt { let w = DispatchWorkItem { [weak self] in self?.dispatch(.lidTick(lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep)) }; debounceWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, due - Date().timeIntervalSince1970), execute: w) }
         retryWork?.cancel(); retryWork = nil
         if let pr = state.pendingRestore { let w = DispatchWorkItem { [weak self] in self?.dispatch(.restoreRetryFired(ruleAvailable: Privileged.anyRuleAvailable)) }; retryWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, pr.at - Date().timeIntervalSince1970), execute: w) }
+        if running && state.manualDimActive { manualDimMonitor.start { [weak self] in self?.dispatch(.userInputWhileManualDim) } }
+        else { manualDimMonitor.stop() }
+        scheduleTimer?.cancel(); scheduleTimer = nil
+        if running, let delay = state.schedule.nextBoundaryDelay(at: Date()) {
+            let t = DispatchSource.makeTimerSource(queue: .main)
+            t.schedule(wallDeadline: .now() + delay, leeway: .seconds(2))
+            t.setEventHandler { [weak self] in self?.evaluateScheduleNow() }
+            scheduleTimer = t; t.resume()
+        }
         if running && (state.isOn || state.isEnabling) { watchdog.arm() }
         else if watchdog.hasWriter && (state.uninstalled || (!state.terminating && !state.isOn && !state.isEnabling && Power.sleepConfirmedEnabled)) { watchdog.disarm() }
         deadlineTimer?.cancel(); deadlineTimer = nil
@@ -578,6 +1093,8 @@ final class AppStore: NSObject, ObservableObject {
         case .restoreBacklight(let wake): dispatch(.backlightRestoreResult(ok: backlight.restore(wakeDisplay: wake)))
         case .reassertBacklightSoon: DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if Power.lidClosed != true { self?.backlight.reassertLastRestore() } }
         case .schedulePowerOffGrace(let token): DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.dispatch(.powerOffGraceElapsed(token: token, sleepDisabled: Power.sleepDisabledReading, ruleAvailable: Privileged.anyRuleAvailable)) }
+        case .lockScreen: ScreenLocker.lockNow()
+        case .dropCliLeases: cliLeaseLabels = []; cliServer.dropAllLeases()
         case .notify(let k): sendNotification(k)
         case .alert(let k): showKindAlert(k)
         }
@@ -590,13 +1107,78 @@ final class AppStore: NSObject, ObservableObject {
     }
     private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn }
     func toggleFromUser() { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil) } }
+    func disableFromNotification() { guard !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) } }
     func startTimer(duration: TimeInterval, deadline: Date? = nil) {
         guard !manualEnable.isOpen, !state.terminating else { return }; let end = deadline?.timeIntervalSince1970
         if state.isOn { dispatch(.setTimer(duration: duration, deadline: end)) } else { enableWithChecks(timerDuration: deadline == nil ? duration : nil, timerDeadline: end) }
     }
+    func enableUntilLidOpens() {
+        guard !manualEnable.isOpen, !state.terminating else { return }
+        if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { enableWithChecks(timerDuration: nil, autoOffOnLidOpen: true) }
+    }
+    func dimScreenNow() {
+        guard !manualEnable.isOpen, !state.terminating, backlight.available else { return }
+        surface?.dismiss(animated: false)
+        if state.isOn { dispatch(.requestManualDim) } else { enableWithChecks(timerDuration: nil, manualDim: true) }
+    }
+    func updateSchedule(_ sched: DailySchedule) {
+        dispatch(.setSchedule(sched, windowID: sched.activeWindowID(at: Date())))
+    }
+    func evaluateScheduleNow() {
+        guard !state.terminating, !state.uninstalled else { return }
+        dispatch(.scheduleTick(windowID: state.schedule.activeWindowID(at: Date())))
+    }
+    func installCLI() {
+        let res = CLIInstaller.install()
+        cliInstalledPath = CLIInstaller.installedPath
+        if let err = res.error { Alerts.ask(L("CLI Install Failed", "命令行工具安装失败"), err) }
+    }
+    func uninstallCLI() { CLIInstaller.uninstall(); cliInstalledPath = CLIInstaller.installedPath }
+    private func handleCLICommand(_ line: String, reply: @escaping (String) -> Void) {
+        let parts = line.split(separator: " ").map(String.init)
+        guard let cmd = parts.first?.uppercased() else { reply("ERR empty"); return }
+        switch cmd {
+        case "STATUS":
+            let phase = state.isOn ? "active" : (state.pausedForLowBattery ? "paused:battery" : (state.pausedForThermal ? "paused:thermal" : "off"))
+            let rem = state.deadline.map { max(0, Int(($0 - Date().timeIntervalSince1970).rounded(.up))) } ?? 0
+            let bat = state.battery.map { "\($0.percent)%" } ?? "none"
+            let extra = (rem > 0 ? " timer=\(StayLidCore.formatCompactBadge(TimeInterval(rem)))" : "") + (state.autoOffOnLidOpen ? " until_open=1" : "") + (cliLeaseLabels.isEmpty ? "" : " leases=\(cliLeaseLabels.count)(\(cliLeaseLabels.joined(separator: ",")))")
+            reply("OK status=\(phase) battery=\(bat)\(extra)")
+        case "ON":
+            guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
+            if parts.count >= 2 && parts[1].uppercased() == "UNTIL_OPEN" {
+                if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true)) }
+                reply("OK until_open"); return
+            }
+            if parts.count >= 2, let mins = Int(parts[1]), mins >= 1 {
+                let dur = TimeInterval(min(1440, mins) * 60)
+                if state.isOn { dispatch(.setTimer(duration: dur)) } else { dispatch(.requestEnable(safetyConsent: false, timerDuration: dur)) }
+                reply("OK timer=\(min(1440, mins))m"); return
+            }
+            if !state.isOn { dispatch(.requestEnable(safetyConsent: false, timerDuration: nil)) }
+            reply("OK on")
+        case "OFF":
+            if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) }
+            reply("OK off")
+        case "TOGGLE":
+            if state.isOn { dispatch(.requestDisable); reply("OK off") }
+            else {
+                guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
+                dispatch(.requestEnable(safetyConsent: false, timerDuration: nil)); reply("OK on")
+            }
+        case "DIM":
+            guard backlight.available else { reply("ERR backlight_unavailable"); return }
+            if state.isOn { dispatch(.requestManualDim); reply("OK dim") }
+            else {
+                guard Privileged.anyRuleAvailable else { reply("ERR missing_rule"); return }
+                dispatch(.requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true)); reply("OK dim")
+            }
+        default: reply("ERR unknown_command")
+        }
+    }
     func setLanguage(_ lang: AppLanguage) { AppLanguage.current = lang; language = lang; lastIconState = nil; lastTip = nil; refreshStatusBar() }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
-    func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
+    func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; scheduleTimer?.cancel(); scheduleTimer = nil; manualDimMonitor.stop(); cliServer.stop(); workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
 
     func refreshLoginStatusAsync() {
         guard #available(macOS 13.0, *), canUpdateLoginItem, !loginItemBusy else { return }
@@ -619,7 +1201,7 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
     }
-    private func enableWithChecks(timerDuration: TimeInterval?, timerDeadline: TimeInterval? = nil) {
+    private func enableWithChecks(timerDuration: TimeInterval?, timerDeadline: TimeInterval? = nil, autoOffOnLidOpen: Bool = false, manualDim: Bool = false) {
         manualEnable.run(canEnable: { self.canEnableManually }, prepare: { () -> (battery: Bool, thermal: Bool)? in
             if !Privileged.anyRuleAvailable {
                 self.surface?.dismiss(animated: false)
@@ -639,7 +1221,7 @@ final class AppStore: NSObject, ObservableObject {
                 : L("Low-battery protection is set to \(self.state.batteryThreshold)%. If you enable StayLid anyway, it won't auto-pause for low battery until you plug in or charge above \(self.state.batteryThreshold)%.", "低电量保护设为 \(self.state.batteryThreshold)%。如果仍然开启，这次不会因为电量低而自动暂停，直到接上电源或电量回到 \(self.state.batteryThreshold)% 以上。")
             guard Alerts.ask(title, body, buttons: [L("Enable Anyway", "仍然开启"), L("Cancel", "取消")]).0 == .alertFirstButtonReturn else { return nil }
             return (true, thermalConsent)
-        }, submit: { self.dispatch(.requestEnable(safetyConsent: $0.battery, timerDuration: timerDuration, timerDeadline: timerDeadline, thermalConsent: $0.thermal)) })
+        }, submit: { self.dispatch(.requestEnable(safetyConsent: $0.battery, timerDuration: timerDuration, timerDeadline: timerDeadline, thermalConsent: $0.thermal, autoOffOnLidOpen: autoOffOnLidOpen, manualDim: manualDim)) })
     }
     private var allNeverNotice: String { L("\n\nYour display, system, and disk sleep timers are all set to 'Never', likely left over from a legacy tool (macOS defaults: 2 min on battery, 10 min on AC).", "\n\n检测到显示器、系统和硬盘睡眠时间都是「永不」，很可能是旧版留下的。（macOS 默认：用电池 2 分钟、接电源 10 分钟关显示器。）") }
     func uninstallApp() {
@@ -661,7 +1243,8 @@ final class AppStore: NSObject, ObservableObject {
         for i in 1...10 where backlight.isDimmed && !backlight.restore(wakeDisplay: Power.lidClosed != true) { if i < 10 { Thread.sleep(forTimeInterval: 0.3) } }
         if backlight.isDimmed { Alerts.ask(L("Could Not Restore Brightness", "屏幕亮度没能自动恢复"), L("If your built-in display looks dark, press the brightness keys on your keyboard.", "如果屏幕很暗或是黑的，请按键盘上的亮度键调亮。")) }
         let finish = { [self] in
-            surface?.dismiss(animated: false); if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }; Log.removeAll()
+            surface?.dismiss(animated: false); cliServer.stop(); CLIInstaller.uninstall()
+            if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }; Log.removeAll()
             let url = Bundle.main.bundleURL
             NSWorkspace.shared.recycle([url]) { _, err in DispatchQueue.main.async { if err != nil { Alerts.ask(L("Cleanup Complete", "清理完成"), L("System settings were restored. Please drag StayLid.app to Trash manually:\n\(url.path)", "系统设置已恢复，请手动将 StayLid 拖到废纸篓：\n\(url.path)")) }; NSApp.terminate(nil) } }
         }
@@ -714,8 +1297,10 @@ final class AppStore: NSObject, ObservableObject {
         case .autoResumed(let fp, _): return fp == .thermal ? (L("StayLid Resumed", "StayLid 已恢复"), L("Overheat Pause has cleared. StayLid is active again.", "过热暂停已解除，StayLid 已重新开启。")) : (L("StayLid Auto-Resumed", "StayLid 已自动恢复"), L("Low-Battery Pause has cleared. StayLid is active again.", "低电量暂停已解除，StayLid 已重新开启。"))
         case .autoResumeFailed(let fp): return (L("StayLid Failed to Auto-Resume", "StayLid 未能自动恢复"), fp == .thermal ? L("Overheat Pause cleared, but StayLid failed to re-enable. Please enable it manually.", "过热暂停已解除，但重新开启失败，请点击菜单栏图标手动开启。") : (fp == .battery ? L("Low-Battery Pause cleared, but StayLid failed to re-enable. Please enable it manually.", "低电量暂停已解除，但重新开启失败，请点击菜单栏图标手动开启。") : L("Could not turn StayLid back on automatically. Please enable StayLid manually.", "自动恢复失败，请点击菜单栏图标重新开启。")))
         case .externallyDisabled: return (L("StayLid Disabled", "StayLid 已关闭"), L("System sleep settings were restored externally.", "检测到系统休眠设置被外部恢复为正常休眠"))
+        case .unplugReminder(let pct): return (L("StayLid Is Still Active (\(pct)%)", "StayLid 仍在运行（电量 \(pct)%）"), L("Power adapter disconnected. Turn off StayLid before putting your Mac in a bag.", "已拔掉电源。装包出门前记得关闭 StayLid，避免合盖在包内发热。"))
         } }()
         let c = UNMutableNotificationContent(); c.title = p.0; c.body = p.1
+        if case .unplugReminder = k { c.categoryIdentifier = CLIProtocol.unplugCategoryID }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)) { _ in }
     }
 }
@@ -826,7 +1411,10 @@ final class StatusPanelController {
         panel.onCommandKey = { [weak self] k in guard let s = self, s.isShown, !s.ui.recorderArmed else { return false }; switch k { case "w": s.dismiss(animated: true); return true; case "q": s.store?.quitApp(); return true; case ",": if s.ui.page != .settings { s.ui.nav(.settings, forward: true) }; return true; default: return false } }
         panel.onBareKey = { [weak self] k in
             guard let s = self, s.isShown, !s.ui.recorderArmed, s.ui.page == .home, let st = s.store, !st.state.isBusy else { return false }
-            if k == " " { st.toggleFromUser(); return true }; guard st.state.deadline == nil else { return false }
+            if k == " " { st.toggleFromUser(); return true }
+            if k == "d", st.state.isOn, st.state.lidClosed != true, st.backlight.available { st.dimScreenNow(); return true }
+            if k == "o", st.state.deadline == nil { if st.state.autoOffOnLidOpen { st.dispatch(.setAutoOffOnLidOpen(false)) } else { st.enableUntilLidOpens() }; return true }
+            guard st.state.deadline == nil else { return false }
             if let m = ["1": 30, "2": 60, "3": 120, "4": 240, "5": 480][k] { st.startTimer(duration: TimeInterval(m * 60)); s.ui.closeDrawer(); return true }
             if k == "t" { s.ui.toggleDrawer(); return true }; return false
         }
@@ -1288,7 +1876,27 @@ struct HomePage: View {
                             Meter(symbol: "thermometer", text: s.thermal == .critical ? L("Too Hot", "过热") : (s.thermal == .serious ? L("Hot", "较热") : ""), tint: s.thermal == .fair ? Pal.secondary : Pal.thermal.ink, weight: s.thermal == .critical ? .semibold : .regular, a11y: thermalTooltip(s)).help(thermalTooltip(s)).transition(.opacity)
                         }
                         Spacer(minLength: 0)
-                    }.frame(height: 18).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+                        if s.isOn && s.lidClosed != true && store.backlight.available {
+                            Button(action: { store.dimScreenNow() }) {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "moon.fill").font(.system(size: 9.5, weight: .semibold))
+                                    Text(L("Dim", "息屏")).font(.system(size: 11, weight: .medium))
+                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 7).frame(height: 20)
+                            }.buttonStyle(Press(kind: .control, radius: 10)).disabled(s.isBusy).keyHint("D", ui.showKeyHints)
+                                .help(L("Turn off the built-in display now while staying awake (D). Move mouse or press any key to wake.", "立即熄灭内建屏幕并保持运行（D）。移动鼠标或按任意键即恢复亮度。"))
+                        }
+                    }.frame(height: 20).animation(Motion.reduce ? nil : .easeInOut(duration: 0.2), value: s.thermal)
+
+                    if !store.cliLeaseLabels.isEmpty {
+                        let leaseText = store.cliLeaseLabels.count == 1
+                            ? L("CLI holding for \(store.cliLeaseLabels[0])", "命令行保持运行：\(store.cliLeaseLabels[0])")
+                            : L("CLI holding for \(store.cliLeaseLabels.count) tasks", "命令行保持运行：\(store.cliLeaseLabels.count) 个任务")
+                        HStack(spacing: 5) {
+                            Image(systemName: "terminal").font(.system(size: 10, weight: .semibold)).foregroundColor(Pal.awake.ink)
+                            Text(leaseText).font(.system(size: 11, weight: .medium)).foregroundColor(Pal.awake.ink).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }.padding(.horizontal, 8).frame(height: 22).background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Pal.awake.fill.opacity(0.12)))
+                    }
 
                     if s.isOn && backlightWarning {
                         HStack(alignment: .top, spacing: 6) { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundColor(Pal.battery.ink); Text(L("Cannot control display brightness; screen may stay on with lid closed", "无法控制屏幕亮度，合盖后屏幕可能不灭")).font(.system(size: 11)).foregroundColor(Pal.battery.ink).lineLimit(2).fixedSize(horizontal: false, vertical: true) }.accessibilityElement(children: .combine)
@@ -1324,8 +1932,25 @@ struct HomePage: View {
                 } else {
                     HStack {
                         Text(s.isOn || s.isPaused ? L("Auto-Off Timer", "定时关闭") : L("Keep Awake For", "开启时长")).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary); Spacer(minLength: 4)
-                        if s.isOn, let st = s.sessionStartedAt { Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) } }
-                    }.frame(height: 16)
+                        if s.isOn && s.autoOffOnLidOpen {
+                            Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
+                                HStack(spacing: 3) {
+                                    Text(L("Off on lid open", "开盖自动关")).font(.system(size: 10.5, weight: .semibold))
+                                    Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
+                                }.foregroundColor(Pal.awake.ink).padding(.horizontal, 6).frame(height: 18).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
+                            }.buttonStyle(PlainButtonStyle()).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）"))
+                        } else if !s.isOn && !s.isPaused {
+                            Button(action: { store.enableUntilLidOpens() }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "laptopcomputer").font(.system(size: 9.5, weight: .medium))
+                                    Text(L("Until lid opens", "开盖自动关")).font(.system(size: 10.5, weight: .medium))
+                                }.foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 18)
+                            }.buttonStyle(Press(kind: .plain, radius: 9)).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
+                                .help(L("Stay awake while closed, then turn off automatically when you open the lid (O)", "合盖期间保持运行，下次开盖时自动关闭（O）"))
+                        } else if s.isOn, let st = s.sessionStartedAt {
+                            Ticking(clock: clock) { let sec = max(0, $0.timeIntervalSince1970 - st); Text(L("On for \(StayLidCore.formatCompactBadge(sec))", "已运行 \(StayLidCore.formatCompactBadge(sec))")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary) }
+                        }
+                    }.frame(height: 18)
                     HStack(spacing: 6) {
                         ForEach(Array([(30, "30m"), (60, "1h"), (120, "2h"), (240, "4h"), (480, "8h")].enumerated()), id: \.offset) { idx, item in
                             let (mins, lbl) = item, key = "\(idx + 1)", spoken = mins < 60 ? L("\(mins) minutes", "\(mins) 分钟") : (mins == 60 ? L("1 hour", "1 小时") : L("\(mins / 60) hours", "\(mins / 60) 小时"))
@@ -1350,6 +1975,11 @@ struct HomePage: View {
                         HStack {
                             Ticking(clock: clock) { Text(drawerSummary($0)).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true) }
                             Spacer(minLength: 6)
+                            if s.isOn && !s.autoOffOnLidOpen {
+                                Button(action: { store.enableUntilLidOpens(); ui.closeDrawer() }) {
+                                    Text(L("Until Open", "开盖关")).font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 28)
+                                }.buttonStyle(Press(kind: .control)).help(L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）"))
+                            }
                             let btn = Button(action: {
                                 if ui.customMode == 0 { store.startTimer(duration: StayLidCore.clampedCustomDuration(hours: 0, minutes: ui.customMinutes)) }
                                 else { guard store.surface?.commitFieldEditing() != false else { return }; store.startTimer(duration: 0, deadline: StayLidCore.deadlineForClockTime(hour: ui.untilMinuteOfDay / 60, minute: ui.untilMinuteOfDay % 60, now: Date())) }
@@ -1359,6 +1989,14 @@ struct HomePage: View {
                         }
                     }
                 }.padding(.top, 10).padding(.horizontal, 12).transition(Motion.reduce ? .opacity : AnyTransition.opacity.combined(with: .offset(y: -4)))
+            }
+
+            if !s.isOn && !s.isPaused && !ui.drawerOpen, let last = s.lastSession {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 10)).foregroundColor(Pal.tertiary)
+                    Text(lastSessionLine(last)).font(.system(size: 10.5).monospacedDigit()).foregroundColor(Pal.tertiary).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }.padding(.top, 10).padding(.horizontal, 14)
             }
 
             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.top, 12).padding(.horizontal, 12)
@@ -1395,15 +2033,34 @@ struct HomePage: View {
         let name = s.thermal == .critical ? L("Critical", "过热") : (s.thermal == .serious ? L("Serious", "较热") : L("Fair", "偏热"))
         return s.thermalGuardEnabled ? L("Thermal pressure: \(name). StayLid pauses at Critical.", "系统温度：\(name)。达到「过热」时 StayLid 会暂停。") : L("Thermal pressure: \(name). Overheat Pause is off.", "系统温度：\(name)。过热暂停已关闭。")
     }
+    private func lastSessionLine(_ ls: LastSessionSummary) -> String {
+        let dur = StayLidCore.formatCompactBadge(max(60, ls.durationSeconds))
+        let at = Pal.clockFmt.string(from: Date(timeIntervalSince1970: ls.endedAt))
+        let why: String = { switch ls.reason {
+        case .user: return L("turned off", "手动关闭")
+        case .timer: return L("timer ended", "定时结束")
+        case .lidOpened: return L("lid opened", "开盖关闭")
+        case .batteryPaused: return L("low-battery pause", "低电量暂停")
+        case .batteryOff: return L("low-battery off", "低电量关闭")
+        case .thermalPaused: return L("overheat pause", "过热暂停")
+        case .thermalOff: return L("overheat off", "过热关闭")
+        case .scheduleEnded: return L("schedule ended", "日程结束")
+        case .cliFinished: return L("CLI task finished", "命令行任务结束")
+        case .external: return L("changed externally", "外部恢复休眠")
+        } }()
+        return L("Last \(dur), \(why) at \(at)", "上次 \(dur)，\(at) \(why)")
+    }
 }
 
 struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
-    @State private var shortcutError: String? = nil; @State private var copiedURL = false
+    @State private var shortcutError: String? = nil; @State private var copiedURL = false; @State private var copiedCLI = false
+    private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
+        let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
         VStack(alignment: .leading, spacing: 14) {
             PageHeader(title: L("Settings", "设置"), showHints: ui.showKeyHints) { ui.nav(.home, forward: false) }
             Card(title: L("Safety & Power", "安全与电源")) {
@@ -1417,8 +2074,43 @@ struct SettingsPage: View {
                 Segmented(items: presets, selection: presets.contains(where: { $0.0 == th }) ? th : nil, height: 26) { store.dispatch(.setBatteryThreshold($0)) }.padding(.leading, 10).padding(.trailing, 12).padding(.bottom, 10)
                 Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
                 Toggle(L("Overheat Pause", "过热暂停"), isOn: Binding(get: { s.thermalGuardEnabled }, set: { store.dispatch(.setThermalGuard($0)) }))
-                    .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal, subtitle: L("Pauses when critically hot", "温度过高时自动暂停"), divider: false))
+                    .toggleStyle(RowSwitch(symbol: "thermometer", title: L("Overheat Pause", "过热暂停"), tone: Pal.thermal, subtitle: L("Pauses when critically hot", "温度过高时自动暂停")))
                     .help(L("Pauses StayLid at Critical thermal pressure and resumes automatically once it drops to Fair or lower.", "系统温度达到「过热」时暂停 StayLid，降到「偏热」或更低后自动恢复。"))
+                Toggle(L("Unplug Reminder", "拔电防忘提醒"), isOn: Binding(get: { s.unplugReminderEnabled }, set: { store.dispatch(.setUnplugReminder($0)) }))
+                    .toggleStyle(RowSwitch(symbol: "bell.badge", title: L("Unplug Reminder", "拔电防忘提醒"), subtitle: L("Alerts when unplugged while active", "运行中拔掉电源时提醒关闭")))
+                    .help(L("Sends a notification with a one-click Turn Off action if you unplug power while StayLid is active (not needed in AC Only mode).", "StayLid 运行期间拔掉电源线时，发送带「关闭 StayLid」快捷按钮的通知，避免装包忘关。"))
+                Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
+                    .toggleStyle(RowSwitch(symbol: "lock.fill", title: L("Lock on Lid Close", "合盖立即锁屏"), subtitle: L("Locks immediately when closing lid", "合上盖子即刻锁屏保护隐私"), divider: false))
+                    .help(L("Immediately locks your Mac when you close the lid while StayLid is active. Background tasks keep running.", "开启 StayLid 期间合上盖子立刻锁屏，后台任务不受影响。"))
+            }.padding(.horizontal, 12)
+
+            Card(title: L("Daily Schedule", "每日定时日程")) {
+                Toggle(L("Auto-Enable Schedule", "按日程自动开启"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.morphAnim) { store.updateSchedule(next) } }))
+                    .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Auto-Enable Schedule", "按日程自动开启"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Turn on and off on a daily window", "按固定时间段自动开启与关闭"), divider: s.schedule.enabled))
+                if s.schedule.enabled {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text(L("Start", "开始")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                            Stepper3(dec: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                     inc: { var n = s.schedule; n.startMinute = StayLidCore.stepClockMinute(n.startMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                     canDec: true, canInc: true, big: false, decA11y: L("Earlier start", "提前开始"), incA11y: L("Later start", "推后开始"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
+                                Text(fmtMinute(s.schedule.startMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
+                            }
+                            Spacer(minLength: 4)
+                            Text(L("End", "结束")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                            Stepper3(dec: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: false, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                     inc: { var n = s.schedule; n.endMinute = StayLidCore.stepClockMinute(n.endMinute, up: true, fine: NSEvent.modifierFlags.contains(.option)); store.updateSchedule(n) },
+                                     canDec: true, canInc: true, big: false, decA11y: L("Earlier end", "提前结束"), incA11y: L("Later end", "推后结束"), help: L("⌥-click: 1 min", "按住 ⌥ 点按：1 分钟")) {
+                                Text(fmtMinute(s.schedule.endMinute)).font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Pal.primary).frame(width: 40)
+                            }
+                        }.padding(.top, 8).padding(.horizontal, 12)
+                        Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
+                            var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
+                        }.padding(.horizontal, 12)
+                        Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
+                            .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: false))
+                    }.transition(.opacity)
+                }
             }.padding(.horizontal, 12)
 
             Card(title: L("General", "通用")) {
@@ -1436,9 +2128,28 @@ struct SettingsPage: View {
                     }
                 }
                 VStack(spacing: 0) {
+                    Row(symbol: "terminal", tone: Pal.awake, on: store.cliInstalledPath != nil, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Run staylid run -- <cmd> in Terminal", "在终端运行 staylid run -- <命令>"), divider: store.cliInstalledPath == nil) {
+                        Button(action: { withAnimation(Motion.morphAnim) { if store.cliInstalledPath != nil { store.uninstallCLI() } else { store.installCLI() } } }) {
+                            Text(store.cliInstalledPath != nil ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                        }.buttonStyle(Press(kind: .chip, radius: 11))
+                    }
+                    if store.cliInstalledPath != nil {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 6) {
+                                Text("staylid run -- make build").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
+                                Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
+                                    Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
+                                }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedCLI ? L("Copied", "已复制") : L("Copy CLI Example", "复制命令示例"))
+                                Spacer()
+                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 10)
+                            Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                        }.transition(.opacity)
+                    }
+                }
+                VStack(spacing: 0) {
                     Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
                         .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), divider: !store.urlAutomationEnabled))
-                        .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer）控制 StayLid；安全提示仍会出现。默认关闭。"))
+                        .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
                     if store.urlAutomationEnabled {
                         VStack(spacing: 0) {
                             HStack(spacing: 6) {
@@ -1473,7 +2184,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
@@ -1501,7 +2212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == CrashWatchdog.flag { CrashWatchdog.runChild() }
-        WatchdogController.enabled = true
+        if CLIProtocol.shouldRunAsCLI() { CLIClient.main() }
+        WatchdogController.enabled = true; AppStore.cliServerEnabled = true
         let app = NSApplication.shared; let d = AppDelegate(); app.delegate = d; app.setActivationPolicy(.accessory); app.run()
     }
     var store: AppStore?; var panel: StatusPanelController?; private var signals: [DispatchSourceSignal] = [], pendingURLs: [URL] = []
@@ -1511,7 +2223,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ n: Notification) {
         Log.write("=== Launch StayLid v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") / macOS \(ProcessInfo.processInfo.operatingSystemVersionString) ===")
         guard checkLocation(), replaceOtherInstances() else { NSApp.terminate(nil); return }
-        UNUserNotificationCenter.current().delegate = self; UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+        let nc = UNUserNotificationCenter.current()
+        nc.delegate = self; nc.requestAuthorization(options: [.alert]) { _, _ in }
+        let turnOffAct = UNNotificationAction(identifier: CLIProtocol.actionTurnOffID, title: L("Turn Off StayLid", "关闭 StayLid"), options: [])
+        let keepAct = UNNotificationAction(identifier: CLIProtocol.actionKeepAwakeID, title: L("Keep Awake", "继续保持"), options: [])
+        nc.setNotificationCategories([UNNotificationCategory(identifier: CLIProtocol.unplugCategoryID, actions: [turnOffAct, keepAct], intentIdentifiers: [], options: [])])
         let s = AppStore(); let p = StatusPanelController(store: s); s.surface = p; store = s; panel = p
         Alerts.dismissSurface = { [weak p] in p?.dismiss(animated: false) }
         DispatchQueue.main.async { [weak self] in p.prewarm(); let queued = self?.pendingURLs ?? []; self?.pendingURLs = []; queued.forEach { s.handleURL($0) } }
@@ -1541,5 +2257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return true
     }
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner]) }
+    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler h: @escaping () -> Void) {
+        if response.actionIdentifier == CLIProtocol.actionTurnOffID { DispatchQueue.main.async { [weak self] in self?.store?.disableFromNotification() } }
+        h()
+    }
     func applicationWillTerminate(_ n: Notification) { store?.cleanupForExit(interactive: store?.state.userQuit ?? false) }
 }

@@ -55,6 +55,8 @@ struct Harness {
             if failNextRestore > 0 { failNextRestore -= 1; log.append("restore FAIL wake=\(wake)"); _ = send(.backlightRestoreResult(ok: false)) }
             else { backlightPanel = 0.8; log.append("restore wake=\(wake)"); _ = send(.backlightRestoreResult(ok: true)) }
         case .reassertBacklightSoon: log.append("reassert")
+        case .lockScreen: log.append("lockScreen")
+        case .dropCliLeases: log.append("dropCliLeases")
         case .notify(let n): log.append("notify:\(n)")
         case .alert(let a): log.append("alert:\(a)")
         case .schedulePowerOffGrace(let tok): log.append("powerOffGrace:\(tok)")
@@ -561,6 +563,189 @@ func runRegressionScenarios() {
             }
             check("S84 8h background timer with badge wakes <=545 times without skipping badge", !missedBadge && wakes <= 545 && wakes >= 530)
         }
+
+        // S85: Screen blackout while lid open (manualDim) + fail-safe wake on input, lid close handoff, dim failure, and disable
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 85), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            h.send(.requestManualDim)
+            let dimmedOpen = h.s.manualDimActive && h.s.backlightDimmed && h.backlightPanel == 0
+            h.send(.lidTick(lidClosed: false, clamshellCausesSleep: true))
+            let stayedDimmedOnTick = h.s.manualDimActive && h.s.backlightDimmed
+            h.send(.userInputWhileManualDim)
+            let wokeOnInput = !h.s.manualDimActive && !h.s.backlightDimmed && h.backlightPanel > 0.5
+            // Hand-off to clamshell on lid close, then restore on lid open
+            h.send(.requestManualDim)
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let handedOff = !h.s.manualDimActive && h.s.backlightDimmed
+            h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
+            let restoredOnOpen = !h.s.backlightDimmed && h.backlightPanel > 0.5
+            // Failed manual dim clears manualDimActive immediately
+            h.failNextDim = 1
+            h.send(.requestManualDim)
+            let clearedOnFail = !h.s.manualDimActive && !h.s.backlightDimmed
+            check("S85 screen blackout while lid open wakes on input, hands off on lid close, and fails safe",
+                  dimmedOpen && stayedDimmedOnTick && wokeOnInput && handedOff && restoredOnOpen && clearedOnFail)
+        }
+
+        // S86: Unplug reminder fires only on AC->Battery while active and not pausing for low battery / AC-Only
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 84), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            h.log = []
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 83), ruleAvailable: true))
+            let firedOnUnplug = h.log.contains("notify:unplugReminder(percent: 83)")
+            // Subsequent battery tick does NOT re-fire
+            h.log = []
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 82), ruleAvailable: true))
+            let noRepeat = !h.log.contains(where: { $0.contains("unplugReminder") })
+            // Replug then unplug at 15% (triggers low-battery pause -> must NOT fire unplugReminder)
+            h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 15), ruleAvailable: true))
+            h.log = []
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 15), ruleAvailable: true))
+            let suppressedOnLowBat = !h.log.contains(where: { $0.contains("unplugReminder") }) && h.s.pausedForLowBattery
+            // Disabled setting never fires
+            h.send(.batteryChanged(BatteryReading(onBattery: false, percent: 80), ruleAvailable: true))
+            h.send(.setUnplugReminder(false))
+            h.log = []
+            h.send(.batteryChanged(BatteryReading(onBattery: true, percent: 79), ruleAvailable: true))
+            let respectsToggle = !h.log.contains(where: { $0.contains("unplugReminder") })
+            check("S86 unplug reminder fires only on AC->battery edge when active & unpaused",
+                  firedOnUnplug && noRepeat && suppressedOnLowBat && respectsToggle)
+        }
+
+        // S87: Lock on lid close emits .lockScreen only on open->closed edge while active & enabled
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            h.log = []
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let offByDefault = !h.log.contains("lockScreen")
+            h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
+            h.send(.setLockOnLidClose(true))
+            h.log = []
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let lockedOnClose = h.log.filter { $0 == "lockScreen" }.count == 1
+            h.log = []
+            h.send(.lidTick(lidClosed: true, clamshellCausesSleep: true))
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let noRepeatOnTick = !h.log.contains("lockScreen")
+            check("S87 lock on lid close triggers once on open->closed edge only when enabled",
+                  offByDefault && lockedOnClose && noRepeatOnTick)
+        }
+
+        // S88: Until Lid Opens one-shot mode arms while open, waits for close->open, disables cleanly, never resurrects on reboot
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true))
+            let armedOpen = h.s.isOn && h.s.autoOffOnLidOpen && !h.s.lidClosedSeenWhileArmed && !h.s.shouldRestoreOnLaunch
+            // Lid tick while still open must NOT turn off prematurely
+            h.send(.lidTick(lidClosed: false, clamshellCausesSleep: true))
+            let stillOnBeforeClose = h.s.isOn && h.s.autoOffOnLidOpen
+            // Close lid -> latches armed; open lid -> turns off cleanly & records .lidOpened
+            h.send(.lidChanged(closed: true, clamshellCausesSleep: true))
+            let latched = h.s.isOn && h.s.lidClosedSeenWhileArmed
+            h.advance(10)
+            h.send(.lidChanged(closed: false, clamshellCausesSleep: true))
+            let disabledOnOpen = !h.s.isOn && !h.s.autoOffOnLidOpen && !h.s.backlightDimmed && h.s.lastSession?.reason == .lidOpened
+            check("S88 until-lid-opens waits for close->open transition and disables cleanly",
+                  armedOpen && stillOnBeforeClose && latched && disabledOnOpen)
+        }
+
+        // S89: Daily Schedule window evaluation (same-day + overnight wrap), suppression on manual Off, and window-end auto-off
+        do {
+            var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+            // 2026-12-07 is Monday (weekday = 2 -> bit 1)
+            let mon10 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 0))!
+            let mon2330 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 23, minute: 30))!
+            let tue0200 = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 2, minute: 0))!
+            let sun10 = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 10, minute: 0))!
+            let daySched = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskWeekdays, acOnly: true)
+            let nightSched = DailySchedule(enabled: true, startMinute: 23 * 60, endMinute: 7 * 60, weekdayMask: DailySchedule.maskWeekdays, acOnly: false)
+            let widMon = daySched.activeWindowID(at: mon10, calendar: cal)
+            let widSun = daySched.activeWindowID(at: sun10, calendar: cal)
+            let widNight1 = nightSched.activeWindowID(at: mon2330, calendar: cal)
+            let widNight2 = nightSched.activeWindowID(at: tue0200, calendar: cal)
+            let overnightSameID = widNight1 != nil && widNight1 == widNight2
+
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h.send(.setSchedule(daySched, windowID: widMon))
+            let autoOn = h.s.isOn && h.s.scheduleHeldWindowID == widMon
+            // Manual disable inside window suppresses schedule for rest of same window
+            h.send(.requestDisable)
+            let stayedOff = !h.s.isOn && h.s.suppressedScheduleWindowID == widMon
+            h.send(.scheduleTick(windowID: widMon))
+            let stillSuppressed = !h.s.isOn
+            // Window ends -> suppression clears; next window starts -> auto-enables again; then window ends -> auto-disables
+            h.send(.scheduleTick(windowID: nil))
+            let nextWid = (widMon ?? 0) + 1440
+            h.send(.scheduleTick(windowID: nextWid))
+            let reEnabledNextDay = h.s.isOn && h.s.scheduleHeldWindowID == nextWid
+            h.advance(60)
+            h.send(.scheduleTick(windowID: nil))
+            let autoOffAtEnd = !h.s.isOn && h.s.lastSession?.reason == .scheduleEnded
+            check("S89 daily schedule handles same-day/overnight windows, manual-off suppression, and window-end auto-off",
+                  widMon != nil && widSun == nil && overnightSameID && autoOn && stayedOff && stillSuppressed && reEnabledNextDay && autoOffAtEnd)
+        }
+
+        // S90: CLI reference-counted leases compose with manual user hold and drop cleanly on manual Off
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            let cliEnabled = h.s.isOn && h.s.cliLeaseCount == 1 && !h.s.userHeld && !h.s.shouldRestoreOnLaunch
+            h.send(.cliLeaseChanged(count: 2, ruleAvailable: true))
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            let staysOnWhileOneLeft = h.s.isOn && h.s.cliLeaseCount == 1
+            h.advance(30)
+            h.send(.cliLeaseChanged(count: 0, ruleAvailable: true))
+            let turnsOffOnZero = !h.s.isOn && h.s.cliLeaseCount == 0 && h.s.lastSession?.reason == .cliFinished
+            // Manual user enable + CLI lease -> CLI exit does NOT turn off manual hold
+            h.send(.requestEnable(safetyConsent: false, timerDuration: nil))
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            h.send(.cliLeaseChanged(count: 0, ruleAvailable: true))
+            let preservesUserHold = h.s.isOn && h.s.userHeld
+            // User manual Off while CLI lease active -> user wins & emits dropCliLeases
+            h.send(.cliLeaseChanged(count: 1, ruleAvailable: true))
+            h.log = []
+            h.send(.requestDisable)
+            let userWins = !h.s.isOn && h.s.cliLeaseCount == 0 && h.log.contains("dropCliLeases")
+            check("S90 CLI leases auto-enable/disable cleanly, respect manual hold, and yield to manual Off",
+                  cliEnabled && staysOnWhileOneLeft && turnsOffOnZero && preservesUserHold && userWins)
+        }
+
+        // S91: Last session summary records end reasons and clears on uninstall
+        do {
+            var h = Harness()
+            h.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 90), ruleAvailable: true))
+            h.send(.requestEnable(safetyConsent: false, timerDuration: 60))
+            h.advance(65)
+            let timerRec = h.s.lastSession?.reason == .timer && (h.s.lastSession?.durationSeconds ?? 0) >= 60
+            h.send(.uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true))
+            let clearedOnUninstall = h.s.lastSession == nil && h.s.uninstalled
+            check("S91 last session summary records duration/reason and clears on uninstall", timerRec && clearedOnUninstall)
+        }
+
+        // S92: CLI duration parser, lease label sanitizer, and v1.2 URL commands (dim & until-open)
+        check("S92 parseDurationMinutes, sanitizeLeaseLabel, and v1.2 URLCommand.parse",
+              StayLidCore.parseDurationMinutes("30m") == 30
+              && StayLidCore.parseDurationMinutes("2h") == 120
+              && StayLidCore.parseDurationMinutes("1h30m") == 90
+              && StayLidCore.parseDurationMinutes("45") == 45
+              && StayLidCore.parseDurationMinutes("99h") == 1440
+              && StayLidCore.parseDurationMinutes("0m") == nil
+              && StayLidCore.parseDurationMinutes("abc") == nil
+              && StayLidCore.sanitizeLeaseLabel("  xcode\nbuild\t") == "xcodebuild"
+              && StayLidCore.sanitizeLeaseLabel("") == "task"
+              && URLCommand.parse(URL(string: "staylid://dim")!) == .dim
+              && URLCommand.parse(URL(string: "staylid://until-open")!) == .untilOpen
+              && URLCommand.parse(URL(string: "staylid://dim?minutes=10")!) == nil
+              && URLCommand.parse(URL(string: "staylid://off?minutes=10")!) == nil)
     }
 }
 
@@ -577,6 +762,9 @@ struct EffectMask: StayLidEffectSink {
     static let restoreWakeFalse: UInt32 = 1 << 5
     static let acquireAssertion: UInt32 = 1 << 6
     static let releaseAssertion: UInt32 = 1 << 7
+    static let lockScreen: UInt32       = 1 << 8
+    static let dropCliLeases: UInt32    = 1 << 9
+    static let unplugNotify: UInt32     = 1 << 10
 
     @inline(__always) mutating func emit(_ e: StayLidEffect) {
         switch e {
@@ -590,6 +778,9 @@ struct EffectMask: StayLidEffectSink {
         case .restoreBacklight(false): bits |= Self.restoreWakeFalse
         case .acquireIdleAssertion: bits |= Self.acquireAssertion
         case .releaseIdleAssertion: bits |= Self.releaseAssertion
+        case .lockScreen: bits |= Self.lockScreen
+        case .dropCliLeases: bits |= Self.dropCliLeases
+        case .notify(.unplugReminder): bits |= Self.unplugNotify
         default: break
         }
     }
@@ -607,11 +798,14 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if let due = before.pendingDimAt, now < due, fx.has(EffectMask.dimBacklight) {
         switch event { case .lidDebounceFired, .lidTick: return 3; default: break }
     }
-    if after.clamshellCausesSleep == false && (fx.has(EffectMask.dimBacklight) || fx.has(EffectMask.sleepNow)) { return 4 }
+    if after.clamshellCausesSleep == false && ((fx.has(EffectMask.dimBacklight) && !after.manualDimActive) || fx.has(EffectMask.sleepNow)) { return 4 }
     if case .exitCleanup(true, _) = event, !before.uninstalled, (after.shouldRestoreOnLaunch || after.pauseReason != nil || after.deadline != nil) { return 5 }
     if fx.has(EffectMask.setSleepOn) {
         switch event {
         case .requestEnable, .setTimer: break
+        case .cliLeaseChanged, .setSchedule, .scheduleTick:
+            if before.timerExpired(at: now) && after.deadline != nil { return 6 }
+            if after.thermalGuardEnabled && after.thermal == .critical { return 24 }
         default:
             if before.timerExpired(at: now) { return 6 }
             if after.thermalGuardEnabled {
@@ -647,14 +841,31 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if case .exitCleanup(false, _) = event, !before.terminating, !before.uninstalled,
        case .disabling(let reason, _)? = before.op, (reason == .user || reason == .timer),
        (after.shouldRestoreOnLaunch || after.pauseReason != nil) { return 20 }
-    if case .requestEnable(_, let d?, nil, _) = event, d <= 0, !before.isBusy, fx.has(EffectMask.setSleepOn) { return 21 }
+    if case .requestEnable(_, let d?, nil, _, _, _) = event, d <= 0, !before.isBusy, fx.has(EffectMask.setSleepOn) { return 21 }
     if case .backlightDimResult(true) = event, before.terminating, !before.uninstalled,
        !(fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse)) { return 22 }
     if !after.uninstalled {
-        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && after.shouldRestoreOnLaunch) { return 25 }
+        let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened }; return false }()
+        let expectRestore = !(after.autoOffOnLidOpen || isTransientDisabling || (!after.userHeld && after.scheduleHeldWindowID == nil && after.cliLeaseCount > 0))
+        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && (!expectRestore || after.shouldRestoreOnLaunch)) { return 25 }
         if after.isOn && after.thermalGuardEnabled && after.thermal != .critical && !after.thermalArmed { return 26 }
         if after.isOn && after.batteryThreshold > 0 && after.battery.map({ !$0.onBattery }) == true && !after.batteryArmed { return 27 }
         if !after.isOn && !after.isBusy && !after.terminating && after.pauseReason == nil && !after.shouldRestoreOnLaunch && after.deadline != nil { return 28 }
+        // I29: manualDimActive never stays true when off, terminating, or lid closed
+        if after.manualDimActive && (!after.isOn || after.terminating || after.lidClosed == true) { return 29 }
+        // I31: lockScreen only on open->closed lidChanged while active & lockOnLidClose
+        if fx.has(EffectMask.lockScreen) {
+            if case .lidChanged(true, _) = event, before.lidClosed != true, before.lockOnLidClose, before.isOn, !before.terminating {} else { return 31 }
+        }
+        // I32: unplugReminder only on AC->battery edge while active, unpaused, non-AC-Only
+        if fx.has(EffectMask.unplugNotify) {
+            if case .batteryChanged(let b?, _) = event, before.unplugReminderEnabled, before.isOn, !before.isAcOnly, before.battery?.onBattery == false, b.onBattery, !after.isBusy, after.isOn {} else { return 32 }
+        }
+        // I33: no dangling CLI leases when completely off, idle, not retrying restore, and unpaused
+        if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.cliLeaseCount > 0 { return 33 }
+    } else {
+        // I30: uninstalled clears all v1.2 state
+        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil { return 30 }
     }
     return 0
 }
@@ -714,11 +925,11 @@ func runPropertyTests(traceCount: Int = 25_000) {
             var before = s
             now += [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
             let ev: StayLidEvent
-            switch rng.int(29) {
+            switch rng.int(35) {
             case 0:
                 let durOpt: TimeInterval? = [nil, -10.0, 0.0, 60.0][rng.int(4)]
                 let dlOpt: TimeInterval? = rng.int(4) == 0 ? now + [-5.0, 60.0][rng.int(2)] : nil
-                ev = .requestEnable(safetyConsent: rng.bool(), timerDuration: durOpt, timerDeadline: dlOpt, thermalConsent: rng.bool())
+                ev = .requestEnable(safetyConsent: rng.bool(), timerDuration: durOpt, timerDeadline: dlOpt, thermalConsent: rng.bool(), autoOffOnLidOpen: rng.int(4) == 0, manualDim: rng.int(4) == 0)
             case 1: ev = .requestDisable
             case 2: ev = .cancelSafetyPause
             case 3:
@@ -752,6 +963,12 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 25: ev = .exitCleanup(interactive: false, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
             case 26: ev = .exitCleanup(interactive: true, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
             case 27: ev = .uninstallCommit(sleepConfirmedEnabled: rng.bool(), ruleRemoved: rng.bool())
+            case 28: ev = .requestManualDim
+            case 29: ev = .userInputWhileManualDim
+            case 30: ev = .setAutoOffOnLidOpen(rng.bool())
+            case 31: ev = .setLockOnLidClose(rng.bool())
+            case 32: ev = .setUnplugReminder(rng.bool())
+            case 33: ev = .cliLeaseChanged(count: [0, 1, 2][rng.int(3)], ruleAvailable: rng.int(5) != 0)
             default:
                 if s.uninstalled { ev = .timerTick; break } // uninstalled app never relaunches
                 var persisted = StayLidState()
@@ -801,6 +1018,18 @@ func runPropertyTests(traceCount: Int = 25_000) {
             }
         }
         helperChecks += 5
+        let sMin = rng.int(1440), eMin = rng.int(1440), mask = rng.int(128)
+        let sched = DailySchedule(enabled: true, startMinute: sMin, endMinute: eMin, weekdayMask: mask, acOnly: rng.bool())
+        let wid = sched.activeWindowID(at: nowD, calendar: cal)
+        if !sched.isValid && wid != nil { propertyFailure = "DailySchedule invalid returned non-nil wid"; return }
+        if sched.isValid {
+            guard let nd = sched.nextBoundaryDelay(at: nowD, calendar: cal), nd >= 0.5 && nd <= 86401 else {
+                propertyFailure = "DailySchedule nextBoundaryDelay out of bounds"; return
+            }
+        }
+        let lbl = StayLidCore.sanitizeLeaseLabel("test_\(m)_\n\t")
+        guard !lbl.isEmpty && lbl.count <= 32 else { propertyFailure = "sanitizeLeaseLabel invalid"; return }
+        helperChecks += 2
     }
 }
 
@@ -1376,10 +1605,10 @@ let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.1.1 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S84): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print("=== StayLid v1.2.0 Verification Report ===")
+print(String(format: "1. Regression Scenarios (S1–S92): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B22, I1–I28): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B22, I1–I33): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
