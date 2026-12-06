@@ -897,11 +897,18 @@ func runRegressionScenarios() {
             h3.send(.launch(sleepDisabled: false, backlightDimmed: false, lidClosed: false, clamshellCausesSleep: true, battery: BatteryReading(onBattery: false, percent: 85), ruleAvailable: true))
             h3.send(.setSchedule(acSched, windowID: 1))
             h3.log = []
-            h3.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 84), lidClosed: false, ruleAvailable: true))
+            h3.send(.wake(sleepDisabled: true, battery: BatteryReading(onBattery: true, percent: 84), lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(1)))
             let noReminderOnWakeAcSchedOff = !h3.s.isOn && !h3.log.contains(where: { $0.contains("unplugReminder") })
 
-            check("S98 unplug reminder yields to AC-only schedule disable (battery & wake) and catches unplug during sleep",
-                  noReminderOnAcSchedOff && firesOnWakeUnplug && noReminderOnWakeAcSchedOff)
+            // Waking on AC after an AC-only schedule window has already ended must NOT enable StayLid
+            var s4 = StayLidState()
+            s4.battery = BatteryReading(onBattery: true, percent: 80)
+            _ = StayLidCore.reduce(&s4, event: .setSchedule(acSched, windowID: 1), now: 100)
+            let fx4 = StayLidCore.reduce(&s4, event: .wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 90), lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil)), now: 200)
+            let noEnableAfterWindowEnded = !fx4.contains(.setSleepDisabled(true)) && !s4.isOn && !s4.isBusy && s4.currentScheduleWindowID == nil
+
+            check("S98 unplug reminder yields to AC-only schedule disable (battery & wake), catches sleep unplug, and wake respects ended window",
+                  noReminderOnAcSchedOff && firesOnWakeUnplug && noReminderOnWakeAcSchedOff && noEnableAfterWindowEnded)
         }
 
         // S99: Failed scheduled enable and external pmset 0 suppress schedule fight; claimManualHold claims CLI session
@@ -1078,7 +1085,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         if fx.has(EffectMask.unplugNotify) {
             var ok = false
             if case .batteryChanged(let b?, _) = event, b.onBattery { ok = true }
-            if case .wake(_, let b?, _, _, _) = event, b.onBattery { ok = true }
+            if case .wake(_, let b?, _, _, _, _) = event, b.onBattery { ok = true }
             if ok && before.unplugReminderEnabled && before.isOn && !before.isAcOnly && before.battery?.onBattery == false && !after.isBusy && after.isOn {} else { return 32 }
         }
         // I33: no dangling CLI leases when completely off, idle, not retrying restore, and unpaused

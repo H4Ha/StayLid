@@ -348,7 +348,7 @@ enum StayLidEvent: Equatable {
     case backlightDimResult(ok: Bool), backlightRestoreResult(ok: Bool), assertionResult(held: Bool)
     case batteryChanged(BatteryReading?, ruleAvailable: Bool), systemSync(sleepDisabled: Bool?, ruleAvailable: Bool)
     case timerTick, restoreRetryFired(ruleAvailable: Bool), enableCompleted(ok: Bool), disableCompleted(ok: Bool, sleepConfirmedEnabled: Bool)
-    case wake(sleepDisabled: Bool?, battery: BatteryReading?, thermal: ThermalLevel = .nominal, lidClosed: Bool?, ruleAvailable: Bool), displayWake(lidClosed: Bool?)
+    case wake(sleepDisabled: Bool?, battery: BatteryReading?, thermal: ThermalLevel = .nominal, lidClosed: Bool?, ruleAvailable: Bool, scheduleWindowID: Int?? = nil), displayWake(lidClosed: Bool?)
     case powerOffRequested(beforeCleanupSleepDisabled: Bool?), powerOffGraceElapsed(token: Int, sleepDisabled: Bool?, ruleAvailable: Bool)
     case exitCleanup(interactive: Bool, beforeCleanupSleepDisabled: Bool?), uninstallCommit(sleepConfirmedEnabled: Bool, ruleRemoved: Bool)
 }
@@ -714,7 +714,7 @@ enum StayLidCore {
                     sink.emit(.alert(.disableFailed))
                 }
             }
-        case .wake(let on, let bat, let therm, let lid, let rule):
+        case .wake(let on, let bat, let therm, let lid, let rule, let scheduleWindowID):
             let wasOnAC = (s.battery?.onBattery == false)
             let nowOnBattery = (bat?.onBattery == true)
             let unplugEdge = s.unplugReminderEnabled && s.isOn && !s.isBusy && !s.terminating && !s.isAcOnly && wasOnAC && nowOnBattery
@@ -726,7 +726,7 @@ enum StayLidCore {
             reduceInto(&s, event: .systemSync(sleepDisabled: on, ruleAvailable: rule), now: now, sink: &sink)
             if adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
             if !synced { s.checkSafety(immediateBattery: false, now: now, sink: &sink) }
-            if s.schedule.isValid { s.evaluateSchedule(windowID: s.currentScheduleWindowID, now: now, sink: &sink) }
+            if s.schedule.isValid { s.evaluateSchedule(windowID: scheduleWindowID ?? s.currentScheduleWindowID, now: now, sink: &sink) }
             if unplugEdge, !s.isBusy, s.isOn, let pct = bat?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .displayWake(let lid):
             s.lidClosed = lid; s.manualDimActive = false

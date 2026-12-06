@@ -1160,7 +1160,11 @@ final class AppStore: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.refreshLoginStatusAsync() }
         let ws = NSWorkspace.shared.notificationCenter, nc = NotificationCenter.default
         observers = [
-            ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: Power.battery(), thermal: Power.thermalLevel, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable)); s.evaluateScheduleNow() },
+            ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let s = self else { return }
+                s.scheduleTimer?.cancel(); s.scheduleTimer = nil
+                s.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: Power.battery(), thermal: Power.thermalLevel, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable, scheduleWindowID: .some(s.state.schedule.activeWindowID(at: Date()))))
+            },
             ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             ws.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.workQueue.sync {}; self?.dispatch(.powerOffRequested(beforeCleanupSleepDisabled: Power.sleepDisabledReading)) },
             nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
@@ -1218,7 +1222,7 @@ final class AppStore: NSObject, ObservableObject {
             switch event {
             case .enableCompleted, .disableCompleted, .setBatteryThreshold, .setThermalGuard, .restoreRetryFired, .powerOffGraceElapsed, .exitCleanup, .powerOffRequested, .uninstallCommit:
                 next.battery = Power.battery(); next.thermal = Power.thermalLevel; next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep; next.ruleAvailable = Privileged.anyRuleAvailable
-            case .cliLeaseChanged:
+            case .cliLeaseChanged(let count, _) where count > 0 && !next.isOn && !next.isBusy:
                 next.battery = Power.battery(); next.thermal = Power.thermalLevel
             case .lidDebounceFired, .wake, .displayWake: next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep
             case .thermalChanged: next.battery = Power.battery()
