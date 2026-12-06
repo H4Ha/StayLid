@@ -209,7 +209,7 @@ staylid version
 | **点击菜单栏主线程耗时** | **`~3–5 ms`** | 启动时预热常驻单例 `StatusPanel`，鼠标按下即展开；`SMAppService.mainApp.status` 在后台串行队列异步查询并缓存 |
 | **合盖与休眠状态读取** | **`~0.005 ms`** | 进程内直读 IOKit（`IOPMrootDomain` 的 `SleepDisabled` 与 `AppleClamshellState`），替代拉起 `pmset -g` 子进程（约 `82 ms`，仅作后台线程兜底）；每次运行 `./scripts/test.sh` 均复测（校验要求 >100×） |
 | **免密规则存在检查** | **`~30 ns`**（命中缓存） | 通过内核 `EVFILT_VNODE` 监听 `/etc/sudoers.d` 变动并失效内存缓存，比每次读盘 `stat`/`open` **快 1,000× 以上** |
-| **纯函数状态机与热路径** | **`16.2 ns/步`**，**`200 B`** 状态体 | 紧凑位压缩状态体（`200 B`）、公历非夏令时 O(1) 日程边界缓存（`~134–153 ns`，提速最高 `1,284×`）、栈缓冲零分配 `formatRemaining`（`~18 ns`，`93×`）与快速 UTF-8 URL 解析 |
+| **纯函数状态机与热路径** | **`16–20 ns/步`**，**`200 B`** 状态体 | 紧凑位压缩状态体（`200 B`）、公历非夏令时 O(1) 日程边界缓存（`~111–125 ns`，最高提速 `1,580×`）、栈缓冲零分配 `formatRemaining`（`~15 ns`，超 `100×`）与快速 UTF-8 URL 解析（`~105 ns`，`6.5×`） |
 | **图标与矢量渲染** | 首次加载后 **`~0 ms`** | `AppIcon.icns`、18 pt 菜单栏猫头鹰与 24 pt 主控猫头鹰静态常驻内存缓存，渲染阶段零重复解码 |
 | **后台自适应定时唤醒** | **8 小时 `1–540` 次定时唤醒** | 面板关闭时停止每秒唤醒：开启菜单栏倒计时角标时，仅在显示分钟数变化时唤醒一次，最后 60 秒恢复 1 Hz（8 小时约 540 次而非 28,800 次；由回归检查 S84 校验）；关闭角标时仅在到期时唤醒一次。每日定时日程同样只在窗口边界唤醒。独立的 15 秒状态同步（8 小时约 1,920 次）保持不变 |
 | **真机资源占用** | **`~34 MB`，`0.0%` CPU** | Apple M1 `top` 实测（面板关闭）：主进程物理内存约 `34 MB`（RSS 随系统内存压力约 `9–18 MB`；实测于 v1.1.0）、`0.0%` CPU、`0.0` 能耗影响、每 15 秒约 `1` 次空闲唤醒；仅开启时拉起的 `--watchdog` 子进程约 `1.7 MB` 物理内存、`0.0%` CPU、`0` 次空闲唤醒 |
@@ -229,8 +229,7 @@ staylid version
 - **写入前强制语法校验**：先写临时文件并通过 `visudo -cf` 验证通过后再原子替换，避免破坏系统 sudo 配置。
 - **私有本地命令行套接字**：在经过符号链接校验、权限为 `0700` 的 `~/Library/Application Support/StayLid/` 目录内创建 `0600` 权限套接字与实例互斥锁，并发非阻塞限时读取，并双向使用 `getpeereid` 校验同 UID。
 - **全程零联网**：不发起任何网络请求，不收集任何遥测数据。
-- **不在 `/tmp` 写脚本**：合盖、电量、背光与命令行服务端全部在原生 Swift 进程内完成。仅按绝对路径调用固定系统工具：`/usr/bin/sudo /usr/bin/pmset -a disablesleep 0|1`、`/usr/bin/pmset -g` 与 `sleepnow`、`/usr/bin/open`（CLI 按需启动主程序时）、（如检测到旧版 `nosleep-mac`）一次性 `/usr/bin/pkill`，以及通过 macOS 管理员弹窗执行的免密规则安装/清理脚本（以及仅在退出时免密命令失败才触发的 `/usr/bin/pmset -a disablesleep 0` 兜底）。
-- **旧版 `nosleep-mac` 宽泛规则安全替换**：若检测到 `nosleep-mac <= v1.6` 遗留的 `/etc/sudoers.d/nosleep`（内容为允许任意账户免密执行任意 `pmset` 的 `ALL ALL=NOPASSWD: /usr/bin/pmset`），启动时会提示经管理员授权将其替换为上述最小权限规则；仅在文件内容完全匹配时才会删除旧文件，卸载时同样只清理内容完全匹配的该文件。
+- **不在 `/tmp` 写脚本**：合盖、电量、背光与命令行服务端全部在原生 Swift 进程内完成。仅按绝对路径调用固定系统工具：`/usr/bin/sudo /usr/bin/pmset -a disablesleep 0|1`、`/usr/bin/pmset -g` 与 `sleepnow`、`/usr/bin/open`（CLI 按需启动主程序时）、`/usr/bin/pkill`（启动时检测到当前用户拥有的旧版辅助程序遗留文件后），以及通过 macOS 管理员弹窗执行的免密规则安装/清理脚本（以及仅在退出时免密命令失败才触发的 `/usr/bin/pmset -a disablesleep 0` 兜底）。
 
 ### 自动化验证
 
@@ -250,7 +249,6 @@ staylid version
 - **低电量强制开启行为**：低电量保护仅在 StayLid 运行期间生效；若在电量不高于阈值时手动点击「仍然开启」，本次将暂时跳过自动暂停，直到接通电源或电量回到阈值以上。
 - **私有系统框架说明**：合盖与开盖息屏依赖苹果私有框架 `DisplayServices`，可选的「合盖立即锁屏」依赖 `login.framework` 中的 `SACLockScreenImmediate`。若未来 macOS 版本变更接口，StayLid 仍会保持电脑不休眠，并在亮度接口不可用时给出提示、在锁屏接口不可用时自动隐藏该开关。
 - **外接显示器合盖模式**：合盖并外接显示器时，若 macOS 已自行关闭内建屏幕，StayLid 不会干预背光亮度。
-- **请勿与 `nosleep-mac` 同时运行**：两者会竞争同一项系统休眠开关。请先退出 `nosleep-mac`：StayLid 启动时会停止 `nosleep-mac <= v1.6` 的 `/tmp/nosleep_lidwatch.sh` 脚本并清理你名下的 `/tmp/nosleep_*` 文件；`nosleep-mac v1.7` 分支写入的 `/etc/sudoers.d/nosleep-<uid>` StayLid 不会触碰，请使用其自带卸载功能移除。
 
 ---
 

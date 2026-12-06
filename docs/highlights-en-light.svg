@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="840" height="412" viewBox="0 0 840 412" role="img" aria-label="StayLid Performance, Footprint and Efficiency Overview">
-  <rect x="0.5" y="0.5" width="839" height="411" rx="16" fill="#FAFBFD" stroke="#E2E6EE" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480" role="img" aria-label="StayLid Performance, Footprint and Efficiency Overview">
+  <rect x="0.5" y="0.5" width="839" height="479" rx="16" fill="#FAFBFD" stroke="#E2E6EE" stroke-width="1"/>
 
   <!-- Header -->
   <text x="32" y="38" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="18" font-weight="600" letter-spacing="-0.3">Fast, quiet, and measurably light</text>
@@ -19,9 +19,9 @@
     <text x="212" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">RSS 9–18 MB, Watchdog 1.7 MB</text>
 
     <rect x="396" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
-    <text x="410" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Panel Open Latency</text>
-    <text x="410" y="50" fill="#12172B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">~3–5 ms</text>
-    <text x="410" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">Pre-warmed, no app activation</text>
+    <text x="410" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Core State &amp; Step</text>
+    <text x="410" y="50" fill="#12172B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">200 B</text>
+    <text x="410" y="67" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">16–20 ns/step, ~3–5 ms panel</text>
 
     <rect x="594" y="0" width="182" height="78" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
     <text x="608" y="22" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Crash Watchdog</text>
@@ -31,7 +31,7 @@
 
   <!-- Row 2: Visual Comparison Bars (Conventional vs StayLid) -->
   <g transform="translate(32, 182)">
-    <rect x="0" y="0" width="776" height="148" rx="12" fill="#FFFFFF" stroke="#E6E9F0"/>
+    <rect x="0" y="0" width="776" height="216" rx="12" fill="#FFFFFF" stroke="#E6E9F0"/>
     <text x="18" y="25" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Before vs. StayLid — visual scale</text>
     <g transform="translate(556, 15)">
       <rect x="0" y="0" width="10" height="10" rx="2.5" fill="#D5DBE7"/>
@@ -52,6 +52,16 @@
 
     <!-- Bar 2 -->
     <g transform="translate(18, 76)">
+      <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">Daily Schedule Next</text>
+      <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">O(1) Gregorian vs. Calendar</text>
+      <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
+      <rect x="172" y="14" width="4" height="8" rx="2" fill="#0E9A63"/>
+      <text x="624" y="10" fill="#646D82" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">~197 μs</text>
+      <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">~125 ns (&gt;1,500×)</text>
+    </g>
+
+    <!-- Bar 3 -->
+    <g transform="translate(18, 110)">
       <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">Rule Presence Check</text>
       <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">EVFILT_VNODE vs. disk</text>
       <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
@@ -60,8 +70,18 @@
       <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">~30 ns (&gt;1,000×)</text>
     </g>
 
-    <!-- Bar 3 -->
-    <g transform="translate(18, 110)">
+    <!-- Bar 4 -->
+    <g transform="translate(18, 144)">
+      <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">Countdown Format</text>
+      <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">Stack UTF-8 vs. Foundation</text>
+      <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
+      <rect x="172" y="14" width="6" height="8" rx="2" fill="#0E9A63"/>
+      <text x="624" y="10" fill="#646D82" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">~1.7 μs</text>
+      <text x="624" y="22" fill="#0E9A63" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">~15 ns (&gt;100×)</text>
+    </g>
+
+    <!-- Bar 5 -->
+    <g transform="translate(18, 178)">
       <text x="0" y="11" fill="#2A3147" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="500">8h Background Timer</text>
       <text x="0" y="24" fill="#767F94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">Adaptive vs. 1 Hz tick</text>
       <rect x="172" y="2" width="440" height="8" rx="4" fill="#D5DBE7"/>
@@ -72,17 +92,17 @@
   </g>
 
   <!-- Row 3: 3 Concise Architectural Pillars -->
-  <g transform="translate(32, 344)">
+  <g transform="translate(32, 412)">
     <rect x="0" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
-    <text x="14" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">Static Icon &amp; Glyph Caches</text>
-    <text x="14" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">AppIcon + 18 pt &amp; 24 pt owls stay in RAM.</text>
+    <text x="14" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">Zero-Alloc Core &amp; Caches</text>
+    <text x="14" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">105 ns URL parser + RAM-cached icons.</text>
 
     <rect x="264" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
-    <text x="278" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">Isolated 1 Hz Leaf Clock</text>
-    <text x="278" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Only 5 tiny views redraw while panel is open.</text>
+    <text x="278" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">GPU Borders &amp; Leaf Clock</text>
+    <text x="278" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Atomic motion; only 5 views tick at 1 Hz.</text>
 
     <rect x="528" y="0" width="248" height="52" rx="10" fill="#FFFFFF" stroke="#E6E9F0"/>
-    <text x="542" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">3.66M-State Core Check</text>
+    <text x="542" y="21" fill="#12172B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11.5" font-weight="600">3.66M-State Core Check (~6s)</text>
     <text x="542" y="38" fill="#646D82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">262M transitions, 44 invariants, 101 tests.</text>
   </g>
 </svg>
