@@ -1695,7 +1695,7 @@ final class AppStore: NSObject, ObservableObject {
 struct Tone { let fill, ink, onFill, glow: Color; let glowR, glowY: CGFloat; let lightDiscRim: Bool }
 
 enum Pal {
-    static let panelWidth: CGFloat = 316, windowRadius: CGFloat = 14, tileRadius: CGFloat = 12, ctrlRadius: CGFloat = 8, menuGap: CGFloat = 6, edgeMargin: CGFloat = 8
+    static let panelWidth: CGFloat = 336, windowRadius: CGFloat = 14, tileRadius: CGFloat = 12, ctrlRadius: CGFloat = 8, menuGap: CGFloat = 6, edgeMargin: CGFloat = 8
     static var highContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     static func dynNS(_ l: NSColor, _ d: NSColor) -> NSColor { NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? d : l } }
     static func dyn(_ l: NSColor, _ d: NSColor) -> Color { Color(dynNS(l, d)) }
@@ -2066,8 +2066,8 @@ struct Row<T: View>: View {
                             .padding(.horizontal, 6).frame(height: 16).background(Capsule().fill(Pal.battery.fill.opacity(0.18)))
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 6) { trailing() }.padding(.leading, 8)
-            }.padding(.leading, 10).padding(.trailing, 12).frame(minHeight: (subtitle == nil && badge == nil) ? 36 : 46).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                HStack(spacing: 6) { trailing() }.padding(.leading, 10)
+            }.padding(.leading, 10).padding(.trailing, 12).padding(.vertical, (subtitle == nil && badge == nil) ? 6 : 8).frame(minHeight: (subtitle == nil && badge == nil) ? 38 : 48).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             if divider { Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44) }
         }
     }
@@ -2712,7 +2712,7 @@ struct SettingsPage: View {
                 VStack(spacing: 0) {
                     let isInstalledCLI = store.cliInstalledPath != nil
                     let isUserLocalCLI = store.cliInstalledPath == CLIInstaller.userLocalPath
-                    Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Run staylid run -- <cmd> in Terminal", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
+                    Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Terminal: staylid run -- <cmd>", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
                         Button(action: { withAnimation(Motion.layoutAnim) { if isInstalledCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
                             Text(isInstalledCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                         }.buttonStyle(Press(kind: .chip, radius: 11))
@@ -2758,8 +2758,8 @@ struct SettingsPage: View {
                         }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Open Users & Groups in System Preferences", "打开系统偏好设置中的「用户与群组」"))
                     }
                 }
-                Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { v in withAnimation(Motion.toneCross) { store.setAppearance(v) } }.frame(width: 146) }
-                Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 146) }
+                Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { v in withAnimation(Motion.toneCross) { store.setAppearance(v) } }.frame(width: 152) }
+                Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 152) }
             }.padding(.horizontal, 12)
 
             Card {
@@ -2789,7 +2789,7 @@ struct AboutPage: View {
             Text(L("Version \(ver)", "版本 \(ver)")).font(.system(size: 11).monospacedDigit()).foregroundColor(Pal.secondary).padding(.top, 2)
             Text(L("Keeps your MacBook awake with the lid closed,\nand the built-in display off.", "MacBook 合盖后保持运行，\n同时关闭内建屏幕。"))
                 .font(.system(size: 12)).foregroundColor(Pal.secondary).multilineTextAlignment(.center).lineSpacing(2)
-                .frame(maxWidth: 284).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+                .frame(maxWidth: 300).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
             Card {
                 link("arrow.down.circle", L("Releases & Updates", "版本与更新")) { if let u = URL(string: AppStore.releasesURL) { NSWorkspace.shared.open(u) } }
                 link("checkmark.seal.fill", tone: Pal.awake, L("Model-Checked Core", "核心逻辑已模型检验")) { if let u = URL(string: AppStore.verificationURL) { NSWorkspace.shared.open(u) } }
