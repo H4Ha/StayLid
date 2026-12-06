@@ -36,13 +36,14 @@ struct DailySchedule: Equatable, Hashable {
     private var _mask: UInt8 = 0b0111110 // Mon..Fri (bit 0 = Sun ... bit 6 = Sat)
     var acOnly: Bool = true
 
+    @inline(__always) private static func normalizeMinute(_ m: Int) -> Int16 { Int16(((m % 1440) + 1440) % 1440) }
     var startMinute: Int {
         @inline(__always) get { Int(_start) }
-        @inline(__always) set { _start = Int16(clamping: newValue) }
+        @inline(__always) set { _start = Self.normalizeMinute(newValue) }
     }
     var endMinute: Int {
         @inline(__always) get { Int(_end) }
-        @inline(__always) set { _end = Int16(clamping: newValue) }
+        @inline(__always) set { _end = Self.normalizeMinute(newValue) }
     }
     var weekdayMask: Int {
         @inline(__always) get { Int(_mask) }
@@ -51,21 +52,21 @@ struct DailySchedule: Equatable, Hashable {
 
     init(enabled: Bool = false, startMinute: Int = 540, endMinute: Int = 1080, weekdayMask: Int = 0b0111110, acOnly: Bool = true) {
         self.enabled = enabled
-        self._start = Int16(clamping: startMinute)
-        self._end = Int16(clamping: endMinute)
+        self._start = Self.normalizeMinute(startMinute)
+        self._end = Self.normalizeMinute(endMinute)
         self._mask = UInt8(truncatingIfNeeded: weekdayMask & 0x7F)
         self.acOnly = acOnly
     }
 
     static let maskEveryDay = 0b1111111, maskWeekdays = 0b0111110, maskWeekends = 0b1000001
     private static let appleEpochOffset: Int64 = 978_307_200 // 2001-01-01 - 1970-01-01
-    @inline(__always) var clampedStart: Int { ((Int(_start) % 1440) + 1440) % 1440 }
-    @inline(__always) var clampedEnd: Int { ((Int(_end) % 1440) + 1440) % 1440 }
+    @inline(__always) var clampedStart: Int { Int(_start) }
+    @inline(__always) var clampedEnd: Int { Int(_end) }
     @inline(__always) var clampedMask: Int { Int(_mask) & 0x7F }
     @inline(__always) var isValid: Bool { enabled && clampedStart != clampedEnd && clampedMask != 0 }
 
     private final class DSTBracketCache: @unchecked Sendable {
-        private var lock = os_unfair_lock_s()
+        private let lock = NSLock()
         private var tzID: String = ""
         private var startRef: Double = 0
         private var endRef: Double = -1
@@ -75,13 +76,13 @@ struct DailySchedule: Equatable, Hashable {
         @inline(__always)
         func lookup(tz: TimeZone, refSec: Double, horizonDays: Int) -> Int64? {
             let id = tz.identifier
-            os_unfair_lock_lock(&lock)
+            lock.lock()
             if tzID == id && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
                 let off = offset
-                os_unfair_lock_unlock(&lock)
+                lock.unlock()
                 return off
             }
-            os_unfair_lock_unlock(&lock)
+            lock.unlock()
 
             let date = Date(timeIntervalSinceReferenceDate: refSec)
             let off = Int64(tz.secondsFromGMT(for: date))
@@ -99,9 +100,9 @@ struct DailySchedule: Equatable, Hashable {
                 safeEnd = refSec + 315_360_000 // 10 years for fixed-offset/non-DST zones
             }
             if safeEnd >= refSec {
-                os_unfair_lock_lock(&lock)
+                lock.lock()
                 tzID = id; startRef = refSec; endRef = safeEnd; offset = off; maxHorizon = max(horizonDays, 10)
-                os_unfair_lock_unlock(&lock)
+                lock.unlock()
             }
             return off
         }
@@ -113,7 +114,8 @@ struct DailySchedule: Equatable, Hashable {
     private func fastGregorianLocal(at date: Date, calendar: Calendar, horizonDays: Int) -> (dayIndex: Int64, nowRefSec: Double, offset: Int64)? {
         guard calendar.identifier == .gregorian else { return nil }
         let refSec = date.timeIntervalSinceReferenceDate
-        guard let offset = Self.dstCache.lookup(tz: calendar.timeZone, refSec: refSec, horizonDays: horizonDays) else { return nil }
+        guard let offset = Self.dstCache.lookup(tz: calendar.timeZone, refSec: refSec, horizonDays: horizonDays),
+              offset.isMultiple(of: 60) else { return nil }
         let unixSec = Int64(floor(refSec)) + Self.appleEpochOffset
         let localSec = unixSec + offset
         let dayIdx = localSec >= 0 ? (localSec / 86_400) : ((localSec - 86_399) / 86_400)
@@ -341,7 +343,7 @@ struct StayLidState: Equatable, Hashable {
         let dur = max(0, now - started)
         lastSession = LastSessionSummary(endedAt: now, durationSeconds: dur, reason: reason)
     }
-    @inline(__always) fileprivate mutating func clearTimer() { deadline = nil; timerTotalDuration = 0; timerRetryAt = nil }
+    @inline(__always) fileprivate mutating func clearTimer() { deadline = nil; timerTotalDuration = 0; timerRetryAt = nil; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil }
     @inline(__always) fileprivate mutating func clearOneShot() { autoOffOnLidOpen = false; lidClosedSeenWhileArmed = false; pendingAutoOffOnEnable = false }
     @inline(__always) fileprivate mutating func resetIntent<S: StayLidEffectSink>(_ notify: NotifyKind? = nil, sink: inout S) {
         clearTimer(); clearOneShot(); pauseReason = nil; shouldRestoreOnLaunch = false; powerWatcherActive = schedule.isValid
@@ -500,6 +502,7 @@ struct StayLidState: Equatable, Hashable {
                 if let dl = pDl { deadline = dl; timerTotalDuration = max(0, dl - now) }
                 else if let dur = pDur, dur > 0 { deadline = now + dur; timerTotalDuration = dur }
             }
+            if !shouldRestoreOnLaunch && pauseReason == nil { clearTimer(); clearOneShot(); userHeld = false }
         }
         op = nil; isOn = false; sessionStartedAt = nil
         if beforeCleanup != false { sink.emit(.syncDisableSleepOnExit(interactive: interactive)) }
@@ -535,6 +538,10 @@ enum URLCommand: Equatable {
     private enum FastParse { case hit(URLCommand?), fallback }
 
     static func parse(_ url: URL) -> URLCommand? {
+        if url.baseURL != nil {
+            guard url.scheme?.lowercased() == "staylid", let host = url.host else { return nil }
+            return parseViaComponents(url, host: host)
+        }
         let abs = url.absoluteString
         let fast: FastParse = abs.utf8.withContiguousStorageIfAvailable { buf -> FastParse in
             let n = buf.count
@@ -684,7 +691,7 @@ enum StayLidCore {
     }
     @inline(__always)
     static func formatRemaining(_ seconds: TimeInterval) -> String {
-        let t = max(0, Int(seconds.rounded(.up))), h = t / 3600, m = (t % 3600) / 60, s = t % 60
+        let t = seconds > 0 ? (Int(exactly: seconds.rounded(.up)) ?? Int.max) : 0, h = t / 3600, m = (t % 3600) / 60, s = t % 60
         guard h < 10_000_000 else { return "\(h):\(m < 10 ? "0" : "")\(m):\(s < 10 ? "0" : "")\(s)" }
         var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         return withUnsafeMutableBytes(of: &buf) { raw in
@@ -934,10 +941,11 @@ enum StayLidCore {
                 }
                 if !s.isOn {
                     if s.isPaused {
-                        if !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen { s.userHeld = false }
+                        if !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen { s.userHeld = false; s.clearTimer() }
                         if !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(sink: &sink) }
                     } else {
-                        s.userHeld = false; s.scheduleHeldWindowID = nil; s.clearOneShot()
+                        if !s.shouldRestoreOnLaunch { s.userHeld = false; s.clearTimer() }
+                        s.scheduleHeldWindowID = nil; s.clearOneShot()
                         if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; sink.emit(.dropCliLeases) }
                     }
                 }
@@ -1001,11 +1009,11 @@ enum StayLidCore {
                 case .battery: s.batteryArmed = true
                 case .thermal: s.thermalArmed = true
                 case .lidOpened, .schedule, .cli:
-                    s.userHeld = true; s.shouldRestoreOnLaunch = !s.autoOffOnLidOpen; sink.emit(.persistState)
+                    s.userHeld = true; s.shouldRestoreOnLaunch = false; sink.emit(.persistState)
                     sink.emit(.alert(.disableFailed)); alerted = true
                 }
                 if !s.wantsAwake {
-                    s.userHeld = true; s.shouldRestoreOnLaunch = !s.autoOffOnLidOpen; sink.emit(.persistState)
+                    s.userHeld = true; s.shouldRestoreOnLaunch = false; sink.emit(.persistState)
                     if !alerted { sink.emit(.alert(.disableFailed)) }
                 }
             }
@@ -1039,6 +1047,7 @@ enum StayLidCore {
             s.terminating = false; s.op = nil; if s.backlightDimmed { s.lidWatcherActive = true }; if s.schedule.isValid { s.powerWatcherActive = true }
             if on == true { reduceInto(&s, event: .systemSync(sleepDisabled: true, ruleAvailable: rule), now: now, sink: &sink) }
             else if s.shouldRestoreOnLaunch || s.pauseReason != nil { s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, notifyIfHeld: s.pauseReason == nil, now: now, sink: &sink) }
+            else { s.userHeld = false; s.clearTimer(); s.clearOneShot(); sink.emit(.persistState) }
         case .exitCleanup(let interactive, let before): s.doExit(interactive: interactive, beforeCleanup: before, now: now, sink: &sink)
         case .uninstallCommit(let confirmed, let removed):
             guard confirmed && removed else { sink.emit(.alert(.uninstallFailedSleep)); return }

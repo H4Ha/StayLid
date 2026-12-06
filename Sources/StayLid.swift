@@ -1358,7 +1358,13 @@ final class AppStore: NSObject, ObservableObject {
         case .dimBacklight: dispatch(.backlightDimResult(ok: backlight.dim()))
         case .restoreBacklight(let wake): dispatch(.backlightRestoreResult(ok: backlight.restore(wakeDisplay: wake)))
         case .reassertBacklightSoon: DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if Power.lidClosed != true { self?.backlight.reassertLastRestore() } }
-        case .schedulePowerOffGrace(let token): DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.dispatch(.powerOffGraceElapsed(token: token, sleepDisabled: Power.sleepDisabledReading, ruleAvailable: Privileged.anyRuleAvailable)) }
+        case .schedulePowerOffGrace(let token):
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self else { return }
+                let wasTerminating = self.state.terminating
+                self.dispatch(.powerOffGraceElapsed(token: token, sleepDisabled: Power.sleepDisabledReading, ruleAvailable: Privileged.anyRuleAvailable))
+                if wasTerminating && !self.state.terminating { self.evaluateScheduleNow() }
+            }
         case .lockScreen: ScreenLocker.lockNow()
         case .dropCliLeases: cliLeaseLabels = []; cliServer.dropAllLeases()
         case .notify(let k): sendNotification(k)

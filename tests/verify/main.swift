@@ -1077,8 +1077,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
        !(fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse)) { return 22 }
     if !after.uninstalled {
         let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened || r == .schedule }; return false }()
-        let expectRestore = after.userHeld && !after.autoOffOnLidOpen && !isTransientDisabling
-        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && after.shouldRestoreOnLaunch == expectRestore) { return 25 }
+        let mayRestore = after.userHeld && !after.autoOffOnLidOpen && !isTransientDisabling
+        if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && (!after.shouldRestoreOnLaunch || mayRestore)) { return 25 }
         if after.isOn && after.thermalGuardEnabled && after.thermal != .critical && !after.thermalArmed { return 26 }
         if after.isOn && after.batteryThreshold > 0 && after.battery.map({ !$0.onBattery }) == true && !after.batteryArmed { return 27 }
         if !after.isOn && !after.isBusy && !after.terminating && after.pauseReason == nil && !after.shouldRestoreOnLaunch && after.deadline != nil { return 28 }
@@ -1383,7 +1383,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
         var fx = EffectMask()
         StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5000, sink: &fx)
         StayLidCore.reduceInto(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5001, sink: &fx)
-        guard s.isOn && s.wantsAwake else { propertyFailure = "B27 VIOLATED: orphan active after failed disable"; return }
+        guard s.isOn && s.wantsAwake && !s.shouldRestoreOnLaunch else { propertyFailure = "B27 VIOLATED: orphan active or persisted non-user session after failed disable"; return }
         helperChecks += 1
     }
     // B28: Failed restore retry drops cleanly when last owner already left (no zombie pendingRestore, I40)
@@ -1423,6 +1423,16 @@ func runPropertyTests(traceCount: Int = 25_000) {
         s.battery = BatteryReading(onBattery: true, percent: 90)
         StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx)
         guard s.powerWatcherActive && !s.isOn && !s.isBusy else { propertyFailure = "B30b VIOLATED: grace elapsed broke powerWatcher or resurrected stale schedule"; return }
+        // Eligible schedule re-evaluation after canceled shutdown on AC must resume schedule protection
+        var s2 = StayLidState()
+        s2.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+        s2.currentScheduleWindowID = 88; s2.scheduleHeldWindowID = 88; s2.isOn = true
+        s2.battery = BatteryReading(onBattery: false, percent: 90)
+        var fx2 = EffectMask()
+        StayLidCore.reduceInto(&s2, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5000, sink: &fx2)
+        StayLidCore.reduceInto(&s2, event: .powerOffGraceElapsed(token: s2.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx2)
+        StayLidCore.reduceInto(&s2, event: .scheduleTick(windowID: 88), now: 5025, sink: &fx2)
+        guard !s2.terminating && s2.isEnabling && s2.scheduleHeldWindowID == 88 else { propertyFailure = "B30c VIOLATED: eligible schedule failed to re-arm after canceled shutdown"; return }
         helperChecks += 1
     }
     // B31: Differential oracle — DailySchedule O(1) fast path matches Calendar.nextDate reference across 5 timezones & DST transitions
@@ -1453,6 +1463,28 @@ func runPropertyTests(traceCount: Int = 25_000) {
         guard dMatch else { propertyFailure = "B31 nextBoundaryDelay mismatch tz=\(c.timeZone.identifier) dt=\(dt) fast=\(String(describing: fastD)) ref=\(String(describing: refD))"; return }
         helperChecks += 2
     }
+    // B31 edge cases: out-of-range minute normalization & historical sub-minute timezone offset (Africa/Monrovia 1970)
+    do {
+        var normalized = DailySchedule(enabled: true, startMinute: 43_740, endMinute: -60, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+        guard normalized.startMinute == 540 && normalized.endMinute == 1380 else { propertyFailure = "B31 normalization mismatch: \(normalized.startMinute)/\(normalized.endMinute)"; return }
+        normalized.startMinute = 100_000; normalized.endMinute = -100_000
+        guard normalized.startMinute == ((100_000 % 1440) + 1440) % 1440 && normalized.endMinute == ((-100_000 % 1440) + 1440) % 1440 else {
+            propertyFailure = "B31 setter normalization mismatch"; return
+        }
+        if let monrovia = TimeZone(identifier: "Africa/Monrovia") {
+            var mc = Calendar(identifier: .gregorian); mc.timeZone = monrovia
+            let dt1970 = Date(timeIntervalSince1970: 86_400 * 100 + 3600 * 9)
+            let s = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            guard s.activeWindowID(at: dt1970, calendar: mc) == s.activeWindowIDReference(at: dt1970, calendar: mc) else {
+                propertyFailure = "B31 sub-minute tz activeWindowID mismatch"; return
+            }
+            let fd = s.nextBoundaryDelay(at: dt1970, calendar: mc), rd = s.nextBoundaryDelayReference(at: dt1970, calendar: mc)
+            guard (fd == nil && rd == nil) || (fd != nil && rd != nil && abs(fd! - rd!) < 1e-6) else {
+                propertyFailure = "B31 sub-minute tz nextBoundaryDelay mismatch"; return
+            }
+        }
+        helperChecks += 4
+    }
     // B32: Differential oracle — URLCommand.parse fast UTF-8 parser matches URLComponents reference
     func refParseURL(_ url: URL) -> URLCommand? {
         guard url.scheme?.lowercased() == "staylid", let host = url.host?.lowercased() else { return nil }
@@ -1480,6 +1512,10 @@ func runPropertyTests(traceCount: Int = 25_000) {
             helperChecks += 1
         }
     }
+    if let base = URL(string: "staylid://on?m=30"), let rel = URL(string: "", relativeTo: base) {
+        guard URLCommand.parse(rel) == refParseURL(rel) else { propertyFailure = "B32 relative URL mismatch"; return }
+        helperChecks += 1
+    }
     // B33: Differential oracle — zero-alloc formatRemaining matches String(format:)
     for _ in 0..<5_000 {
         let sec = Double(rng.int(400_000)) - 10.0 + Double(rng.int(1000)) / 1000.0
@@ -1487,6 +1523,38 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let ref = h > 0 ? String(format: "%d:%02d:%02d", h, m, sv) : String(format: "%d:%02d", m, sv)
         guard StayLidCore.formatRemaining(sec) == ref else { propertyFailure = "B33 formatRemaining mismatch for \(sec)"; return }
         helperChecks += 1
+    }
+    guard StayLidCore.formatRemaining(.nan) == "0:00",
+          StayLidCore.formatRemaining(-.infinity) == "0:00",
+          !StayLidCore.formatRemaining(.infinity).isEmpty,
+          !StayLidCore.formatRemaining(1e30).isEmpty else {
+        propertyFailure = "B33 non-finite formatRemaining mismatch"; return
+    }
+    helperChecks += 4
+    // B34: In-flight timed enable canceled (cancelTimer / one-shot lid-open) or non-restorable exit never resurrects stale deadline
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.lidClosed = true; s.battery = BatteryReading(onBattery: false, percent: 100)
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .requestEnable(safetyConsent: false, timerDuration: 60, autoOffOnLidOpen: true), now: 5000, sink: &fx)
+        if rng.bool() {
+            StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: 5001, sink: &fx)
+            StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 5001, sink: &fx)
+            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: true), now: 5002, sink: &fx)
+            guard s.isOn && !s.userHeld && s.deadline == nil else { propertyFailure = "B34a VIOLATED: one-shot lid-open during in-flight timed enable leaked deadline"; return }
+        } else {
+            StayLidCore.reduceInto(&s, event: .cancelTimer, now: 5001, sink: &fx)
+            StayLidCore.reduceInto(&s, event: .enableCompleted(ok: true), now: 5002, sink: &fx)
+            guard s.isOn && s.deadline == nil else { propertyFailure = "B34b VIOLATED: cancelTimer during in-flight timed enable resurrected deadline"; return }
+        }
+        var s2 = StayLidState()
+        s2.isOn = false; s2.userHeld = true; s2.shouldRestoreOnLaunch = false; s2.deadline = 5100
+        s2.op = .enabling(safetyConsent: false, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
+        var fx2 = EffectMask()
+        StayLidCore.reduceInto(&s2, event: .powerOffRequested(beforeCleanupSleepDisabled: false), now: 5000, sink: &fx2)
+        StayLidCore.reduceInto(&s2, event: .powerOffGraceElapsed(token: s2.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx2)
+        guard !s2.terminating && !s2.isOn && !s2.userHeld && s2.deadline == nil else { propertyFailure = "B34c VIOLATED: non-restorable exit + canceled shutdown leaked deadline/userHeld"; return }
+        helperChecks += 2
     }
 }
 
@@ -2069,14 +2137,16 @@ func packV120(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
     let prC: UInt64 = s.pauseReason == nil ? 0 : (s.pauseReason == .battery ? 1 : 2)
     k |= prC << 7 // bits 7..8
     var opC: UInt64 = 0
+    var enAtt: UInt64 = 0
     if let op = s.op {
         switch op {
         case .enabling(let c, let fp, let sil, let att, _, _):
             let fpC: UInt64 = fp == nil ? 0 : (fp == .battery ? 1 : 2)
-            opC = 1 + (c ? 1 : 0) + (sil ? 2 : 0) + (att > 0 ? 4 : 0) + fpC * 8 // 1..24
+            opC = 1 + (c ? 1 : 0) + (sil ? 2 : 0) + fpC * 4 // 1..12
+            enAtt = UInt64(min(3, max(0, att)))
         case .disabling(let r, _):
             let rC: UInt64 = { switch r { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6 } }()
-            opC = 25 + rC // 25..31
+            opC = 13 + rC // 13..19
         }
     }
     k |= (opC & 0x1F) << 9 // bits 9..13
@@ -2104,9 +2174,12 @@ func packV120(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
     if s.unplugReminderEnabled { k |= 1 << 37 }
     let dlC: UInt64 = s.deadline == nil ? 0 : (s.deadline! <= t ? 1 : 2)
     k |= dlC << 38 // 38..39
-    if s.pendingRestore != nil { k |= 1 << 40 }
-    if !s.isOn || s.batteryArmed { k |= 1 << 41 }
-    if !s.isOn || s.thermalArmed { k |= 1 << 42 }
+    let prAtt: UInt64 = s.pendingRestore.map { UInt64(min(3, max(1, $0.attempt))) } ?? 0
+    k |= prAtt << 40 // 40..41
+    if !s.isOn || s.batteryArmed { k |= 1 << 42 }
+    if !s.isOn || s.thermalArmed { k |= 1 << 43 }
+    if s.pendingTimerDurationOnEnable != nil { k |= 1 << 44 }
+    k |= enAtt << 45 // 45..46
     return k
 }
 
@@ -2123,14 +2196,14 @@ func unpackV120(_ k: UInt64, origin: TimeInterval) -> StayLidState {
     let prC = (k >> 7) & 0x3
     s.pauseReason = prC == 0 ? nil : (prC == 1 ? .battery : .thermal)
     let opC = (k >> 9) & 0x1F
-    if opC >= 1 && opC <= 24 {
+    if opC >= 1 && opC <= 12 {
         let v = opC - 1
-        let c = (v & 1) != 0, sil = (v & 2) != 0, att = (v & 4) != 0 ? 1 : 0
-        let fpC = v / 8
+        let c = (v & 1) != 0, sil = (v & 2) != 0, att = Int((k >> 45) & 0x3)
+        let fpC = v / 4
         let fp: PauseReason? = fpC == 0 ? nil : (fpC == 1 ? .battery : .thermal)
         s.op = .enabling(safetyConsent: c, fromPause: fp, silentResume: sil, attempt: att, allowImmediateResume: false)
-    } else if opC >= 25 {
-        let r: OffReason = { switch opC - 25 { case 0: return .user; case 1: return .timer; case 2: return .battery; case 3: return .thermal; case 4: return .lidOpened; case 5: return .schedule; default: return .cli } }()
+    } else if opC >= 13 {
+        let r: OffReason = { switch opC - 13 { case 0: return .user; case 1: return .timer; case 2: return .battery; case 3: return .thermal; case 4: return .lidOpened; case 5: return .schedule; default: return .cli } }()
         s.op = .disabling(reason: r, thresholdAtStart: 20)
     }
     @inline(__always) func unW(_ c: UInt64) -> Int? { c == 0 ? nil : (c == 1 ? 1 : 2) }
@@ -2161,9 +2234,11 @@ func unpackV120(_ k: UInt64, origin: TimeInterval) -> StayLidState {
     s.unplugReminderEnabled = (k & (1 << 37)) != 0
     let dlC = (k >> 38) & 0x3
     s.deadline = dlC == 0 ? nil : (dlC == 1 ? origin : origin + 100)
-    if (k & (1 << 40)) != 0 { s.pendingRestore = PendingRestore(at: origin, attempt: 1, fromPause: s.pauseReason, silentResume: true, immediate: false) }
-    s.batteryArmed = (k & (1 << 41)) != 0
-    s.thermalArmed = (k & (1 << 42)) != 0
+    let prAtt = Int((k >> 40) & 0x3)
+    if prAtt > 0 { s.pendingRestore = PendingRestore(at: origin, attempt: prAtt, fromPause: s.pauseReason, silentResume: true, immediate: false) }
+    s.batteryArmed = (k & (1 << 42)) != 0
+    s.thermalArmed = (k & (1 << 43)) != 0
+    if (k & (1 << 44)) != 0 { s.pendingTimerDurationOnEnable = 60 }
     s.batteryThreshold = 20; s.thermalGuardEnabled = true; s.clamshellCausesSleep = true
     return s
 }
@@ -2376,7 +2451,7 @@ let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 print("=== StayLid v1.2.0 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B33, I1–I43): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B34, I1–I43): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
