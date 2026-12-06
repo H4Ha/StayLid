@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.2.0-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.2.1-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
@@ -85,9 +85,9 @@ brew install --cask staylid
 
 ### 下载预编译 DMG
 
-1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.0.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.0.dmg.sha256` 校验文件完整性：
+1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.1.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.1.dmg.sha256` 校验文件完整性：
    ```bash
-   shasum -a 256 -c StayLid_v1.2.0.dmg.sha256
+   shasum -a 256 -c StayLid_v1.2.1.dmg.sha256
    ```
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」或聚焦搜索启动 **StayLid**。
@@ -150,7 +150,7 @@ cd StayLid
 - **按需崩溃恢复看门狗**：仅在 StayLid 开启时通过私有管道拉起极轻量的 `--watchdog` 辅助进程（约 `1.7 MB` 物理内存、`0.0%` CPU、`0` 次空闲唤醒），若主进程意外崩溃或被 `kill -9` 强杀，则自动恢复系统正常休眠并还原被调暗的屏幕亮度。适用边界详见[已知限制与安全提示](#已知限制与安全提示)。
 
 ### `staylid` 命令行与任务租约
-在 **设置 → staylid 命令行** 一键安装软链接（优先写入 `/usr/local/bin/staylid`，不可写时写入 `~/.local/bin/staylid` 并安全记录受管路径以便干净移除）。命令行与主程序通过 `0700`/`0600` 权限、经 `getpeereid` 校验同 UID 的本地 Unix 域套接字通信。
+在 **设置 → staylid 命令行** 一键安装软链接（优先写入 `/usr/local/bin/staylid`，不可写时写入 `~/.local/bin/staylid`，安装后会弹出可一键复制的 AI Agent 提示词；若已通过 Homebrew、手动或 AI Agent 安装在常见安装路径或应用继承的 `PATH` 中，设置页会自动识别并显示已安装状态与快捷复制入口）。命令行与主程序通过 `0700`/`0600` 权限、经 `getpeereid` 校验同 UID 的本地 Unix 域套接字通信。
 
 ```bash
 # 在构建或备份命令运行期间自动保活（完整保留前台终端交互、Ctrl-C 与退出码）
@@ -257,7 +257,7 @@ staylid version
 - **101** 项确定性回归检查（`S1`–`S101`，涵盖夏令时边界、租约交接、暂停定时过期与单次合盖等场景）
 - **25,000** 组固定种子随机轨迹（**950,089** 次状态转移）+ **112,507** 次纯函数与历史缺陷属性测试（`B1`–`B34`，含日程、URL 解析与倒计时格式化差分预言机），覆盖 **44** 条步进不变量（`I1`–`I44`）
 - **3,655,972** 个抽象核心状态（**262,115,516** 次转移）的三层多核位压缩 BFS 模型检验，全量约 **5.8 秒**完成：**3A** v1.0.2 域（**130,434** 状态）、**3B** v1.1 温控/仅插电/重启恢复域（**2,992,322** 状态）、以及 **3C** v1.2.0 组合域，直接覆盖每日日程、CLI 租约、单次合盖、主动息屏、休眠唤醒、定时与重试耗尽（**533,216** 状态 / **14,661,584** 次转移，`stuck=0`）
-- **27** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与租约生命周期、管道门控 `PIDWatcher`、失败关闭 Cask 模板、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
+- **30** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与租约生命周期、管道门控 `PIDWatcher`、失败关闭 Cask 模板、CLI 外部/受管安装识别与提示词、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。44 条不变量、三层覆盖边界以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
 
@@ -307,7 +307,7 @@ StayLid/
 ├── tests/
 │   └── verify/
 │       ├── main.swift                 # 101 项回归、25k 随机序列、B1–B34 属性与 3A/3B/3C 多核 BFS 检验
-│       └── shell_checks.swift         # 27 项壳层、CLI 套接字、PIDWatcher、看门狗与 IOKit 校验
+│       └── shell_checks.swift         # 30 项壳层、CLI 套接字、CLI 识别、PIDWatcher、看门狗与 IOKit 校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、状态与 URL 自动化指南
 │   ├── VERIFICATION.md                # 44 条不变量、3A/3B/3C 边界与历史缺陷记录

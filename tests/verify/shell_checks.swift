@@ -320,6 +320,123 @@ enum ShellChecks {
             sCheck("Homebrew Cask template fails closed with placeholders and links staylid binary", false)
         }
 
+        // 15. CLIInstaller detects managed, external symlink, and external wrapper script without false positives
+        do {
+            let fm = FileManager.default
+            let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("staylid-cli-detect-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmpRoot) }
+            var setupOK = true
+            let fakeApp = tmpRoot.appendingPathComponent("StayLid.app")
+            let fakeContents = fakeApp.appendingPathComponent("Contents")
+            let fakeAppBin = fakeContents.appendingPathComponent("MacOS")
+            let fakeBinDir = tmpRoot.appendingPathComponent("bin")
+            let fakeDirNamedStayLid = fakeBinDir.appendingPathComponent("staylid-dir")
+            let fakeExe = fakeAppBin.appendingPathComponent("StayLid").path
+            let fakePlist = fakeContents.appendingPathComponent("Info.plist").path
+            let unrelated = fakeBinDir.appendingPathComponent("unrelated-staylid").path
+            let brokenLink = fakeBinDir.appendingPathComponent("broken-staylid").path
+            let loopA = fakeBinDir.appendingPathComponent("loop-a").path
+            let loopB = fakeBinDir.appendingPathComponent("loop-b").path
+            let commentWrapper = fakeBinDir.appendingPathComponent("comment-wrapper").path
+            let badShebangWrapper = fakeBinDir.appendingPathComponent("bad-shebang-wrapper").path
+            let extLink = fakeBinDir.appendingPathComponent("ext-link").path
+            let wrapper = fakeBinDir.appendingPathComponent("ext-wrapper").path
+            let occupiedFile = fakeBinDir.appendingPathComponent("occupied-staylid").path
+            let installTarget = fakeBinDir.appendingPathComponent("managed-install").path
+            let fallbackTarget = tmpRoot.appendingPathComponent("fallback/staylid").path
+            do {
+                try fm.createDirectory(at: fakeAppBin, withIntermediateDirectories: true)
+                try fm.createDirectory(at: fakeDirNamedStayLid, withIntermediateDirectories: true)
+                let plistXML = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0"><dict>
+                    <key>CFBundleIdentifier</key><string>io.github.h4ha.staylid</string>
+                    <key>CFBundleExecutable</key><string>StayLid</string>
+                </dict></plist>
+                """
+                try plistXML.write(toFile: fakePlist, atomically: true, encoding: .utf8)
+                try "#!/bin/sh\nexit 0\n".write(toFile: fakeExe, atomically: true, encoding: .utf8)
+                guard chmod(fakeExe, 0o755) == 0 else { throw NSError(domain: "chmod", code: 1) }
+
+                try "#!/bin/sh\necho other\n".write(toFile: unrelated, atomically: true, encoding: .utf8)
+                guard chmod(unrelated, 0o755) == 0 else { throw NSError(domain: "chmod", code: 2) }
+
+                try fm.createSymbolicLink(atPath: brokenLink, withDestinationPath: tmpRoot.appendingPathComponent("missing/StayLid.app/Contents/MacOS/StayLid").path)
+                try fm.createSymbolicLink(atPath: loopA, withDestinationPath: loopB)
+                try fm.createSymbolicLink(atPath: loopB, withDestinationPath: loopA)
+
+                try "#!/bin/sh\n# StayLid.app/Contents/MacOS/StayLid\necho not-staylid\n".write(toFile: commentWrapper, atomically: true, encoding: .utf8)
+                guard chmod(commentWrapper, 0o755) == 0 else { throw NSError(domain: "chmod", code: 3) }
+
+                try "#!/usr/bin/true\nexec \"\(fakeExe)\" \"$@\"\n".write(toFile: badShebangWrapper, atomically: true, encoding: .utf8)
+                guard chmod(badShebangWrapper, 0o755) == 0 else { throw NSError(domain: "chmod", code: 6) }
+
+                try fm.createSymbolicLink(atPath: extLink, withDestinationPath: fakeExe)
+
+                try "#!/bin/sh\nexec \"\(fakeExe)\" \"$@\"\n".write(toFile: wrapper, atomically: true, encoding: .utf8)
+                guard chmod(wrapper, 0o755) == 0 else { throw NSError(domain: "chmod", code: 4) }
+
+                try "#!/bin/sh\necho keep-me\n".write(toFile: occupiedFile, atomically: true, encoding: .utf8)
+                guard chmod(occupiedFile, 0o755) == 0 else { throw NSError(domain: "chmod", code: 5) }
+            } catch {
+                setupOK = false
+            }
+
+            let emptyDefaults = _MemDefaults(suiteName: nil)!
+            let sReject = CLIInstaller.detectState(
+                defaults: emptyDefaults,
+                managedCandidates: [installTarget],
+                searchPaths: [unrelated, fakeDirNamedStayLid.path, brokenLink, loopA, commentWrapper, badShebangWrapper],
+                currentExecutable: fakeExe
+            )
+            let legacyDefaults = _MemDefaults(suiteName: nil)!
+            legacyDefaults.set(extLink, forKey: "cliManagedPath")
+            legacyDefaults.set(fakeExe, forKey: "cliManagedDestination")
+            let sLegacy = CLIInstaller.detectState(defaults: legacyDefaults, managedCandidates: [extLink], searchPaths: [extLink], currentExecutable: fakeExe)
+            sCheck("CLIInstaller rejects directories, loops, dangling links, comment-only wrappers & unverified legacy records",
+                   setupOK && sReject == .notInstalled && sLegacy == .external(path: extLink))
+
+            let sExtLink = CLIInstaller.detectState(defaults: emptyDefaults, managedCandidates: [installTarget], searchPaths: [unrelated, extLink], currentExecutable: nil)
+            let sExtWrapper = CLIInstaller.detectState(defaults: emptyDefaults, managedCandidates: [installTarget], searchPaths: [unrelated, wrapper], currentExecutable: nil)
+            sCheck("CLIInstaller detects verified external StayLid bundle symlinks and exec wrappers as .external",
+                   setupOK && sExtLink == .external(path: extLink) && sExtWrapper == .external(path: wrapper))
+
+            // Production install & uninstall lifecycle + protection of external symlink and occupied file
+            let prodDefaults = _MemDefaults(suiteName: nil)!
+            let resInstall = CLIInstaller.install(defaults: prodDefaults, preferredPath: installTarget, fallbackPath: fallbackTarget, searchPaths: [installTarget], currentExecutable: fakeExe)
+            let sAfterInstall = CLIInstaller.detectState(defaults: prodDefaults, managedCandidates: [installTarget, fallbackTarget], searchPaths: [installTarget], currentExecutable: fakeExe)
+            CLIInstaller.uninstall(defaults: prodDefaults, managedCandidates: [installTarget, fallbackTarget])
+            let sAfterUninstall = CLIInstaller.detectState(defaults: prodDefaults, managedCandidates: [installTarget, fallbackTarget], searchPaths: [installTarget], currentExecutable: fakeExe)
+
+            // External symlink survives both install() and uninstall()
+            let extDefaults = _MemDefaults(suiteName: nil)!
+            let resExtInstall = CLIInstaller.install(defaults: extDefaults, preferredPath: installTarget, fallbackPath: fallbackTarget, searchPaths: [extLink], currentExecutable: fakeExe)
+            CLIInstaller.uninstall(defaults: extDefaults, managedCandidates: [extLink, installTarget])
+            let extSurvived = fm.fileExists(atPath: extLink) && !fm.fileExists(atPath: installTarget)
+
+            // Occupied regular file causes install() to fail closed and survives both install() and uninstall()
+            let occDefaults = _MemDefaults(suiteName: nil)!
+            let resOccInstall = CLIInstaller.install(defaults: occDefaults, preferredPath: occupiedFile, fallbackPath: fallbackTarget, searchPaths: [occupiedFile], currentExecutable: fakeExe)
+            CLIInstaller.uninstall(defaults: occDefaults, managedCandidates: [occupiedFile, fallbackTarget])
+            let occSurvived = fm.fileExists(atPath: occupiedFile) && resOccInstall.error != nil
+
+            AppLanguage.current = .en
+            let enPrompt = CLIInstaller.agentPrompt
+            AppLanguage.current = .zh
+            let zhPrompt = CLIInstaller.agentPrompt
+            AppLanguage.current = .system
+            sCheck("CLIInstaller production install/uninstall protects external/occupied entries and exposes EN/ZH AI Agent prompts",
+                   setupOK
+                   && resInstall.path == installTarget && resInstall.error == nil
+                   && sAfterInstall == .managed(path: installTarget)
+                   && sAfterUninstall == .notInstalled
+                   && resExtInstall.path == extLink && resExtInstall.error == nil && extSurvived
+                   && occSurvived
+                   && enPrompt.hasPrefix("Before running long builds") && enPrompt.contains("docs/AGENTS.md") && enPrompt.contains("staylid run")
+                   && zhPrompt.hasPrefix("在这台 Mac 上") && zhPrompt.contains("docs/AGENTS.md") && zhPrompt.contains("staylid run"))
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

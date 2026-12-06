@@ -1,4 +1,4 @@
-// StayLid v1.2.0 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.2.1 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 import Carbon.HIToolbox
@@ -43,6 +43,25 @@ enum Alerts {
         let a = NSAlert(); a.messageText = title; a.informativeText = msg; a.alertStyle = style; buttons.forEach { a.addButton(withTitle: $0) }
         if let (t, c) = checkbox { a.showsSuppressionButton = true; a.suppressionButton?.title = t; a.suppressionButton?.state = c ? .on : .off }
         return withSurfaceDismissed { NSApp.activate(ignoringOtherApps: true); return (a.runModal(), a.suppressionButton?.state == .on) }
+    }
+    @discardableResult
+    static func askWithCopyableText(_ title: String, _ msg: String, copyableText: String, buttons: [String], style: NSAlert.Style = .informational) -> NSApplication.ModalResponse {
+        let a = NSAlert(); a.messageText = title; a.informativeText = msg; a.alertStyle = style
+        buttons.forEach { a.addButton(withTitle: $0) }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
+        scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder; scroll.drawsBackground = true
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 324, height: 84))
+        tv.isEditable = false; tv.isSelectable = true; tv.drawsBackground = true
+        tv.backgroundColor = .textBackgroundColor; tv.textColor = .labelColor
+        tv.font = .systemFont(ofSize: 11.5)
+        tv.textContainerInset = NSSize(width: 6, height: 6)
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.string = copyableText
+        scroll.documentView = tv
+        a.accessoryView = scroll
+        return withSurfaceDismissed { NSApp.activate(ignoringOtherApps: true); return a.runModal() }
     }
 }
 
@@ -753,50 +772,280 @@ final class CLIServer {
     deinit { stopLocked() }
 }
 
+enum CLIInstallState: Equatable {
+    case notInstalled
+    case managed(path: String)
+    case external(path: String)
+
+    var path: String? {
+        switch self {
+        case .notInstalled: return nil
+        case .managed(let p), .external(let p): return p
+        }
+    }
+    var isInstalled: Bool { path != nil }
+    var isManaged: Bool { if case .managed = self { return true }; return false }
+    var isExternal: Bool { if case .external = self { return true }; return false }
+}
+
 enum CLIInstaller {
+    static let bundleIdentifier = "io.github.h4ha.staylid"
+    static let homebrewPath = "/opt/homebrew/bin/staylid"
     static let usrLocalPath = "/usr/local/bin/staylid"
     static var userLocalPath: String { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/staylid").path }
-    static var candidates: [String] { [usrLocalPath, userLocalPath] }
+    static var managedCandidates: [String] { [usrLocalPath, userLocalPath] }
     private static let managedPathKey = "cliManagedPath"
     private static let managedDestinationKey = "cliManagedDestination"
+    private static let managedIdentityKey = "cliManagedIdentity"
 
-    static var installedPath: String? {
-        let defaults = UserDefaults.standard
-        guard let path = defaults.string(forKey: managedPathKey), candidates.contains(path),
+    static var agentPrompt: String {
+        L(
+            #"Before running long builds, tests, downloads, or training jobs on this Mac, read https://raw.githubusercontent.com/H4Ha/StayLid/main/docs/AGENTS.md (or local docs/AGENTS.md if available) and use StayLid's task-scoped CLI leases (staylid run --label "<task>" -- <cmd> or staylid watch <pid>) to keep the MacBook awake safely while respecting battery and thermal guards."#,
+            #"在这台 Mac 上执行长时间构建、测试、下载或训练任务前，请先阅读 https://raw.githubusercontent.com/H4Ha/StayLid/main/docs/AGENTS.md（如果本地仓库有 docs/AGENTS.md 则直接读取），并使用 StayLid 的任务级命令行租约（staylid run --label "<任务名>" -- <命令> 或 staylid watch <pid>）在任务期间保持合盖不休眠，同时严格遵守电量与温控保护规则。"#
+        )
+    }
+
+    static var externalSearchPaths: [String] {
+        var out: [String] = [homebrewPath, usrLocalPath, userLocalPath]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for rawDir in pathEnv.split(separator: ":") {
+                let dir = String(rawDir)
+                guard dir.hasPrefix("/") else { continue }
+                let candidate = (dir as NSString).appendingPathComponent("staylid")
+                if !out.contains(candidate) { out.append(candidate) }
+            }
+        }
+        return out
+    }
+
+    private static func fileIdentityString(symlinkAt path: String) -> String? {
+        var linkStat = stat()
+        guard Darwin.lstat(path, &linkStat) == 0, (linkStat.st_mode & S_IFMT) == S_IFLNK else { return nil }
+        let parent = (path as NSString).deletingLastPathComponent
+        var parentStat = stat()
+        guard Darwin.fstatat(AT_FDCWD, parent, &parentStat, 0) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return "\(linkStat.st_dev):\(linkStat.st_ino):\(linkStat.st_birthtimespec.tv_sec):\(linkStat.st_birthtimespec.tv_nsec):\(parentStat.st_dev):\(parentStat.st_ino)"
+    }
+
+    private static func isRegularExecutable(atResolvedPath path: String) -> Bool {
+        var st = stat()
+        guard Darwin.fstatat(AT_FDCWD, path, &st, 0) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return Darwin.access(path, X_OK) == 0
+    }
+
+    private static func sameFileIdentity(_ a: String, _ b: String) -> Bool {
+        var sa = stat(), sb = stat()
+        guard Darwin.fstatat(AT_FDCWD, a, &sa, 0) == 0, Darwin.fstatat(AT_FDCWD, b, &sb, 0) == 0 else { return false }
+        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
+    }
+
+    private static func isVerifiedStayLidExecutable(_ resolvedPath: String, currentExecutable: String?) -> Bool {
+        guard isRegularExecutable(atResolvedPath: resolvedPath) else { return false }
+        if let cur = currentExecutable, sameFileIdentity(resolvedPath, cur) { return true }
+        let exeURL = URL(fileURLWithPath: resolvedPath)
+        let macOSDir = exeURL.deletingLastPathComponent()
+        let contentsDir = macOSDir.deletingLastPathComponent()
+        let appURL = contentsDir.deletingLastPathComponent()
+        guard macOSDir.lastPathComponent == "MacOS",
+              contentsDir.lastPathComponent == "Contents",
+              appURL.pathExtension == "app",
+              let bundle = Bundle(url: appURL),
+              bundle.bundleIdentifier == bundleIdentifier,
+              let bundleExe = bundle.executableURL?.resolvingSymlinksInPath().path,
+              sameFileIdentity(bundleExe, resolvedPath)
+        else { return false }
+        return true
+    }
+
+    private static func isValidShellShebang(_ firstLine: String) -> Bool {
+        guard firstLine.hasPrefix("#!") else { return false }
+        let spec = firstLine.dropFirst(2)
+        let parts = spec.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        switch parts {
+        case ["/bin/sh"], ["/bin/bash"], ["/bin/zsh"]:
+            return true
+        case ["/usr/bin/env", "sh"], ["/usr/bin/env", "bash"], ["/usr/bin/env", "zsh"]:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func parseWrapperTarget(_ script: String) -> String? {
+        let lines = script.split(separator: "\n", omittingEmptySubsequences: false).map {
+            $0.hasSuffix("\r") ? String($0.dropLast()) : String($0)
+        }
+        guard let first = lines.first, isValidShellShebang(first) else { return nil }
+        let body = lines.dropFirst().map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard body.count == 1 else { return nil }
+        let line = body[0]
+        guard line.hasPrefix("exec ") else { return nil }
+        let rest = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        guard rest.hasSuffix(" \"$@\"") || rest.hasSuffix(" '$@'") || rest.hasSuffix(" $@") else { return nil }
+        let suffixLen = rest.hasSuffix(" $@") ? 3 : 5
+        var target = String(rest.dropLast(suffixLen)).trimmingCharacters(in: .whitespaces)
+        if (target.hasPrefix("\"") && target.hasSuffix("\"")) || (target.hasPrefix("'") && target.hasSuffix("'")) {
+            guard target.count >= 2 else { return nil }
+            target = String(target.dropFirst().dropLast())
+        } else if target.contains(" ") || target.contains("\t") {
+            return nil
+        }
+        guard target.hasPrefix("/") else { return nil }
+        return target
+    }
+
+    private static func isVerifiedStayLidWrapper(atResolvedPath resolvedPath: String, currentExecutable: String?) -> Bool {
+        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0 && st.st_size <= 4096
+        else { return false }
+        var buf = [UInt8](repeating: 0, count: 4097)
+        var total = 0
+        while total < buf.count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: total), raw.count - total)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { break }
+            total += n
+        }
+        guard total > 0 && total <= 4096,
+              let text = String(bytes: buf[0..<total], encoding: .utf8),
+              let rawTarget = parseWrapperTarget(text)
+        else { return false }
+        let resolvedTarget = URL(fileURLWithPath: rawTarget).resolvingSymlinksInPath().path
+        return isVerifiedStayLidExecutable(resolvedTarget, currentExecutable: currentExecutable)
+    }
+
+    static func matchesStayLidCLI(atPath path: String, currentExecutable: String? = Bundle.main.executableURL?.resolvingSymlinksInPath().path) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        guard isRegularExecutable(atResolvedPath: resolved) else { return false }
+        if isVerifiedStayLidExecutable(resolved, currentExecutable: currentExecutable) { return true }
+        return isVerifiedStayLidWrapper(atResolvedPath: resolved, currentExecutable: currentExecutable)
+    }
+
+    private static func verifiedManagedSymlinkPath(
+        defaults: UserDefaults = UserDefaults.standard,
+        managedCandidates: [String] = managedCandidates
+    ) -> String? {
+        guard let path = defaults.string(forKey: managedPathKey),
+              managedCandidates.contains(path),
               let destination = defaults.string(forKey: managedDestinationKey),
-              (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) == destination
+              let storedIdentity = defaults.string(forKey: managedIdentityKey),
+              !storedIdentity.isEmpty,
+              (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) == destination,
+              fileIdentityString(symlinkAt: path) == storedIdentity
         else { return nil }
         return path
     }
 
+    static func detectState(
+        defaults: UserDefaults = UserDefaults.standard,
+        managedCandidates: [String] = managedCandidates,
+        searchPaths: [String] = externalSearchPaths,
+        currentExecutable: String? = Bundle.main.executableURL?.resolvingSymlinksInPath().path
+    ) -> CLIInstallState {
+        if let path = verifiedManagedSymlinkPath(defaults: defaults, managedCandidates: managedCandidates) {
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            if isRegularExecutable(atResolvedPath: resolved) {
+                return .managed(path: path)
+            }
+        }
+        for candidate in searchPaths {
+            if matchesStayLidCLI(atPath: candidate, currentExecutable: currentExecutable) {
+                return .external(path: candidate)
+            }
+        }
+        return .notInstalled
+    }
+
+    static var installedPath: String? {
+        if case .managed(let path) = detectState() { return path }
+        return nil
+    }
+
     @discardableResult
-    static func install() -> (path: String?, error: String?) {
-        guard let exe = Bundle.main.executablePath else { return (nil, L("Could not locate StayLid executable.", "无法定位 StayLid 可执行文件。")) }
+    static func install(
+        defaults: UserDefaults = UserDefaults.standard,
+        preferredPath: String = usrLocalPath,
+        fallbackPath: String = userLocalPath,
+        searchPaths: [String] = externalSearchPaths,
+        currentExecutable: String? = Bundle.main.executableURL?.resolvingSymlinksInPath().path ?? Bundle.main.executablePath
+    ) -> (path: String?, error: String?) {
+        let managed = [preferredPath, fallbackPath]
+        let current = detectState(defaults: defaults, managedCandidates: managed, searchPaths: searchPaths, currentExecutable: currentExecutable)
+        if let existing = current.path { return (existing, nil) }
+        guard let exe = currentExecutable else {
+            return (nil, L("Could not locate StayLid executable.", "无法定位 StayLid 可执行文件。"))
+        }
         let fm = FileManager.default
+        let preferredDir = (preferredPath as NSString).deletingLastPathComponent
         let target: String
-        if fm.isWritableFile(atPath: "/usr/local/bin") {
-            target = usrLocalPath
+        if fm.isWritableFile(atPath: preferredDir) {
+            target = preferredPath
         } else {
-            let dir = (userLocalPath as NSString).deletingLastPathComponent
+            let dir = (fallbackPath as NSString).deletingLastPathComponent
             do { try fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755]) }
             catch { return (nil, error.localizedDescription) }
-            target = userLocalPath
+            target = fallbackPath
         }
-        if installedPath == target { return (target, nil) }
         do {
             try fm.createSymbolicLink(atPath: target, withDestinationPath: exe)
-            UserDefaults.standard.set(target, forKey: managedPathKey)
-            UserDefaults.standard.set(exe, forKey: managedDestinationKey)
+            guard let identity = fileIdentityString(symlinkAt: target) else {
+                return (nil, L("Could not verify created CLI link.", "无法校验已创建的命令行链接。"))
+            }
+            defaults.set(target, forKey: managedPathKey)
+            defaults.set(exe, forKey: managedDestinationKey)
+            defaults.set(identity, forKey: managedIdentityKey)
             return (target, nil)
         } catch {
             return (nil, error.localizedDescription)
         }
     }
 
-    static func uninstall() {
-        guard let path = installedPath, Darwin.unlink(path) == 0 else { return }
-        UserDefaults.standard.removeObject(forKey: managedPathKey)
-        UserDefaults.standard.removeObject(forKey: managedDestinationKey)
+    private static func readlinkAt(dirFD: Int32, name: String) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        let n = Darwin.readlinkat(dirFD, name, &buf, Int(PATH_MAX))
+        guard n > 0 && n <= Int(PATH_MAX) else { return nil }
+        buf[n] = 0
+        return String(cString: buf)
+    }
+
+    static func uninstall(
+        defaults: UserDefaults = UserDefaults.standard,
+        managedCandidates: [String] = managedCandidates
+    ) {
+        guard let path = defaults.string(forKey: managedPathKey),
+              managedCandidates.contains(path),
+              let destination = defaults.string(forKey: managedDestinationKey),
+              let storedIdentity = defaults.string(forKey: managedIdentityKey),
+              !storedIdentity.isEmpty
+        else { return }
+        let parent = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty, name != ".", name != ".." else { return }
+        let dirFD = Darwin.open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return }
+        defer { Darwin.close(dirFD) }
+        var parentStat = stat(), linkStat = stat()
+        guard Darwin.fstat(dirFD, &parentStat) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR,
+              Darwin.fstatat(dirFD, name, &linkStat, AT_SYMLINK_NOFOLLOW) == 0,
+              (linkStat.st_mode & S_IFMT) == S_IFLNK,
+              readlinkAt(dirFD: dirFD, name: name) == destination
+        else { return }
+        let currentIdentity = "\(linkStat.st_dev):\(linkStat.st_ino):\(linkStat.st_birthtimespec.tv_sec):\(linkStat.st_birthtimespec.tv_nsec):\(parentStat.st_dev):\(parentStat.st_ino)"
+        guard currentIdentity == storedIdentity, Darwin.unlinkat(dirFD, name, 0) == 0 else { return }
+        defaults.removeObject(forKey: managedPathKey)
+        defaults.removeObject(forKey: managedDestinationKey)
+        defaults.removeObject(forKey: managedIdentityKey)
     }
 }
 
@@ -1127,7 +1376,11 @@ final class AppStore: NSObject, ObservableObject {
     @Published var state = StayLidState(); @Published var language = AppLanguage.current; @Published var appearance = AppAppearance.current
     @Published var loginItemStatus = 0; @Published var loginItemBusy = false
     @Published private(set) var hotkeyRegistered = false; @Published var shortcut: ShortcutSpec? = nil
-    @Published private(set) var cliLeaseLabels: [String] = []; @Published private(set) var cliInstalledPath: String? = CLIInstaller.installedPath
+    @Published private(set) var cliLeaseLabels: [String] = []
+    @Published private(set) var cliInstallState: CLIInstallState = .notInstalled
+    @Published private(set) var cliStateLoaded = false
+    @Published private(set) var cliBusy = false
+    private let cliQueue = DispatchQueue(label: "staylid.cli.installer")
     @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
     @Published var urlAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "urlAutomationEnabled") as? Bool ?? false { didSet { defaults.set(urlAutomationEnabled, forKey: "urlAutomationEnabled") } }
 
@@ -1457,12 +1710,61 @@ final class AppStore: NSObject, ObservableObject {
         guard !state.terminating, !state.uninstalled else { return }
         dispatch(.scheduleTick(windowID: state.schedule.activeWindowID(at: Date())))
     }
-    func installCLI() {
-        let res = CLIInstaller.install()
-        cliInstalledPath = CLIInstaller.installedPath
-        if let err = res.error { Alerts.ask(L("CLI Install Failed", "命令行工具安装失败"), err) }
+    func refreshCLIInstallState() {
+        cliQueue.async { [weak self] in
+            let latest = CLIInstaller.detectState()
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                if s.cliInstallState != latest { s.cliInstallState = latest }
+                if !s.cliStateLoaded { s.cliStateLoaded = true }
+            }
+        }
     }
-    func uninstallCLI() { CLIInstaller.uninstall(); cliInstalledPath = CLIInstaller.installedPath }
+    func installCLI() {
+        guard !cliBusy else { return }
+        cliBusy = true
+        cliQueue.async { [weak self] in
+            let res = CLIInstaller.install()
+            let latest = CLIInstaller.detectState()
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.cliBusy = false
+                s.cliStateLoaded = true
+                s.cliInstallState = latest
+                if let err = res.error {
+                    Alerts.ask(L("CLI Install Failed", "命令行工具安装失败"), err)
+                    return
+                }
+                guard let path = res.path else { return }
+                let displayPath = path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
+                let prompt = CLIInstaller.agentPrompt
+                let choice = Alerts.askWithCopyableText(
+                    L("staylid CLI Installed", "staylid 命令行已安装"),
+                    L("Installed at \(displayPath).\n\nUsing an AI coding agent (Claude Code, Codex, Cursor, Gemini)? Copy this prompt so it automatically uses StayLid task leases:", "已安装到 \(displayPath)。\n\n如果你使用 AI 编程助手（Claude Code、Codex、Cursor、Gemini），可复制下方提示词发给它，让它自动使用 StayLid 任务级保活："),
+                    copyableText: prompt,
+                    buttons: [L("Copy AI Agent Prompt", "复制 AI Agent 提示词"), L("Done", "完成")]
+                )
+                if choice == .alertFirstButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(prompt, forType: .string)
+                }
+            }
+        }
+    }
+    func uninstallCLI() {
+        guard !cliBusy else { return }
+        cliBusy = true
+        cliQueue.async { [weak self] in
+            CLIInstaller.uninstall()
+            let latest = CLIInstaller.detectState()
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.cliBusy = false
+                s.cliStateLoaded = true
+                s.cliInstallState = latest
+            }
+        }
+    }
     private func cliEnableError() -> String? {
         guard Privileged.anyRuleAvailable else { return "ERR missing_rule" }
         var sampled = state
@@ -1626,7 +1928,7 @@ final class AppStore: NSObject, ObservableObject {
         for i in 1...10 where backlight.isDimmed && !backlight.restore(wakeDisplay: Power.lidClosed != true) { if i < 10 { Thread.sleep(forTimeInterval: 0.3) } }
         if backlight.isDimmed { Alerts.ask(L("Could Not Restore Brightness", "屏幕亮度没能自动恢复"), L("If your built-in display looks dark, press the brightness keys on your keyboard.", "如果屏幕很暗或是黑的，请按键盘上的亮度键调亮。")) }
         let finish = { [self] in
-            surface?.dismiss(animated: false); cliServer.stop(); CLIInstaller.uninstall()
+            surface?.dismiss(animated: false); cliServer.stop(); cliQueue.sync { CLIInstaller.uninstall() }
             if let id = Bundle.main.bundleIdentifier { defaults.removePersistentDomain(forName: id) }; Log.removeAll()
             _ = unlink(CLIProtocol.supportDir.appendingPathComponent(".cli.sock.lock").path)
             _ = rmdir(CLIProtocol.supportDir.path)
@@ -2009,10 +2311,11 @@ struct Card<C: View>: View {
 
 struct CopyPill: View {
     let display: String, payload: String, copyHelp: String, a11y: String
+    var monospaced: Bool = true
     @State private var copied = false
     var body: some View {
         HStack(spacing: 6) {
-            Text(display).font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
+            Text(display).font(monospaced ? .system(size: 10.5, design: .monospaced) : .system(size: 10.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
             Button(action: {
                 NSPasteboard.general.clearContents(); NSPasteboard.general.setString(payload, forType: .string)
                 withAnimation(Motion.hintFade) { copied = true }
@@ -2632,7 +2935,7 @@ struct SettingsPage: View {
     @State private var shortcutError: String? = nil
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
@@ -2717,17 +3020,31 @@ struct SettingsPage: View {
                     }
                 }
                 VStack(spacing: 0) {
-                    let isInstalledCLI = store.cliInstalledPath != nil
-                    let isUserLocalCLI = store.cliInstalledPath == CLIInstaller.userLocalPath
-                    Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Terminal: staylid run -- <cmd>", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
-                        Button(action: { withAnimation(Motion.layoutAnim) { if isInstalledCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
-                            Text(isInstalledCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
-                        }.buttonStyle(Press(kind: .chip, radius: 11))
+                    let cliState = store.cliInstallState
+                    let isInstalledCLI = cliState.isInstalled
+                    let isManagedCLI = cliState.isManaged
+                    let isUserLocalCLI = cliState.path == CLIInstaller.userLocalPath
+                    let cliDisplayPath = cliState.path.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
+                    Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: cliDisplayPath ?? L("Terminal: staylid run -- <cmd>", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
+                        if cliState.isExternal {
+                            Text(L("Installed", "已安装"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Pal.awake.ink)
+                                .padding(.horizontal, 9).frame(height: 22)
+                                .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
+                                .help(L("Detected an existing staylid CLI at \(cliDisplayPath ?? ""). Manage it where it was installed (for example, Homebrew).", "检测到已安装的 staylid 命令行（\(cliDisplayPath ?? "")），请通过原安装方式（如 Homebrew 或手动路径）管理。"))
+                        } else {
+                            Button(action: { withAnimation(Motion.layoutAnim) { if isManagedCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
+                                Text(isManagedCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                            }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.cliStateLoaded || store.cliBusy)
+                        }
                     }.zIndex(1).help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
                     if isInstalledCLI {
                         VStack(alignment: .leading, spacing: 5) {
                             CopyPill(display: "staylid run -- <cmd>", payload: "staylid run -- ", copyHelp: L("Copy 'staylid run -- '", "复制命令前缀"), a11y: L("Copy CLI command prefix", "复制命令行前缀"))
                                 .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
+                            CopyPill(display: L("AI Agent Prompt", "AI Agent 提示词"), payload: CLIInstaller.agentPrompt, copyHelp: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), a11y: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), monospaced: false)
+                                .padding(.leading, 44).padding(.trailing, 12)
                             if isUserLocalCLI {
                                 Text(#"export PATH="$HOME/.local/bin:$PATH""#)
                                     .font(.system(size: 10.5, design: .monospaced))
@@ -2773,7 +3090,7 @@ struct SettingsPage: View {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
-        }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
+        }.onAppear { store.refreshLoginStatusAsync(); store.refreshCLIInstallState() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
 
@@ -2787,7 +3104,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)

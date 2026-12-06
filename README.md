@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
-  <img src="https://img.shields.io/badge/version-v1.2.0-green" alt="version">
+  <img src="https://img.shields.io/badge/version-v1.2.1-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
@@ -85,9 +85,9 @@ Installs both `StayLid.app` into `/Applications` and the `staylid` CLI binary in
 
 ### Download Pre-Built DMG
 
-1. Download **`StayLid_v1.2.0.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.2.0.dmg.sha256`:
+1. Download **`StayLid_v1.2.1.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.2.1.dmg.sha256`:
    ```bash
-   shasum -a 256 -c StayLid_v1.2.0.dmg.sha256
+   shasum -a 256 -c StayLid_v1.2.1.dmg.sha256
    ```
 2. Open the DMG and drag **StayLid.app** into **Applications**.
 3. Launch **StayLid** from Applications or Spotlight.
@@ -150,7 +150,7 @@ The repository ships a fail-closed Homebrew Cask template at [`packaging/homebre
 - **On-Demand Crash-Recovery Watchdog**: While StayLid is active, a tiny `--watchdog` helper (`~1.7 MB`, `0.0%` CPU, `0` idle wakeups) listens on a private pipe and restores normal sleep and dimmed brightness if the main app crashes or is force-quit (`kill -9`). See [Known Limits](#known-limits--safety-notes) for exact boundaries.
 
 ### `staylid` CLI & Task Leases
-Install the `staylid` symlink from **Settings → staylid CLI** (links into `/usr/local/bin/staylid` or `~/.local/bin/staylid`, tracking the managed link safely for clean removal). All CLI traffic travels over a private `0700`/`0600` per-user Unix domain socket authenticated with `getpeereid`.
+Install the `staylid` symlink from **Settings → staylid CLI** (links into `/usr/local/bin/staylid` or `~/.local/bin/staylid`, pops up a copyable AI Agent prompt on install, and also auto-detects existing Homebrew, manual, or agent-installed `staylid` binaries in common install locations and the app's inherited `PATH` while keeping one-click prompt copy in Settings). All CLI traffic travels over a private `0700`/`0600` per-user Unix domain socket authenticated with `getpeereid`.
 
 ```bash
 # Hold StayLid awake while a build or backup runs (foreground TTY & signals preserved)
@@ -257,7 +257,7 @@ All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug remind
 - **101** deterministic regression checks (`S1`–`S101`, including v1.2 DST, lease handoff, pause expiry, and one-shot edge cases)
 - **25,000** seeded random traces (**950,089** state transitions) + **112,507** pure-helper & bug-regression property checks (`B1`–`B34`, including differential oracles for `DailySchedule`, `URLCommand.parse`, and `formatRemaining`) across **44** step invariants (`I1`–`I44`)
 - **3,655,972** abstract core states (**262,115,516** transitions) explored via multi-core bit-packed BFS across three layers in **~5.8 s** total: **3A** v1.0.2 domain (**130,434** states), **3B** v1.1 thermal/AC-Only/relaunch domain (**2,992,322** states), and **3C** v1.2.0 composition domain covering Daily Schedule, CLI leases, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**533,216** states / **14,661,584** transitions, `stuck=0`)
-- **27** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
+- **30** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & lease lifecycle, pipe-gated `PIDWatcher`, fail-closed Cask template, CLI install detection & prompt, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
 These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 44 invariants, exact coverage boundaries, and defect log.
 
@@ -307,7 +307,7 @@ StayLid/
 ├── tests/
 │   └── verify/
 │       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B34 props & 3A/3B/3C multi-core BFS
-│       └── shell_checks.swift         # 27 shell, CLI socket, PIDWatcher, watchdog, vnode & IOKit checks
+│       └── shell_checks.swift         # 30 shell, CLI socket, CLI detect, PIDWatcher, watchdog & IOKit checks
 ├── docs/
 │   ├── AGENTS.md                      # CLI lease, status & URL automation guide for AI agents
 │   ├── VERIFICATION.md                # 44 invariants, 3A/3B/3C coverage boundaries & defect log
