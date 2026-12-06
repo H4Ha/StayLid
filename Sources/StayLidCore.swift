@@ -357,7 +357,7 @@ struct StayLidState: Equatable, Hashable {
     }
     @inline(__always) fileprivate mutating func releaseLastOwner<S: StayLidEffectSink>(reason: OffReason, sink: inout S) {
         guard !wantsAwake else { return }
-        shouldRestoreOnLaunch = false
+        shouldRestoreOnLaunch = false; clearTimer()
         if isEnabling {
             unownedEnableReason = reason
         } else if isOn {
@@ -555,7 +555,7 @@ enum URLCommand: Equatable {
             for i in 10..<n {
                 let c = buf[i]
                 if c == 63 { qIdx = i; break }
-                if c == 47 || c == 35 || c == 64 || c == 58 || c == 37 { return .fallback }
+                if c == 47 || c == 35 || c == 64 || c == 58 || c == 37 || c == 91 { return .fallback }
             }
             let hostLen = qIdx - 10
             guard hostLen > 0 else { return .hit(nil) }
@@ -944,8 +944,7 @@ enum StayLidCore {
                         if !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen { s.userHeld = false; s.clearTimer() }
                         if !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(sink: &sink) }
                     } else {
-                        if !s.shouldRestoreOnLaunch { s.userHeld = false; s.clearTimer() }
-                        s.scheduleHeldWindowID = nil; s.clearOneShot()
+                        s.userHeld = false; s.scheduleHeldWindowID = nil; if !s.shouldRestoreOnLaunch { s.clearTimer() }; s.clearOneShot()
                         if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; sink.emit(.dropCliLeases) }
                     }
                 }

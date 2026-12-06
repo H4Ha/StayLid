@@ -1125,9 +1125,11 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
             let acBlocked = before.schedule.acOnly && (wakeBat?.onBattery != false)
             if wakeOn != true && (effWid == nil || acBlocked) && fx.has(EffectMask.setSleepOn) { return 43 }
         }
+        // I44: no dangling awake owner while completely off, unpaused, idle, not restoring, and not terminating
+        if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.wantsAwake { return 44 }
     } else {
         // I30: uninstalled clears all v1.2 state
-        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable { return 30 }
+        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
     }
     return 0
 }
@@ -1505,7 +1507,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
         default: return nil
         }
     }
-    let urlHosts = ["on", "ON", "enable", "off", "disable", "toggle", "timer", "dim", "blackout", "until-open", "oneshot", "bogus"]
+    let urlHosts = ["on", "ON", "[on]", "enable", "off", "disable", "toggle", "timer", "dim", "blackout", "until-open", "oneshot", "bogus"]
     let urlQueries = ["", "?", "?m=1", "?minutes=60", "?MINUTES=99999", "?m=0", "?m=-5", "?m=+60", "?m=6%30", "?m=60&x=1", "?foo=60", "?m=999999999999999999999999", "/extra?m=30", "?m=30#frag"]
     for _ in 0..<3_000 {
         let sch = rng.int(10) == 0 ? "https" : (rng.bool() ? "staylid" : "StayLid")
@@ -1564,14 +1566,20 @@ func runPropertyTests(traceCount: Int = 25_000) {
         var fx3 = EffectMask()
         StayLidCore.reduceInto(&s3, event: .powerOffGraceElapsed(token: 1, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx3)
         guard !s3.terminating && !s3.isOn && !s3.userHeld && s3.deadline == nil else { propertyFailure = "B34d VIOLATED: powerOffGraceElapsed leaked deadline/userHeld"; return }
-        // B34e: failed manual enable while shouldRestoreOnLaunch preserves userHeld so CLI cannot inherit user deadline
+        // B34e: failed manual enable while shouldRestoreOnLaunch drops userHeld (I44), preserves S65 deadline, and a subsequent CLI session turns off cleanly
         var s4 = StayLidState()
-        s4.shouldRestoreOnLaunch = true; s4.userHeld = true; s4.deadline = 5600
+        s4.shouldRestoreOnLaunch = true; s4.userHeld = true; s4.deadline = 5600; s4.battery = BatteryReading(onBattery: false, percent: 100)
         s4.op = .enabling(safetyConsent: false, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
         var fx4 = EffectMask()
         StayLidCore.reduceInto(&s4, event: .enableCompleted(ok: false), now: 5000, sink: &fx4)
-        guard s4.userHeld && s4.shouldRestoreOnLaunch && s4.deadline == 5600 else { propertyFailure = "B34e VIOLATED: failed manual enable cleared userHeld while shouldRestoreOnLaunch stayed true"; return }
-        helperChecks += 4
+        guard !s4.userHeld && s4.shouldRestoreOnLaunch && s4.deadline == 5600 else { propertyFailure = "B34e1 VIOLATED: failed manual enable leaked userHeld or lost S65 deadline"; return }
+        StayLidCore.reduceInto(&s4, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 5001, sink: &fx4)
+        StayLidCore.reduceInto(&s4, event: .enableCompleted(ok: true), now: 5002, sink: &fx4)
+        guard s4.isOn && !s4.userHeld && !s4.shouldRestoreOnLaunch else { propertyFailure = "B34e2 VIOLATED: CLI session took over userHeld/shouldRestoreOnLaunch"; return }
+        StayLidCore.reduceInto(&s4, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5003, sink: &fx4)
+        StayLidCore.reduceInto(&s4, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 5004, sink: &fx4)
+        guard !s4.isOn && !s4.wantsAwake && !s4.shouldRestoreOnLaunch && s4.deadline == nil else { propertyFailure = "B34e3 VIOLATED: CLI session left StayLid on or kept stale deadline after lease ended"; return }
+        helperChecks += 6
     }
 }
 
@@ -2349,6 +2357,7 @@ func runV120FormalVerifier(maxStates: Int = 1_500_000) -> FormalResult {
                     // User / one-shot / manual-dim / CLI / schedule / safety / wake alphabet
                     if !step(.requestEnable(safetyConsent: false, timerDuration: nil)) { break }
                     if !step(.requestEnable(safetyConsent: false, timerDuration: 60)) { break }
+                    if !step(.setTimer(duration: 60)) { break }
                     if !step(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true)) { break }
                     if !step(.requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true)) { break }
                     if !step(.requestDisable) { break }
@@ -2471,7 +2480,7 @@ let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 print("=== StayLid v1.2.0 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B34, I1–I43): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B34, I1–I44): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,

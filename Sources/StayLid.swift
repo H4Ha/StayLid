@@ -239,32 +239,55 @@ enum CrashWatchdog {
 
 final class WatchdogController {
     static var enabled = false
+    private let lock = NSLock()
     private var proc: Process?, writeHandle: FileHandle?, lastFailure = Date.distantPast
-    var isArmed: Bool { proc?.isRunning == true && writeHandle != nil }
-    var hasWriter: Bool { writeHandle != nil }
+    var isArmed: Bool { lock.lock(); defer { lock.unlock() }; return proc?.isRunning == true && writeHandle != nil }
+    var hasWriter: Bool { lock.lock(); defer { lock.unlock() }; return writeHandle != nil }
     func arm(executableURL: URL? = Bundle.main.executableURL, arguments: [String] = [CrashWatchdog.flag]) {
         guard Self.enabled || executableURL != Bundle.main.executableURL else { return }
-        if let p = proc, p.isRunning, writeHandle != nil { return }
-        if writeHandle != nil { disarm() }
-        guard Date().timeIntervalSince(lastFailure) > 60, let url = executableURL else { return }
+        lock.lock()
+        if let p = proc, p.isRunning, writeHandle != nil { lock.unlock(); return }
+        if writeHandle != nil { lock.unlock(); disarm(); lock.lock() }
+        guard Date().timeIntervalSince(lastFailure) > 60, let url = executableURL else { lock.unlock(); return }
+        lock.unlock()
         let pipe = Pipe(), p = Process()
         let wfd = pipe.fileHandleForWriting.fileDescriptor, flags = fcntl(wfd, F_GETFD)
         guard flags != -1, fcntl(wfd, F_SETFD, flags | FD_CLOEXEC) != -1 else {
-            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close(); lastFailure = Date(); return
+            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
+            lock.lock(); lastFailure = Date(); lock.unlock(); return
         }
         p.executableURL = url; p.arguments = arguments
         p.standardInput = pipe.fileHandleForReading; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        do { try p.run(); try? pipe.fileHandleForReading.close(); proc = p; writeHandle = pipe.fileHandleForWriting }
-        catch { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close(); lastFailure = Date(); Log.write("⚠️ Watchdog launch failed: \(error.localizedDescription)") }
+        do {
+            try p.run(); try? pipe.fileHandleForReading.close()
+            lock.lock()
+            if proc?.isRunning == true && writeHandle != nil {
+                lock.unlock()
+                var c = CrashWatchdog.cleanByte; while Darwin.write(pipe.fileHandleForWriting.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
+                try? pipe.fileHandleForWriting.close()
+            } else {
+                proc = p; writeHandle = pipe.fileHandleForWriting
+                lock.unlock()
+            }
+        } catch {
+            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
+            lock.lock(); lastFailure = Date(); lock.unlock()
+            Log.write("⚠️ Watchdog launch failed: \(error.localizedDescription)")
+        }
     }
     func disarm() {
+        lock.lock()
         let wh = writeHandle; writeHandle = nil; proc = nil
+        lock.unlock()
         guard let wh = wh else { return }
         var c = CrashWatchdog.cleanByte; while Darwin.write(wh.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
         try? wh.close()
     }
     deinit {
-        if let wh = writeHandle { writeHandle = nil; proc = nil; try? wh.close() }
+        lock.lock()
+        let wh = writeHandle; writeHandle = nil; proc = nil
+        lock.unlock()
+        if let wh = wh { try? wh.close() }
     }
 }
 
@@ -1313,8 +1336,14 @@ final class AppStore: NSObject, ObservableObject {
             t.setEventHandler { [weak self] in self?.evaluateScheduleNow() }
             scheduleTimer = t; t.resume()
         }
-        if running && (state.isOn || state.isEnabling) { watchdog.arm() }
-        else if watchdog.hasWriter && (state.uninstalled || (!state.terminating && !state.isOn && !state.isEnabling && Power.sleepConfirmedEnabled)) { watchdog.disarm() }
+        if running && (state.isOn || state.isEnabling) {
+            if !watchdog.hasWriter { workQueue.async { [weak self] in self?.watchdog.arm() } }
+        } else if watchdog.hasWriter {
+            if state.uninstalled { watchdog.disarm() }
+            else if !state.terminating && !state.isOn && !state.isEnabling {
+                workQueue.async { [weak self] in guard let s = self, Power.sleepConfirmedEnabled else { return }; s.watchdog.disarm() }
+            }
+        }
         deadlineTimer?.cancel(); deadlineTimer = nil
         if running && panelVisible {
             if uiTimer == nil {
@@ -1340,7 +1369,7 @@ final class AppStore: NSObject, ObservableObject {
     private func execute(_ fx: StayLidEffect) {
         switch fx {
         case .persistState: persistState()
-        case .setSleepDisabled(let on): workQueue.async { [weak self] in let ok = Privileged.setSleepDisabled(on), conf = !on && Power.sleepConfirmedEnabled; DispatchQueue.main.async { self?.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: conf)) } }
+        case .setSleepDisabled(let on): workQueue.async { [weak self] in if on { self?.watchdog.arm() }; let ok = Privileged.setSleepDisabled(on), conf = !on && Power.sleepConfirmedEnabled; DispatchQueue.main.async { self?.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: conf)) } }
         case .syncDisableSleepOnExit(let interactive):
             persistState()
             if !Privileged.setSleepDisabled(false) && !Power.sleepConfirmedEnabled, interactive {
@@ -1705,7 +1734,7 @@ enum Motion {
     static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .spring(response: 0.20, dampingFraction: 0.74) }
     static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.86) }
     static var badgeIn: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: 0.18) }
-    static var drawerSlide: AnyTransition { reduce ? .opacity : AnyTransition.opacity.combined(with: .move(edge: .top)) }
+    static var drawerSlide: AnyTransition { .opacity }
     static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 10 : -10).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -10 : 10).combined(with: .opacity)) }
 }
 
@@ -1717,7 +1746,7 @@ final class PanelUI: ObservableObject {
     @Published var page: PanelPage = .home; @Published var navForward = true; @Published var drawerOpen = false; @Published var customMode = 0
     @Published var customMinutes: Int { didSet { UserDefaults.standard.set(customMinutes, forKey: "customDurationMinutes") } }
     @Published var untilMinuteOfDay: Int { didSet { UserDefaults.standard.set(untilMinuteOfDay, forKey: "customUntilMinuteOfDay") } }
-    @Published var needsScroll = false; @Published var showKeyHints = false; @Published var recorderArmed = false; @Published var a11yEpoch = 0
+    @Published var showKeyHints = false; @Published var recorderArmed = false; @Published var a11yEpoch = 0
     var onHeight: ((CGFloat) -> Void)?
     init() {
         let d = UserDefaults.standard; customMinutes = max(1, min(1440, d.object(forKey: "customDurationMinutes") as? Int ?? 90))
@@ -1725,9 +1754,9 @@ final class PanelUI: ObservableObject {
     }
     func reportHeight(_ h: CGFloat, for src: PanelPage) { if src == page && h > 10 { onHeight?(h) } }
     func nav(_ to: PanelPage, forward: Bool) { navForward = forward; showKeyHints = false; recorderArmed = false; withAnimation(Motion.morphAnim) { drawerOpen = false; page = to } }
-    func toggleDrawer() { withAnimation(Motion.morphAnim) { drawerOpen.toggle() } }
-    func closeDrawer() { if drawerOpen { withAnimation(Motion.morphAnim) { drawerOpen = false } } }
-    func resetForNextOpen() { drawerOpen = false; page = .home; navForward = true; needsScroll = false; showKeyHints = false; recorderArmed = false }
+    func toggleDrawer() { drawerOpen.toggle() }
+    func closeDrawer() { if drawerOpen { drawerOpen = false } }
+    func resetForNextOpen() { drawerOpen = false; page = .home; navForward = true; showKeyHints = false; recorderArmed = false }
 }
 
 final class StatusPanel: NSPanel {
@@ -1749,15 +1778,22 @@ final class StatusPanel: NSPanel {
 
 final class FirstMouseHostingView<V: View>: NSHostingView<V> { override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } }
 final class WindowBorderView: NSView {
+    override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true; needsDisplay = true }
+    required init?(coder: NSCoder) { fatalError() }
+    override var wantsUpdateLayer: Bool { true }
     override func hitTest(_ p: NSPoint) -> NSView? { nil }
-    override func draw(_ r: NSRect) { Pal.windowStrokeNS.setStroke(); let p = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Pal.windowRadius - 0.5, yRadius: Pal.windowRadius - 0.5); p.lineWidth = 1; p.stroke() }
+    override func updateLayer() {
+        layer?.cornerRadius = Pal.windowRadius; layer?.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance { self.layer?.borderColor = Pal.windowStrokeNS.cgColor }
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
 
 final class StatusPanelController {
     private let panel: StatusPanel, hosting: FirstMouseHostingView<PanelRoot>, statusItem: NSStatusItem
     private weak var store: AppStore?; let ui = PanelUI()
     private var globalMon: Any?, localMon: Any?, flagsMon: Any?, cmdHoldWork: DispatchWorkItem?, observers: [NSObjectProtocol] = []
-    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, shownX: CGFloat?, requestedFrame: NSRect?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
+    private var generation = 0, closing = false, contentHeight: CGFloat = 228, panelMaxHeight: CGFloat = 720, shownTop: CGFloat?, shownX: CGFloat?, requestedFrame: NSRect?, pendingResizeHeight: CGFloat?, suppressedEventNum: Int?, suppressedAt: CFTimeInterval = 0
     private weak var shownScreen: NSScreen?
     var isShown: Bool { panel.isVisible && !closing }
 
@@ -1815,8 +1851,8 @@ final class StatusPanelController {
     }
     func show() {
         guard !isShown, Alerts.modalDepth == 0 else { return }
-        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; panel.ignoresMouseEvents = false
-        let (f, scr) = resolvePanelFrame(height: contentHeight), scroll = contentHeight > panelMaxHeight + 0.5; if ui.needsScroll != scroll { ui.needsScroll = scroll }
+        clearSuppressedToggle(); generation &+= 1; let gen = generation; closing = false; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; pendingResizeHeight = nil; panel.ignoresMouseEvents = false
+        let (f, scr) = resolvePanelFrame(height: contentHeight)
         shownTop = f.maxY; shownX = f.minX; shownScreen = scr; requestedFrame = f
         let anim = !Motion.reduce
         let startFrame = anim ? f.offsetBy(dx: 0, dy: 6) : f
@@ -1832,7 +1868,7 @@ final class StatusPanelController {
                 c.timingFunction = Motion.openCurve
                 c.allowsImplicitAnimation = true
                 panel.animator().alphaValue = 1
-                panel.animator().setFrame(f, display: true)
+                panel.animator().setFrame(f, display: false)
             }, completionHandler: { [weak self] in
                 guard let s = self, s.generation == gen, s.isShown else { return }
                 s.panel.invalidateShadow()
@@ -1845,7 +1881,7 @@ final class StatusPanelController {
     }
     func dismiss(animated: Bool = true) {
         guard (panel.isVisible || closing), (!closing || !animated) else { return }
-        generation &+= 1; let gen = generation; closing = true; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; panel.ignoresMouseEvents = true
+        generation &+= 1; let gen = generation; closing = true; shownTop = nil; shownX = nil; shownScreen = nil; requestedFrame = nil; pendingResizeHeight = nil; panel.ignoresMouseEvents = true
         removeMonitors(); statusItem.button?.highlight(false); store?.panelVisibilityChanged(false)
         RunLoop.main.perform(inModes: [.default]) { [weak self] in if let s = self, !s.isShown { s.statusItem.button?.highlight(false) } }
         let finish = { [weak self] in
@@ -1864,33 +1900,42 @@ final class StatusPanelController {
                 c.timingFunction = Motion.closeCurve
                 c.allowsImplicitAnimation = true
                 panel.animator().alphaValue = 0
-                panel.animator().setFrame(endFrame, display: true)
+                panel.animator().setFrame(endFrame, display: false)
             }, completionHandler: finish)
         } else { finish() }
     }
     private func contentHeightDidChange(_ raw: CGFloat) {
-        let target = max(180, ceil(raw)), (f, _) = resolvePanelFrame(height: target), scroll = target > panelMaxHeight + 0.5
-        if ui.needsScroll != scroll { DispatchQueue.main.async { [weak self] in if let s = self, s.ui.needsScroll != scroll { s.ui.needsScroll = scroll } } }
+        let target = max(180, ceil(raw))
         contentHeight = target
-        guard isShown, requestedFrame != f else { return }
-        requestedFrame = f
-        if !Motion.reduce {
-            let gen = generation
-            NSAnimationContext.runAnimationGroup({ c in
-                c.duration = Motion.layoutDur
-                c.timingFunction = Motion.layoutCurve
-                c.allowsImplicitAnimation = true
-                panel.animator().setFrame(f, display: true)
-            }, completionHandler: { [weak self] in
-                guard let s = self, s.generation == gen, s.isShown else { return }
+        guard isShown else { return }
+        let shouldSchedule = pendingResizeHeight == nil
+        pendingResizeHeight = target
+        guard shouldSchedule else { return }
+        let gen = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self, let h = s.pendingResizeHeight else { return }
+            s.pendingResizeHeight = nil
+            guard s.generation == gen, s.isShown else { return }
+            let (f, _) = s.resolvePanelFrame(height: h)
+            guard s.requestedFrame != f else { return }
+            s.requestedFrame = f
+            if !Motion.reduce {
+                NSAnimationContext.runAnimationGroup({ c in
+                    c.duration = Motion.layoutDur
+                    c.timingFunction = Motion.layoutCurve
+                    c.allowsImplicitAnimation = true
+                    s.panel.animator().setFrame(f, display: false)
+                }, completionHandler: { [weak self] in
+                    guard let s = self, s.generation == gen, s.isShown else { return }
+                    s.panel.invalidateShadow()
+                })
+            } else {
+                NSAnimationContext.runAnimationGroup { c in
+                    c.duration = 0
+                    s.panel.animator().setFrame(f, display: false)
+                }
                 s.panel.invalidateShadow()
-            })
-        } else {
-            NSAnimationContext.runAnimationGroup { c in
-                c.duration = 0
-                panel.animator().setFrame(f, display: true)
             }
-            panel.invalidateShadow()
         }
     }
     private func resolvePanelFrame(height pref: CGFloat) -> (NSRect, NSScreen?) {
@@ -2191,7 +2236,8 @@ struct HeroModel {
     init(state s: StayLidState, visual: DisplayPhase, backlightWarning: Bool) {
         switch visual {
         case .on, .turningOff:
-            let sub = backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行")))
+            let oneShotSub = s.autoOffOnLidOpen ? (s.lidClosedSeenWhileArmed ? L("Lid closed · auto-off on reopen", "已合盖 · 再次开盖后自动关闭") : L("Close lid · auto-off on reopen", "待合盖 · 再次开盖后自动关闭")) : nil
+            let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed · external display", "已合盖 · 使用外接显示器") : (s.backlightDimmed ? L("Lid closed · display off", "已合盖 · 屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
         case .turningOn: self.init(tone: Pal.awake, owl: .on, symbol: nil, title: L("Turning On…", "正在开启…"), subtitle: L("Applying…", "正在应用…"), resumeLabel: nil, resumePrimary: false)
         case .pausedThermal: self.init(tone: Pal.thermal, owl: .paused, symbol: "thermometer", title: L("Paused · Overheating", "过热已暂停"), subtitle: L("Resumes at Fair or lower", "降到「偏热」或更低后自动恢复"), resumeLabel: L("Resume Anyway", "仍然恢复"), resumePrimary: false)
@@ -2272,11 +2318,10 @@ struct PanelRoot: View {
             case .settings: SettingsPage(store: store, ui: ui).background(PageHeightProbe(page: .settings, activePage: ui.page) { ui.reportHeight($0, for: .settings) }).transition(Motion.pageTransition(forward: ui.navForward))
             case .about: AboutPage(store: store, ui: ui).background(PageHeightProbe(page: .about, activePage: ui.page) { ui.reportHeight($0, for: .about) }).transition(Motion.pageTransition(forward: ui.navForward))
             }
-        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).animation(Motion.layoutAnim, value: ui.page).id(ui.a11yEpoch)
-        Group {
-            if ui.needsScroll { ScrollView(.vertical, showsIndicators: false) { stack }.frame(width: Pal.panelWidth, alignment: .top).frame(maxHeight: .infinity, alignment: .top) }
-            else { Color.clear.frame(width: Pal.panelWidth).frame(maxHeight: .infinity).overlay(stack, alignment: .top).clipped() }
-        }
+        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).id(ui.a11yEpoch)
+        ScrollView(.vertical, showsIndicators: false) { stack }
+            .frame(width: Pal.panelWidth, alignment: .top)
+            .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -2293,7 +2338,7 @@ struct HomePage: View {
         let s = store.state, model = HeroModel(state: s, visual: visual, backlightWarning: backlightWarning)
         let canDim = s.isOn && s.lidClosed != true && store.backlight.available
         let showLast = !s.isOn && !s.isPaused && !ui.drawerOpen && s.lastSession != nil
-        let layoutKey = "\(visual)-\(canDim)-\(s.deadline != nil)-\(ui.drawerOpen)-\(!store.cliLeaseLabels.isEmpty)-\(showLast)-\(s.isOn && backlightWarning)"
+        let layoutKey = "\(visual)-\(canDim)-\(s.deadline != nil)-\(s.autoOffOnLidOpen)-\(s.lidClosedSeenWhileArmed)-\(ui.drawerOpen)-\(!store.cliLeaseLabels.isEmpty)-\(showLast)-\(s.isOn && backlightWarning)"
         VStack(alignment: .leading, spacing: 0) {
             statusTile(s, model).padding(.top, 12).padding(.horizontal, 12)
             powerLine(s)
@@ -2334,6 +2379,7 @@ struct HomePage: View {
                 .help(s.isOn ? L("Click or press Space to turn off. macOS still locks the screen after idle while your tasks keep running.", "点击或按空格关闭。闲置后 macOS 仍会按系统设置锁屏，后台任务不受影响。") : L("Turn on or off (Space)", "开启或关闭（空格）")).accessibility(label: Text(L("Keep awake with lid closed", "合盖保持运行"))).accessibility(value: Text("\(model.title). \(model.subtitle)")).accessibility(hint: Text(L("Turns StayLid on or off", "开启或关闭 StayLid")))
                 .onAppear { busyWork?.cancel(); busyWork = nil; showBusy = s.isBusy }.onDisappear { busyWork?.cancel(); busyWork = nil }
                 .onChange(of: s.isBusy) { b in busyWork?.cancel(); busyWork = nil; if b { let w = DispatchWorkItem { if store.state.isBusy { showBusy = true } }; busyWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w) } else { showBusy = false } }
+                .zIndex(1)
 
             if let resume = model.resumeLabel {
                 HStack(spacing: 8) {
@@ -2373,7 +2419,7 @@ struct HomePage: View {
                     }.buttonStyle(Press(kind: .plain, radius: 0, dimsWhenDisabled: false)).disabled(s.isBusy)
                         .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
                         .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
-                }.clipped().transition(Motion.drawerSlide)
+                }.transition(Motion.drawerSlide)
             }
         }
     }
@@ -2431,12 +2477,12 @@ struct HomePage: View {
             Card(pad: 0) {
                 if let dl = s.deadline { countdown(dl, s, model).transition(.opacity) }
                 else {
-                    presets(s).transition(.opacity)
+                    presets(s).zIndex(1).transition(.opacity)
                     if ui.drawerOpen {
                         VStack(spacing: 0) {
                             Rectangle().fill(Pal.hairline).frame(height: 1)
                             drawer(s)
-                        }.clipped().transition(Motion.drawerSlide)
+                        }.transition(Motion.drawerSlide)
                     }
                 }
             }
@@ -2473,18 +2519,18 @@ struct HomePage: View {
                     Button(action: { store.dispatch(.setAutoOffOnLidOpen(false)) }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(s.lidClosedSeenWhileArmed ? L("Auto-Off on Reopen", "再开盖即关") : L("Auto-Off on Reopen", "待合盖 · 再开盖即关")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("Cancel auto-off on lid open (O)", "取消开盖自动关闭（O）")).accessibility(label: Text(L("Cancel auto-off on lid open", "取消开盖自动关闭")))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("Armed: closes lid → stays awake → turns off automatically when you reopen it. Click to cancel (O).", "已开启单次合盖：下次合盖期间保持运行，再开盖时自动关闭。点击取消（O）。")).accessibility(label: Text(L("Cancel auto-off on lid reopen", "取消单次合盖自动关闭")))
                 } else if !s.isPaused {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
                             Image(systemName: "laptopcomputer").font(.system(size: 10.5, weight: .medium))
-                            Text(L("Until Lid Opens", "开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            Text(L("This Close Only", "合盖一次 · 开盖即关")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }.foregroundColor(Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 12, dimsWhenDisabled: false)).padding(.leading, -8).disabled(s.isBusy).keyHint("O", ui.showKeyHints)
-                        .help(s.isOn ? L("Turn off automatically next time the lid opens (O)", "下次开盖时自动关闭（O）") : L("Turn StayLid on now, and turn it off automatically next time you open the lid (O)", "单次开启：合盖期间保持运行，下次开盖时自动关闭（O）"))
+                        .help(s.isOn ? L("One-shot mode: stays awake the next time you close the lid, then turns StayLid off automatically when you reopen it (O).", "单次合盖模式：本次合盖期间保持运行，等你下次再打开盖子时自动关闭（O）。") : L("One-shot mode: turns StayLid on for your next lid close, then turns off automatically when you reopen the lid (O).", "单次合盖模式：开启并在下次合盖期间保持运行，再打开盖子时自动关闭 StayLid（O）。"))
                 }
                 Spacer(minLength: 6)
                 Button(action: { ui.toggleDrawer() }) {
@@ -2598,8 +2644,9 @@ struct SettingsPage: View {
 
             Card(title: L("Schedule & Automation", "日程与自动化")) {
                 VStack(spacing: 0) {
-                    Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.morphAnim) { store.updateSchedule(next) } }))
-                        .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : nil, divider: !s.schedule.enabled))
+                    Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.layoutAnim) { store.updateSchedule(next) } }))
+                        .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Auto on/off on a daily window", "按固定时间段自动开启与关闭"), divider: !s.schedule.enabled))
+                        .zIndex(1)
                         .help(L("Automatically turn StayLid on and off on a daily, weekday, or weekend window.", "按每天、工作日或周末的固定时间段自动开启与关闭 StayLid。"))
                     if s.schedule.enabled {
                         VStack(spacing: 8) {
@@ -2623,17 +2670,17 @@ struct SettingsPage: View {
                             }.padding(.horizontal, 12)
                             Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
                                 .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
-                        }.clipped().transition(Motion.drawerSlide)
+                        }.transition(Motion.drawerSlide)
                     }
                 }
                 VStack(spacing: 0) {
                     let isInstalledCLI = store.cliInstalledPath != nil
                     let isUserLocalCLI = store.cliInstalledPath == CLIInstaller.userLocalPath
                     Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: store.cliInstalledPath.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") } ?? L("Run staylid run -- <cmd> in Terminal", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
-                        Button(action: { withAnimation(Motion.morphAnim) { if isInstalledCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
+                        Button(action: { withAnimation(Motion.layoutAnim) { if isInstalledCLI { store.uninstallCLI() } else { store.installCLI() } } }) {
                             Text(isInstalledCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                         }.buttonStyle(Press(kind: .chip, radius: 11))
-                    }.help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
+                    }.zIndex(1).help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
                     if isInstalledCLI {
                         VStack(alignment: .leading, spacing: 5) {
                             CopyPill(display: "staylid run -- <cmd>", payload: "staylid run -- ", copyHelp: L("Copy 'staylid run -- '", "复制命令前缀"), a11y: L("Copy CLI command prefix", "复制命令行前缀"))
@@ -2645,16 +2692,17 @@ struct SettingsPage: View {
                                     .padding(.leading, 44).padding(.trailing, 12)
                             }
                             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
-                        }.clipped().transition(Motion.drawerSlide)
+                        }.transition(Motion.drawerSlide)
                     }
                 }
                 VStack(spacing: 0) {
-                    Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.morphAnim) { store.urlAutomationEnabled = v } }))
+                    Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.layoutAnim) { store.urlAutomationEnabled = v } }))
                         .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
+                        .zIndex(1)
                         .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
                     if store.urlAutomationEnabled {
                         CopyPill(display: "staylid://on?minutes=60", payload: "staylid://on?minutes=60", copyHelp: L("Copy Example URL", "复制示例链接"), a11y: L("Copy example URL", "复制示例链接"))
-                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).clipped().transition(Motion.drawerSlide)
+                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).transition(Motion.drawerSlide)
                     }
                 }
             }.padding(.horizontal, 12)
@@ -2665,6 +2713,7 @@ struct SettingsPage: View {
                 if #available(macOS 13.0, *) {
                     Toggle(L("Launch at Login", "开机自动启动"), isOn: Binding(get: { store.loginItemStatus == 1 }, set: { _ in store.toggleLoginItem() }))
                         .toggleStyle(RowSwitch(symbol: "person.crop.circle", title: L("Launch at Login", "开机自动启动"), badge: store.loginItemStatus == 2 ? L("Needs Approval", "待允许") : nil, busy: store.loginItemBusy)).disabled(store.loginItemBusy)
+                        .animation(Motion.hintFade, value: store.loginItemStatus)
                         .help(store.loginItemStatus == 2 ? L("Click to allow StayLid in System Settings → General → Login Items.", "点按后在「系统设置 → 通用 → 登录项」中允许 StayLid。") : "")
                 } else {
                     Row(symbol: "person.crop.circle", title: L("Launch at Login", "开机自动启动"), subtitle: L("Add StayLid in Users & Groups → Login Items", "请在「用户与群组 → 登录项」中添加 StayLid")) {
@@ -2681,7 +2730,7 @@ struct SettingsPage: View {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 10)
-        }.animation(Motion.layoutAnim, value: "\(s.schedule.enabled)-\(store.cliInstalledPath != nil)-\(store.urlAutomationEnabled)-\(store.loginItemStatus)").onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
+        }.onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
 
