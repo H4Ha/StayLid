@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
 **StayLid** 是一款纯 Swift 编写的 macOS 菜单栏工具与命令行程序，无需外接显示器或电源欺骗器，即可让 MacBook 在合盖后继续运行。合上屏幕时，StayLid 会通过 macOS 的 `DisplayServices` 框架将内建屏幕背光降为零；打开屏幕时，原本亮度即刻恢复。
 
-整体交互贴近 macOS 原生控制中心：点击即开且不抢占当前应用焦点，支持开盖主动息屏、一次性「开盖自动关」、每日定时日程、拔电防忘交互通知、合盖立即锁屏与任务级 `staylid` 命令行保活，内置低电量、过热保护与崩溃恢复看门狗，零第三方依赖、全程零联网。
+整体交互贴近 macOS 原生控制中心：点击即开且不抢占当前应用焦点，支持开盖主动息屏、「单次合盖」、每日定时日程、拔电防忘交互通知、合盖立即锁屏与任务级 `staylid` 命令行保活，内置低电量、过热保护与崩溃恢复看门狗，零第三方依赖、全程零联网。
 
 ---
 
@@ -190,7 +190,7 @@ staylid version
 | `staylid://on` | 不限时开启 |
 | `staylid://on?minutes=60` | 开启并定时 60 分钟 |
 | `staylid://timer?minutes=90` | 设置或更新 90 分钟定时 |
-| `staylid://until-open` | 开启一次性「开盖自动关」 |
+| `staylid://until-open` | 开启「单次合盖」模式 |
 | `staylid://dim` | 立即熄灭内建屏幕 |
 | `staylid://off` | 关闭并恢复正常休眠 |
 | `staylid://toggle` | 切换当前开关状态 |

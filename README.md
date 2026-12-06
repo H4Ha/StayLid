@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
 **StayLid** is a pure-Swift macOS menu bar utility and CLI that keeps your MacBook awake when you close the lid, without needing an external monitor or power dongle. Close the screen, and StayLid turns the built-in backlight off via macOS's `DisplayServices` framework; open the lid, and your original brightness returns right away.
 
-Designed to feel like a native macOS Control Center module, StayLid opens instantly without stealing focus from your current app, supports open-lid blackout, one-shot "until lid opens", daily schedules, interactive unplug reminders, lock-on-lid-close, and task-scoped `staylid` CLI leases, while guarding your Mac against low battery and overheating with zero third-party dependencies and zero network traffic.
+Designed to feel like a native macOS Control Center module, StayLid opens instantly without stealing focus from your current app, supports open-lid blackout, one-shot "Until Lid Reopens", daily schedules, interactive unplug reminders, lock-on-lid-close, and task-scoped `staylid` CLI leases, while guarding your Mac against low battery and overheating with zero third-party dependencies and zero network traffic.
 
 ---
 
