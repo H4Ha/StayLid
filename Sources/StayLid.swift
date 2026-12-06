@@ -11,28 +11,26 @@ import ServiceManagement
 import SwiftUI
 import UserNotifications
 
-enum AppLanguage: String, CaseIterable {
-    case system, en, zh
-    static let key = "appLanguage"
-    static var current: AppLanguage {
-        get { UserDefaults.standard.string(forKey: key).flatMap(Self.init) ?? .system }
-        set { if newValue == .system { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue.rawValue, forKey: key) } }
+protocol StoredSetting: RawRepresentable where RawValue == String {
+    static var key: String { get }
+    static var defaultValue: Self { get }
+}
+extension StoredSetting {
+    static var current: Self {
+        get { UserDefaults.standard.string(forKey: key).flatMap(Self.init) ?? defaultValue }
+        set { if newValue == defaultValue { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue.rawValue, forKey: key) } }
     }
+}
+enum AppLanguage: String, CaseIterable, StoredSetting {
+    case system, en, zh
+    static let key = "appLanguage", defaultValue: AppLanguage = .system
     static var resolved: AppLanguage { current != .system ? current : ((Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true) ? .zh : .en) }
 }
-enum AppAppearance: String, CaseIterable {
+enum AppAppearance: String, CaseIterable, StoredSetting {
     case system, light, dark
-    static let key = "appAppearance"
-    static var current: AppAppearance {
-        get { UserDefaults.standard.string(forKey: key).flatMap(Self.init) ?? .system }
-        set { if newValue == .system { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(newValue.rawValue, forKey: key) } }
-    }
+    static let key = "appAppearance", defaultValue: AppAppearance = .system
     var nsAppearance: NSAppearance? {
-        switch self {
-        case .system: return nil
-        case .light: return NSAppearance(named: .aqua)
-        case .dark: return NSAppearance(named: .darkAqua)
-        }
+        switch self { case .system: return nil; case .light: return NSAppearance(named: .aqua); case .dark: return NSAppearance(named: .darkAqua) }
     }
 }
 func L(_ en: String, _ zh: String) -> String { AppLanguage.resolved == .zh ? zh : en }
@@ -80,13 +78,16 @@ enum Log {
 
 enum Power {
     static let rootDomain: io_service_t = IOServiceGetMatchingService(0, IOServiceMatching("IOPMrootDomain"))
-    private static func boolProp(_ key: String) -> Bool? {
-        guard rootDomain != 0, let v = IORegistryEntryCreateCFProperty(rootDomain, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
+    private static let kClamshell: CFString = "AppleClamshellState" as CFString
+    private static let kClamshellCausesSleep: CFString = "AppleClamshellCausesSleep" as CFString
+    private static let kSleepDisabled: CFString = "SleepDisabled" as CFString
+    @inline(__always) private static func boolProp(_ key: CFString) -> Bool? {
+        guard rootDomain != 0, let v = IORegistryEntryCreateCFProperty(rootDomain, key, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
         return (v as? Bool) ?? (v as? NSNumber)?.boolValue
     }
-    static var lidClosed: Bool? { boolProp("AppleClamshellState") }
-    static var clamshellCausesSleep: Bool { boolProp("AppleClamshellCausesSleep") ?? true }
-    static var sleepDisabledFast: Bool? { boolProp("SleepDisabled") }
+    static var lidClosed: Bool? { boolProp(kClamshell) }
+    static var clamshellCausesSleep: Bool { boolProp(kClamshellCausesSleep) ?? true }
+    static var sleepDisabledFast: Bool? { boolProp(kSleepDisabled) }
     static var sleepDisabledReading: Bool? {
         if let v = sleepDisabledFast { return v }
         for line in run("/usr/bin/pmset", ["-g"]).output.split(separator: "\n") {
@@ -1217,7 +1218,7 @@ final class AppStore: NSObject, ObservableObject {
         urlQueue.removeFirst()
         switch next.cmd {
         case .on(let m): if let m = m { startTimer(duration: TimeInterval(m * 60)) } else if !state.isOn { enableWithChecks(timerDuration: nil) }
-        case .off: if state.isOn { dispatch(.requestDisable) } else if state.isPaused { dispatch(.cancelSafetyPause) }
+        case .off: if state.isOn { dispatch(.requestDisable) } else { dispatch(.cancelSafetyPause) }
         case .toggle: toggleFromUser()
         case .timer(let m): startTimer(duration: TimeInterval(m * 60))
         case .dim: dimScreenNow(confirmFirstTime: false)
@@ -1656,7 +1657,7 @@ final class AppStore: NSObject, ObservableObject {
 
 // MARK: - Design System (Quiet Instrument — Claude Opus 5.5 Spec)
 
-struct Tone { let fill, washTop, washBot, rim, rimHover, ink, onFill, glow: Color; let glowR, glowY: CGFloat; let lightDiscRim: Bool }
+struct Tone { let fill, ink, onFill, glow: Color; let glowR, glowY: CGFloat; let lightDiscRim: Bool }
 
 enum Pal {
     static let panelWidth: CGFloat = 316, windowRadius: CGFloat = 14, tileRadius: CGFloat = 12, ctrlRadius: CGFloat = 8, menuGap: CGFloat = 6, edgeMargin: CGFloat = 8
@@ -1674,14 +1675,14 @@ enum Pal {
     static let primary = Color(NSColor.labelColor), secondary = dyn(NSColor.black.withAlphaComponent(0.60), NSColor.white.withAlphaComponent(0.60))
     static var tertiary: Color { highContrast ? secondary : dyn(NSColor.black.withAlphaComponent(0.42), NSColor.white.withAlphaComponent(0.40)) }
     static let accent = Color(NSColor.controlAccentColor), danger = dyn(hex(0xB42318), hex(0xFF8074)), cta = Color(hex(0x0B7F52)), ctaHover = Color(hex(0x096D46)), ctaPress = Color(hex(0x075C3B))
-    private static func tone(_ fl: UInt32, _ fd: UInt32, _ iL: UInt32, _ iD: UInt32, _ onF: UInt32, _ wL: CGFloat, _ wD: CGFloat, _ rL: CGFloat, _ rD: CGFloat, _ gL: CGFloat, _ gD: CGFloat, _ gR: CGFloat, _ gY: CGFloat, lightRim: Bool = false) -> Tone {
-        Tone(fill: dyn(hex(fl), hex(fd)), washTop: dyn(hex(fl, wL), hex(fd, wD)), washBot: dyn(hex(fl, wL * 0.4), hex(fd, wD * 0.4)), rim: dyn(hex(fl, rL), hex(fd, rD)), rimHover: dyn(hex(fl, rL + 0.08), hex(fd, rD + 0.08)), ink: dyn(hex(iL), hex(iD)), onFill: Color(hex(onF)), glow: dyn(hex(fl, gL), hex(fd, gD)), glowR: gR, glowY: gY, lightDiscRim: lightRim)
+    private static func tone(_ fl: UInt32, _ fd: UInt32, _ iL: UInt32, _ iD: UInt32, _ onF: UInt32, _ gL: CGFloat, _ gD: CGFloat, _ gR: CGFloat, _ gY: CGFloat, lightRim: Bool = false) -> Tone {
+        Tone(fill: dyn(hex(fl), hex(fd)), ink: dyn(hex(iL), hex(iD)), onFill: Color(hex(onF)), glow: dyn(hex(fl, gL), hex(fd, gD)), glowR: gR, glowY: gY, lightDiscRim: lightRim)
     }
-    static let neutral = Tone(fill: dyn(NSColor.black.withAlphaComponent(0.07), NSColor.white.withAlphaComponent(0.14)), washTop: .clear, washBot: .clear, rim: tileRim, rimHover: dyn(NSColor.black.withAlphaComponent(0.14), NSColor.white.withAlphaComponent(0.15)), ink: primary, onFill: primary.opacity(0.85), glow: dyn(NSColor.black.withAlphaComponent(0.06), .clear), glowR: 1, glowY: 0.5, lightDiscRim: false)
-    static let awake = tone(0x0E9A63, 0x12A068, 0x066B43, 0x45D79C, 0xFFFFFF, 0.08, 0.12, 0.22, 0.28, 0.35, 0.50, 7, 1)
-    static let battery = tone(0xF2A93B, 0xF2A93B, 0x8A5000, 0xFFC060, 0x1D1D1F, 0.10, 0.12, 0.32, 0.34, 0.25, 0.35, 4.5, 0, lightRim: true)
-    static let thermal = tone(0xE5532D, 0xEA5A32, 0xB5391A, 0xFF9D7E, 0xFFFFFF, 0.08, 0.14, 0.26, 0.34, 0.25, 0.40, 5, 0)
-    static let dangerTone = Tone(fill: dyn(hex(0xB42318, 0.10), hex(0xFF8074, 0.16)), washTop: .clear, washBot: .clear, rim: .clear, rimHover: .clear, ink: danger, onFill: danger, glow: .clear, glowR: 0, glowY: 0, lightDiscRim: false)
+    static let neutral = Tone(fill: dyn(NSColor.black.withAlphaComponent(0.07), NSColor.white.withAlphaComponent(0.14)), ink: primary, onFill: primary.opacity(0.85), glow: dyn(NSColor.black.withAlphaComponent(0.06), .clear), glowR: 1, glowY: 0.5, lightDiscRim: false)
+    static let awake = tone(0x0E9A63, 0x12A068, 0x066B43, 0x45D79C, 0xFFFFFF, 0.35, 0.50, 7, 1)
+    static let battery = tone(0xF2A93B, 0xF2A93B, 0x8A5000, 0xFFC060, 0x1D1D1F, 0.25, 0.35, 4.5, 0, lightRim: true)
+    static let thermal = tone(0xE5532D, 0xEA5A32, 0xB5391A, 0xFF9D7E, 0xFFFFFF, 0.25, 0.40, 5, 0)
+    static let dangerTone = Tone(fill: dyn(hex(0xB42318, 0.10), hex(0xFF8074, 0.16)), ink: danger, onFill: danger, glow: .clear, glowR: 0, glowY: 0, lightDiscRim: false)
     static let clockFmt: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
     static func spokenDuration(_ s: TimeInterval) -> String { let m = max(1, Int((max(0, s) / 60).rounded())), h = m / 60, r = m % 60; let hs = L("\(h) \(h == 1 ? "hour" : "hours")", "\(h) 小时"), rs = L("\(r) \(r == 1 ? "minute" : "minutes")", "\(r) 分钟"); return h == 0 ? rs : (r == 0 ? hs : "\(hs) \(rs)") }
     static func compactMinutes(_ m: Int) -> String { m >= 60 ? (m % 60 == 0 ? "\(m / 60)h" : "\(m / 60)h\(m % 60)m") : "\(m)m" }
@@ -1692,14 +1693,15 @@ enum Motion {
     static let layoutDur: Double = 0.22
     static let layoutCurve = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
     static let openCurve = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
-    static let closeCurve = CAMediaTimingFunction(controlPoints: 0.40, 0.0, 1.0, 1.0)
+    static let closeCurve = CAMediaTimingFunction(controlPoints: 0.36, 0.0, 0.66, 1.0)
     static let hintFade: Animation = .easeOut(duration: 0.12)
     static var layoutAnim: Animation { reduce ? .easeInOut(duration: 0.12) : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: layoutDur) }
     static var morphAnim: Animation { layoutAnim }
     static var toneCross: Animation { reduce ? .easeInOut(duration: 0.14) : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: layoutDur) }
-    static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .easeOut(duration: 0.10) }
+    static var pressSpring: Animation { reduce ? .easeOut(duration: 0.08) : .spring(response: 0.20, dampingFraction: 0.74) }
     static var knobSpring: Animation { reduce ? .easeInOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.86) }
     static var badgeIn: Animation { reduce ? .easeInOut(duration: 0.12) : .easeOut(duration: 0.18) }
+    static var drawerSlide: AnyTransition { reduce ? .opacity : AnyTransition.opacity.combined(with: .move(edge: .top)) }
     static func pageTransition(forward: Bool) -> AnyTransition { reduce ? .opacity : .asymmetric(insertion: AnyTransition.offset(x: forward ? 10 : -10).combined(with: .opacity), removal: AnyTransition.offset(x: forward ? -10 : 10).combined(with: .opacity)) }
 }
 
@@ -1793,6 +1795,7 @@ final class StatusPanelController {
         panel.appearance = mode.nsAppearance
         panel.contentView?.needsDisplay = true
         panel.contentView?.subviews.forEach { $0.needsDisplay = true }
+        panel.invalidateShadow()
     }
     func commitFieldEditing() -> Bool { panel.makeFirstResponder(nil) }
     func acceptsShortcutRecordingEvent(_ e: NSEvent) -> Bool { isShown && ui.recorderArmed && (e.window === panel || (e.type == .flagsChanged && e.window == nil && panel.isKeyWindow)) }
@@ -1937,15 +1940,33 @@ private struct PageHeightProbe: NSViewRepresentable {
 struct Ticking<C: View>: View { @ObservedObject var clock: TickClock; @ViewBuilder let content: (Date) -> C; var body: some View { content(clock.now) } }
 
 struct Card<C: View>: View {
-    var title: String? = nil, tone: Tone? = nil, pad: CGFloat = 0, rimless = false, hover = false; @ViewBuilder var content: () -> C
+    var title: String? = nil, pad: CGFloat = 0; @ViewBuilder var content: () -> C
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Pal.tileRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 6) {
             if let t = title { Text(t).font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.secondary).padding(.horizontal, 4).accessibility(addTraits: .isHeader) }
             VStack(spacing: 0) { content() }.padding(pad)
-                .background(ZStack { shape.fill(Pal.tile); if let t = tone { shape.fill(LinearGradient(gradient: Gradient(colors: [t.washTop, t.washBot]), startPoint: .topLeading, endPoint: .bottomTrailing)) }; if hover { shape.fill(Pal.controlHover.opacity(0.45)) } })
-                .overlay(Group { if !rimless { ZStack { shape.strokeBorder(LinearGradient(gradient: Gradient(stops: [.init(color: Pal.tileSheenTop, location: 0), .init(color: .clear, location: 0.4)]), startPoint: .top, endPoint: .bottom), lineWidth: 1); shape.strokeBorder(tone.map { hover ? $0.rimHover : $0.rim } ?? Pal.tileRim, lineWidth: 1) } } })
-                .clipShape(shape).shadow(color: Pal.tileLift, radius: 0.5, y: 0.5).animation(Motion.reduce ? nil : .easeOut(duration: 0.14), value: hover)
+                .background(shape.fill(Pal.tile))
+                .overlay(ZStack { shape.strokeBorder(LinearGradient(gradient: Gradient(stops: [.init(color: Pal.tileSheenTop, location: 0), .init(color: .clear, location: 0.4)]), startPoint: .top, endPoint: .bottom), lineWidth: 1); shape.strokeBorder(Pal.tileRim, lineWidth: 1) })
+                .clipShape(shape).shadow(color: Pal.tileLift, radius: 0.5, y: 0.5)
+        }
+    }
+}
+
+struct CopyPill: View {
+    let display: String, payload: String, copyHelp: String, a11y: String
+    @State private var copied = false
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(display).font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
+            Button(action: {
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(payload, forType: .string)
+                withAnimation(Motion.hintFade) { copied = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copied = false } }
+            }) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copied ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
+            }.buttonStyle(Press(kind: .plain, radius: 5)).help(copied ? L("Copied", "已复制") : copyHelp).accessibility(label: Text(a11y))
+            Spacer()
         }
     }
 }
@@ -1965,8 +1986,8 @@ struct Press: ButtonStyle {
                     else if kind != .bare && radius >= 10 { let s = Capsule(style: .circular); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
                     else if kind != .bare { let s = RoundedRectangle(cornerRadius: radius, style: .continuous); s.fill(bg).overlay(s.strokeBorder(kind == .chip ? Pal.chipRim : .clear, lineWidth: 1)).shadow(color: kind == .knob ? Pal.knobShadow : .clear, radius: 1, y: 0.5) }
                 })
-                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.98 : 1).opacity(enabled || kind == .bare || !dimsWhenDisabled ? 1 : 0.42)
-                .animation(Motion.reduce ? nil : .easeOut(duration: 0.08), value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: 0.12), value: hover)
+                .scaleEffect(cfg.isPressed && !Motion.reduce && kind != .plain && kind != .bare && kind != .danger ? 0.97 : 1).opacity(enabled || kind == .bare || !dimsWhenDisabled ? 1 : 0.42)
+                .animation(Motion.pressSpring, value: cfg.isPressed).animation(Motion.reduce ? nil : .easeOut(duration: hover ? 0.09 : 0.14), value: hover)
                 .onHover { hover = $0; hoverBind?.wrappedValue = $0 }.onChange(of: cfg.isPressed) { pressBind?.wrappedValue = $0 }
         }
     }
@@ -2199,7 +2220,7 @@ struct StateDisc: View {
                                 .offset(x: cos(CGFloat(ang.radians)) * 24, y: sin(CGFloat(ang.radians)) * 24)
                         }
                     }.frame(width: 48, height: 48).accessibility(label: Text(L("Timer progress", "定时进度"))).accessibility(value: Text("\(Int(frac * 100))%"))
-                }
+                }.transition(Motion.reduce ? .opacity : AnyTransition.scale(scale: 0.88).combined(with: .opacity))
             }
             ZStack {
                 Circle().fill(showBusy ? model.tone.fill.opacity(0.65) : model.tone.fill)
@@ -2247,7 +2268,7 @@ struct PanelRoot: View {
             case .settings: SettingsPage(store: store, ui: ui).background(PageHeightProbe(page: .settings, activePage: ui.page) { ui.reportHeight($0, for: .settings) }).transition(Motion.pageTransition(forward: ui.navForward))
             case .about: AboutPage(store: store, ui: ui).background(PageHeightProbe(page: .about, activePage: ui.page) { ui.reportHeight($0, for: .about) }).transition(Motion.pageTransition(forward: ui.navForward))
             }
-        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).id(ui.a11yEpoch)
+        }.frame(width: Pal.panelWidth, alignment: .top).fixedSize(horizontal: false, vertical: true).animation(Motion.layoutAnim, value: ui.page).id(ui.a11yEpoch)
         Group {
             if ui.needsScroll { ScrollView(.vertical, showsIndicators: false) { stack }.frame(width: Pal.panelWidth, alignment: .top).frame(maxHeight: .infinity, alignment: .top) }
             else { Color.clear.frame(width: Pal.panelWidth).frame(maxHeight: .infinity).overlay(stack, alignment: .top).clipped() }
@@ -2292,7 +2313,7 @@ struct HomePage: View {
     // MARK: Status tile — state, the single switch, and actions that only exist while on
 
     @ViewBuilder private func statusTile(_ s: StayLidState, _ model: HeroModel) -> some View {
-        let switchShown = model.resumeLabel == nil, switchOn = visual == .on || visual == .turningOn
+        let switchShown = model.resumeLabel == nil, switchOn = phase == .on || phase == .turningOn
         let canDim = s.isOn && s.lidClosed != true && store.backlight.available
         Card(pad: 0) {
             Button(action: { if !store.state.isBusy { store.toggleFromUser() } }) {
@@ -2348,7 +2369,7 @@ struct HomePage: View {
                     }.buttonStyle(Press(kind: .plain, radius: 0, dimsWhenDisabled: false)).disabled(s.isBusy)
                         .help(L("Black out the built-in display while keeping your Mac awake (D). Move trackpad or press any key to wake.", "保持 Mac 运行并立即熄灭内建屏幕（D）。移动触控板或按任意键即刻亮屏。"))
                         .accessibility(hint: Text(L("Your Mac keeps running. Move the trackpad or press any key to wake the screen.", "电脑继续运行；移动触控板或按任意键即可亮屏。")))
-                }.clipped().transition(.opacity)
+                }.clipped().transition(Motion.drawerSlide)
             }
         }
     }
@@ -2411,7 +2432,7 @@ struct HomePage: View {
                         VStack(spacing: 0) {
                             Rectangle().fill(Pal.hairline).frame(height: 1)
                             drawer(s)
-                        }.clipped().transition(.opacity)
+                        }.clipped().transition(Motion.drawerSlide)
                     }
                 }
             }
@@ -2465,7 +2486,7 @@ struct HomePage: View {
                 Button(action: { ui.toggleDrawer() }) {
                     HStack(spacing: 4) {
                         Text(L("Custom", "自定义")).font(.system(size: 12, weight: .medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).rotationEffect(.degrees(ui.drawerOpen ? 180 : 0)).accessibility(hidden: true)
+                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).rotationEffect(.degrees(ui.drawerOpen ? 180 : 0)).animation(Motion.layoutAnim, value: ui.drawerOpen).accessibility(hidden: true)
                     }.foregroundColor(ui.drawerOpen ? Pal.primary : Pal.secondary).padding(.horizontal, 8).frame(height: 24)
                 }.buttonStyle(Press(kind: .plain, radius: 12)).padding(.trailing, -8).keyHint("T", ui.showKeyHints).help(L("Custom timer (T)", "自定义定时（T）")).accessibility(label: Text(L("Custom timer", "自定义定时"))).accessibility(value: Text(ui.drawerOpen ? L("Expanded", "已展开") : L("Collapsed", "已收起")))
             }.frame(height: 24)
@@ -2539,7 +2560,7 @@ struct HomePage: View {
 
 struct SettingsPage: View {
     @ObservedObject var store: AppStore; @ObservedObject var ui: PanelUI
-    @State private var shortcutError: String? = nil; @State private var copiedURL = false; @State private var copiedCLI = false
+    @State private var shortcutError: String? = nil
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
         let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0", th = s.batteryThreshold
@@ -2598,7 +2619,7 @@ struct SettingsPage: View {
                             }.padding(.horizontal, 12)
                             Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
                                 .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
-                        }.clipped().transition(.opacity)
+                        }.clipped().transition(Motion.drawerSlide)
                     }
                 }
                 VStack(spacing: 0) {
@@ -2611,13 +2632,8 @@ struct SettingsPage: View {
                     }.help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
                     if isInstalledCLI {
                         VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
-                                Text("staylid run -- <cmd>").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
-                                Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid run -- ", forType: .string); withAnimation(Motion.hintFade) { copiedCLI = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedCLI = false } } }) {
-                                    Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedCLI ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
-                                }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedCLI ? L("Copied", "已复制") : L("Copy 'staylid run -- '", "复制命令前缀")).accessibility(label: Text(L("Copy CLI command prefix", "复制命令行前缀")))
-                                Spacer()
-                            }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
+                            CopyPill(display: "staylid run -- <cmd>", payload: "staylid run -- ", copyHelp: L("Copy 'staylid run -- '", "复制命令前缀"), a11y: L("Copy CLI command prefix", "复制命令行前缀"))
+                                .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
                             if isUserLocalCLI {
                                 Text(#"export PATH="$HOME/.local/bin:$PATH""#)
                                     .font(.system(size: 10.5, design: .monospaced))
@@ -2625,7 +2641,7 @@ struct SettingsPage: View {
                                     .padding(.leading, 44).padding(.trailing, 12)
                             }
                             Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
-                        }.clipped().transition(.opacity)
+                        }.clipped().transition(Motion.drawerSlide)
                     }
                 }
                 VStack(spacing: 0) {
@@ -2633,13 +2649,8 @@ struct SettingsPage: View {
                         .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
                         .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
                     if store.urlAutomationEnabled {
-                        HStack(spacing: 6) {
-                            Text("staylid://on?minutes=60").font(.system(size: 10.5, design: .monospaced)).foregroundColor(Pal.secondary).padding(.horizontal, 6).frame(height: 20).background(Capsule().fill(Pal.control))
-                            Button(action: { NSPasteboard.general.clearContents(); NSPasteboard.general.setString("staylid://on?minutes=60", forType: .string); withAnimation(Motion.hintFade) { copiedURL = true }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(Motion.hintFade) { copiedURL = false } } }) {
-                                Image(systemName: copiedURL ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium)).foregroundColor(copiedURL ? Pal.awake.ink : Pal.secondary).frame(width: 20, height: 20)
-                            }.buttonStyle(Press(kind: .plain, radius: 5)).help(copiedURL ? L("Copied", "已复制") : L("Copy Example URL", "复制示例链接")).accessibility(label: Text(L("Copy example URL", "复制示例链接")))
-                            Spacer()
-                        }.padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).clipped().transition(.opacity)
+                        CopyPill(display: "staylid://on?minutes=60", payload: "staylid://on?minutes=60", copyHelp: L("Copy Example URL", "复制示例链接"), a11y: L("Copy example URL", "复制示例链接"))
+                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).clipped().transition(Motion.drawerSlide)
                     }
                 }
             }.padding(.horizontal, 12)
@@ -2658,7 +2669,7 @@ struct SettingsPage: View {
                         }.buttonStyle(Press(kind: .chip, radius: 11)).help(L("Open Users & Groups in System Preferences", "打开系统偏好设置中的「用户与群组」"))
                     }
                 }
-                Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { store.setAppearance($0) }.frame(width: 146) }
+                Row(symbol: "circle.lefthalf.fill", title: L("Appearance", "外观")) { Segmented(items: [(AppAppearance.system, L("Auto", "自动")), (.light, L("Light", "浅色")), (.dark, L("Dark", "深色"))], selection: store.appearance, height: 24) { v in withAnimation(Motion.toneCross) { store.setAppearance(v) } }.frame(width: 146) }
                 Row(symbol: "globe", title: L("Language", "语言"), divider: false) { Segmented(items: [(AppLanguage.system, L("Auto", "自动")), (.en, "EN"), (.zh, "中文")], selection: store.language, height: 24) { store.setLanguage($0) }.frame(width: 146) }
             }.padding(.horizontal, 12)
 
@@ -2666,7 +2677,7 @@ struct SettingsPage: View {
                 Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
             }.padding(.horizontal, 12).padding(.bottom, 10)
-        }.animation(Motion.layoutAnim, value: store.loginItemStatus).onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
+        }.animation(Motion.layoutAnim, value: "\(s.schedule.enabled)-\(store.cliInstalledPath != nil)-\(store.urlAutomationEnabled)-\(store.loginItemStatus)").onAppear { store.refreshLoginStatusAsync() }.onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
 }
 

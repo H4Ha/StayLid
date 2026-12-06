@@ -4,7 +4,21 @@
 import Foundation
 
 struct BatteryReading: Equatable, Hashable {
-    var onBattery: Bool; var percent: Int; var isCharging = false; var minutesRemaining: Int? = nil
+    private var _minutes: Int32 // < 0 means nil
+    private var _percent: Int16
+    var onBattery: Bool
+    var isCharging: Bool
+    var percent: Int { @inline(__always) get { Int(_percent) } @inline(__always) set { _percent = Int16(clamping: newValue) } }
+    var minutesRemaining: Int? {
+        @inline(__always) get { _minutes < 0 ? nil : Int(_minutes) }
+        @inline(__always) set { _minutes = newValue.map { Int32(clamping: max(0, $0)) } ?? -1 }
+    }
+    init(onBattery: Bool, percent: Int, isCharging: Bool = false, minutesRemaining: Int? = nil) {
+        self._minutes = minutesRemaining.map { Int32(clamping: max(0, $0)) } ?? -1
+        self._percent = Int16(clamping: percent)
+        self.onBattery = onBattery
+        self.isCharging = isCharging
+    }
 }
 enum ThermalLevel: Int, Equatable, Hashable, CaseIterable { case nominal = 0, fair = 1, serious = 2, critical = 3 }
 enum PauseReason: String, Equatable, Hashable { case battery, thermal }
@@ -17,16 +31,94 @@ struct LastSessionSummary: Equatable, Hashable {
 }
 struct DailySchedule: Equatable, Hashable {
     var enabled: Bool = false
-    var startMinute: Int = 540   // 09:00
-    var endMinute: Int = 1080    // 18:00
-    var weekdayMask: Int = 0b0111110 // Mon..Fri (bit 0 = Sun ... bit 6 = Sat)
+    private var _start: Int16 = 540   // 09:00
+    private var _end: Int16 = 1080    // 18:00
+    private var _mask: UInt8 = 0b0111110 // Mon..Fri (bit 0 = Sun ... bit 6 = Sat)
     var acOnly: Bool = true
 
+    var startMinute: Int {
+        @inline(__always) get { Int(_start) }
+        @inline(__always) set { _start = Int16(clamping: newValue) }
+    }
+    var endMinute: Int {
+        @inline(__always) get { Int(_end) }
+        @inline(__always) set { _end = Int16(clamping: newValue) }
+    }
+    var weekdayMask: Int {
+        @inline(__always) get { Int(_mask) }
+        @inline(__always) set { _mask = UInt8(truncatingIfNeeded: newValue & 0x7F) }
+    }
+
+    init(enabled: Bool = false, startMinute: Int = 540, endMinute: Int = 1080, weekdayMask: Int = 0b0111110, acOnly: Bool = true) {
+        self.enabled = enabled
+        self._start = Int16(clamping: startMinute)
+        self._end = Int16(clamping: endMinute)
+        self._mask = UInt8(truncatingIfNeeded: weekdayMask & 0x7F)
+        self.acOnly = acOnly
+    }
+
     static let maskEveryDay = 0b1111111, maskWeekdays = 0b0111110, maskWeekends = 0b1000001
-    var clampedStart: Int { ((startMinute % 1440) + 1440) % 1440 }
-    var clampedEnd: Int { ((endMinute % 1440) + 1440) % 1440 }
-    var clampedMask: Int { weekdayMask & 0x7F }
-    var isValid: Bool { enabled && clampedStart != clampedEnd && clampedMask != 0 }
+    private static let appleEpochOffset: Int64 = 978_307_200 // 2001-01-01 - 1970-01-01
+    @inline(__always) var clampedStart: Int { ((Int(_start) % 1440) + 1440) % 1440 }
+    @inline(__always) var clampedEnd: Int { ((Int(_end) % 1440) + 1440) % 1440 }
+    @inline(__always) var clampedMask: Int { Int(_mask) & 0x7F }
+    @inline(__always) var isValid: Bool { enabled && clampedStart != clampedEnd && clampedMask != 0 }
+
+    private final class DSTBracketCache: @unchecked Sendable {
+        private var lock = os_unfair_lock_s()
+        private var tzID: String = ""
+        private var startRef: Double = 0
+        private var endRef: Double = -1
+        private var offset: Int64 = 0
+        private var maxHorizon: Int = 0
+
+        @inline(__always)
+        func lookup(tz: TimeZone, refSec: Double, horizonDays: Int) -> Int64? {
+            let id = tz.identifier
+            os_unfair_lock_lock(&lock)
+            if tzID == id && horizonDays <= maxHorizon && refSec >= startRef && refSec <= endRef {
+                let off = offset
+                os_unfair_lock_unlock(&lock)
+                return off
+            }
+            os_unfair_lock_unlock(&lock)
+
+            let date = Date(timeIntervalSinceReferenceDate: refSec)
+            let off = Int64(tz.secondsFromGMT(for: date))
+            let probeStart = Date(timeIntervalSinceReferenceDate: refSec - 172_800)
+            guard Int64(tz.secondsFromGMT(for: probeStart)) == off else { return nil }
+            let horizonSec = Double(horizonDays) * 86_400
+            let nextDST = tz.nextDaylightSavingTimeTransition(after: probeStart)
+            if let nd = nextDST, nd.timeIntervalSinceReferenceDate <= refSec + horizonSec {
+                return nil
+            }
+            let safeEnd: Double
+            if let nd = nextDST {
+                safeEnd = nd.timeIntervalSinceReferenceDate - Double(max(horizonDays, 10)) * 86_400
+            } else {
+                safeEnd = refSec + 315_360_000 // 10 years for fixed-offset/non-DST zones
+            }
+            if safeEnd >= refSec {
+                os_unfair_lock_lock(&lock)
+                tzID = id; startRef = refSec; endRef = safeEnd; offset = off; maxHorizon = max(horizonDays, 10)
+                os_unfair_lock_unlock(&lock)
+            }
+            return off
+        }
+    }
+    private static let dstCache = DSTBracketCache()
+
+    /// O(1) Gregorian fast path when no DST/offset transition exists inside `[date - 2d, date + horizonDays]`.
+    @inline(__always)
+    private func fastGregorianLocal(at date: Date, calendar: Calendar, horizonDays: Int) -> (dayIndex: Int64, nowRefSec: Double, offset: Int64)? {
+        guard calendar.identifier == .gregorian else { return nil }
+        let refSec = date.timeIntervalSinceReferenceDate
+        guard let offset = Self.dstCache.lookup(tz: calendar.timeZone, refSec: refSec, horizonDays: horizonDays) else { return nil }
+        let unixSec = Int64(floor(refSec)) + Self.appleEpochOffset
+        let localSec = unixSec + offset
+        let dayIdx = localSec >= 0 ? (localSec / 86_400) : ((localSec - 86_399) / 86_400)
+        return (dayIdx, refSec, offset)
+    }
 
     private func occurrence(startingOn day: Date, calendar: Calendar) -> (start: Date, end: Date, id: Int)? {
         let weekday = calendar.component(.weekday, from: day)
@@ -50,8 +142,8 @@ struct DailySchedule: Equatable, Hashable {
         return (start, end, Int(start.timeIntervalSinceReferenceDate))
     }
 
-    /// Returns a stable DST-safe window occurrence ID if `date` falls inside an active window.
-    func activeWindowID(at date: Date, calendar: Calendar = .current) -> Int? {
+    /// Reference Calendar.nextDate implementation (kept for DST weeks & non-Gregorian calendars).
+    func activeWindowIDReference(at date: Date, calendar: Calendar = .current) -> Int? {
         guard isValid else { return nil }
         let today = calendar.startOfDay(for: date)
         for offset in [-1, 0] {
@@ -63,8 +155,8 @@ struct DailySchedule: Equatable, Hashable {
         return nil
     }
 
-    /// Seconds until the next schedule boundary (start or end of a window), for zero-polling timer scheduling.
-    func nextBoundaryDelay(at date: Date, calendar: Calendar = .current) -> TimeInterval? {
+    /// Reference Calendar.nextDate implementation (kept for DST weeks & non-Gregorian calendars).
+    func nextBoundaryDelayReference(at date: Date, calendar: Calendar = .current) -> TimeInterval? {
         guard isValid else { return nil }
         let today = calendar.startOfDay(for: date)
         return (-1...8).compactMap { offset in
@@ -76,6 +168,47 @@ struct DailySchedule: Equatable, Hashable {
             .min()
             .map { $0.timeIntervalSince(date) }
     }
+
+    /// Returns a stable DST-safe window occurrence ID if `date` falls inside an active window.
+    func activeWindowID(at date: Date, calendar: Calendar = .current) -> Int? {
+        guard isValid else { return nil }
+        if let f = fastGregorianLocal(at: date, calendar: calendar, horizonDays: 2) {
+            let mask = clampedMask, startSec = Int64(clampedStart * 60)
+            let endSec = Int64((clampedStart > clampedEnd ? 1440 : 0) * 60 + clampedEnd * 60)
+            for dayOffset in (-1 as Int64)...0 {
+                let d = f.dayIndex + dayOffset
+                let wBit = Int(((d + 4) % 7 + 7) % 7)
+                guard mask & (1 << wBit) != 0 else { continue }
+                let dayBaseRef = d * 86_400 - f.offset - Self.appleEpochOffset
+                let winStart = dayBaseRef + startSec
+                let winEnd = dayBaseRef + endSec
+                if Double(winStart) <= f.nowRefSec && f.nowRefSec < Double(winEnd) { return Int(winStart) }
+            }
+            return nil
+        }
+        return activeWindowIDReference(at: date, calendar: calendar)
+    }
+
+    /// Seconds until the next schedule boundary (start or end of a window), for zero-polling timer scheduling.
+    func nextBoundaryDelay(at date: Date, calendar: Calendar = .current) -> TimeInterval? {
+        guard isValid else { return nil }
+        if let f = fastGregorianLocal(at: date, calendar: calendar, horizonDays: 10) {
+            let mask = clampedMask, startSec = Int64(clampedStart * 60)
+            let endSec = Int64((clampedStart > clampedEnd ? 1440 : 0) * 60 + clampedEnd * 60)
+            var best = Double.infinity
+            for dayOffset in (-1 as Int64)...8 {
+                let d = f.dayIndex + dayOffset
+                let wBit = Int(((d + 4) % 7 + 7) % 7)
+                guard mask & (1 << wBit) != 0 else { continue }
+                let dayBaseRef = d * 86_400 - f.offset - Self.appleEpochOffset
+                let ws = Double(dayBaseRef + startSec), we = Double(dayBaseRef + endSec)
+                if ws > f.nowRefSec && ws < best { best = ws }
+                if we > f.nowRefSec && we < best { best = we }
+            }
+            return best.isFinite ? (best - f.nowRefSec) : nil
+        }
+        return nextBoundaryDelayReference(at: date, calendar: calendar)
+    }
 }
 
 enum DisplayPhase: Equatable { case off, turningOn, on, turningOff, pausedBattery, pausedThermal }
@@ -85,7 +218,15 @@ enum PowerOp: Equatable, Hashable {
     case disabling(reason: OffReason, thresholdAtStart: Int)
 }
 struct PendingRestore: Equatable, Hashable {
-    var at: TimeInterval; var attempt: Int; var fromPause: PauseReason?; var silentResume, immediate: Bool
+    var at: TimeInterval
+    private var _attempt: Int16
+    var fromPause: PauseReason?
+    var silentResume, immediate: Bool
+    var attempt: Int { @inline(__always) get { Int(_attempt) } @inline(__always) set { _attempt = Int16(clamping: newValue) } }
+    init(at: TimeInterval, attempt: Int, fromPause: PauseReason?, silentResume: Bool, immediate: Bool) {
+        self.at = at; self._attempt = Int16(clamping: attempt); self.fromPause = fromPause
+        self.silentResume = silentResume; self.immediate = immediate
+    }
 }
 enum NotifyKind: Equatable, Hashable {
     case lowBatteryPaused(percent: Int?, acOnly: Bool), lowBatteryOff, thermalPaused, thermalOff
@@ -108,25 +249,57 @@ private struct ArrayEffectSink: StayLidEffectSink {
 }
 
 struct StayLidState: Equatable, Hashable {
-    var isOn = false, terminating = false, uninstalled = false, userQuit = false, op: PowerOp? = nil, powerOffToken = 0
-    var shouldRestoreOnLaunch = false, pauseReason: PauseReason? = nil
-    var deadline: TimeInterval? = nil, timerTotalDuration: TimeInterval = 0, sessionStartedAt: TimeInterval? = nil
-    var batteryThreshold = 20, thermalGuardEnabled = true, dimFailures = 0
-    var idleAssertionHeld = false, lidWatcherActive = false, powerWatcherActive = false, backlightDimmed = false
-    var batteryArmed = true, thermalArmed = true
-    var pendingDimAt: TimeInterval? = nil, timerRetryAt: TimeInterval? = nil, pendingRestore: PendingRestore? = nil
-    var pendingTimerDurationOnEnable: TimeInterval? = nil, pendingTimerDeadlineOnEnable: TimeInterval? = nil
-    var lidClosed: Bool? = false, clamshellCausesSleep = true
-    var battery: BatteryReading? = nil, thermal: ThermalLevel = .nominal, ruleAvailable = true
+    private static let noTime = -Double.greatestFiniteMagnitude
+    private static let noWid = Int.min
 
-    // v1.2.0 state
+    // 8-byte aligned fields grouped first (zero padding waste)
+    var op: PowerOp? = nil
+    var pendingRestore: PendingRestore? = nil
+    var lastSession: LastSessionSummary? = nil
+    var timerTotalDuration: TimeInterval = 0
+    private var _deadline: TimeInterval = noTime
+    private var _sessionStartedAt: TimeInterval = noTime
+    private var _pendingDimAt: TimeInterval = noTime
+    private var _timerRetryAt: TimeInterval = noTime
+    private var _pendingTimerDurationOnEnable: TimeInterval = noTime
+    private var _pendingTimerDeadlineOnEnable: TimeInterval = noTime
+    private var _currentScheduleWindowID: Int = noWid
+    private var _scheduleHeldWindowID: Int = noWid
+    private var _suppressedScheduleWindowID: Int = noWid
+    var battery: BatteryReading? = nil
+    var schedule = DailySchedule()
+
+    // 4-byte / 2-byte / 1-byte fields packed densely
+    var powerOffToken: Int = 0
+    private var _batteryThreshold: Int16 = 20
+    private var _dimFailures: Int16 = 0
+    private var _cliLeaseCount: Int16 = 0
+    var pauseReason: PauseReason? = nil
+    var thermal: ThermalLevel = .nominal
+    var unownedEnableReason: OffReason? = nil
+    var lidClosed: Bool? = false
+    var isOn = false, terminating = false, uninstalled = false, userQuit = false
+    var shouldRestoreOnLaunch = false, thermalGuardEnabled = true
+    var idleAssertionHeld = false, lidWatcherActive = false, powerWatcherActive = false, backlightDimmed = false
+    var batteryArmed = true, thermalArmed = true, clamshellCausesSleep = true, ruleAvailable = true
     var manualDimActive = false, pendingManualDimOnEnable = false
     var unplugReminderEnabled = true, lockOnLidClose = false
     var autoOffOnLidOpen = false, lidClosedSeenWhileArmed = false, pendingAutoOffOnEnable = false
-    var userHeld = false, cliLeaseCount = 0, unownedEnableReason: OffReason? = nil
-    var schedule = DailySchedule()
-    var currentScheduleWindowID: Int? = nil, scheduleHeldWindowID: Int? = nil, suppressedScheduleWindowID: Int? = nil
-    var lastSession: LastSessionSummary? = nil
+    var userHeld = false
+
+    // Source-compatible computed accessors
+    var batteryThreshold: Int { @inline(__always) get { Int(_batteryThreshold) } @inline(__always) set { _batteryThreshold = Int16(clamping: newValue) } }
+    var dimFailures: Int { @inline(__always) get { Int(_dimFailures) } @inline(__always) set { _dimFailures = Int16(clamping: newValue) } }
+    var cliLeaseCount: Int { @inline(__always) get { Int(_cliLeaseCount) } @inline(__always) set { _cliLeaseCount = Int16(clamping: newValue) } }
+    var deadline: TimeInterval? { @inline(__always) get { _deadline == Self.noTime ? nil : _deadline } @inline(__always) set { _deadline = newValue ?? Self.noTime } }
+    var sessionStartedAt: TimeInterval? { @inline(__always) get { _sessionStartedAt == Self.noTime ? nil : _sessionStartedAt } @inline(__always) set { _sessionStartedAt = newValue ?? Self.noTime } }
+    var pendingDimAt: TimeInterval? { @inline(__always) get { _pendingDimAt == Self.noTime ? nil : _pendingDimAt } @inline(__always) set { _pendingDimAt = newValue ?? Self.noTime } }
+    var timerRetryAt: TimeInterval? { @inline(__always) get { _timerRetryAt == Self.noTime ? nil : _timerRetryAt } @inline(__always) set { _timerRetryAt = newValue ?? Self.noTime } }
+    var pendingTimerDurationOnEnable: TimeInterval? { @inline(__always) get { _pendingTimerDurationOnEnable == Self.noTime ? nil : _pendingTimerDurationOnEnable } @inline(__always) set { _pendingTimerDurationOnEnable = newValue ?? Self.noTime } }
+    var pendingTimerDeadlineOnEnable: TimeInterval? { @inline(__always) get { _pendingTimerDeadlineOnEnable == Self.noTime ? nil : _pendingTimerDeadlineOnEnable } @inline(__always) set { _pendingTimerDeadlineOnEnable = newValue ?? Self.noTime } }
+    var currentScheduleWindowID: Int? { @inline(__always) get { _currentScheduleWindowID == Self.noWid ? nil : _currentScheduleWindowID } @inline(__always) set { _currentScheduleWindowID = newValue ?? Self.noWid } }
+    var scheduleHeldWindowID: Int? { @inline(__always) get { _scheduleHeldWindowID == Self.noWid ? nil : _scheduleHeldWindowID } @inline(__always) set { _scheduleHeldWindowID = newValue ?? Self.noWid } }
+    var suppressedScheduleWindowID: Int? { @inline(__always) get { _suppressedScheduleWindowID == Self.noWid ? nil : _suppressedScheduleWindowID } @inline(__always) set { _suppressedScheduleWindowID = newValue ?? Self.noWid } }
 
     static let acOnlyThreshold = 100, batteryHysteresis = 5, maxRestoreAttempts = 3, maxDimFailures = 5, maxCliLeases = 32
     static let lidDebounceSeconds: TimeInterval = 0.5, timerRetrySeconds: TimeInterval = 30, restoreRetrySeconds: TimeInterval = 2
@@ -310,9 +483,10 @@ struct StayLidState: Equatable, Hashable {
         let restorableUser = userHeld && !autoOffOnLidOpen && !pendingAutoOffOnEnable
         terminating = true; pendingRestore = nil; pendingDimAt = nil; pendingTimerDurationOnEnable = nil; pendingTimerDeadlineOnEnable = nil
         pendingAutoOffOnEnable = false; pendingManualDimOnEnable = false; manualDimActive = false; cliLeaseCount = 0; unownedEnableReason = nil
+        scheduleHeldWindowID = nil
         timerRetryAt = nil; lidWatcherActive = false; powerWatcherActive = false
         if hadCli { sink.emit(.dropCliLeases) }
-        if interactive { shouldRestoreOnLaunch = false; pauseReason = nil; clearTimer(); clearOneShot(); userHeld = false; scheduleHeldWindowID = nil }
+        if interactive { shouldRestoreOnLaunch = false; pauseReason = nil; clearTimer(); clearOneShot(); userHeld = false }
         if backlightDimmed { sink.emit(.restoreBacklight(wakeDisplay: lidClosed != true)) }
         if !interactive {
             if !restorableUser {
@@ -355,19 +529,103 @@ enum StayLidEvent: Equatable {
 
 enum URLCommand: Equatable {
     case on(minutes: Int?), off, toggle, timer(minutes: Int), dim, untilOpen
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 { (b >= 65 && b <= 90) ? (b &+ 32) : b }
+
+    private enum FastParse { case hit(URLCommand?), fallback }
+
     static func parse(_ url: URL) -> URLCommand? {
-        guard url.scheme?.lowercased() == "staylid", let host = url.host?.lowercased() else { return nil }
+        let abs = url.absoluteString
+        let fast: FastParse = abs.utf8.withContiguousStorageIfAvailable { buf -> FastParse in
+            let n = buf.count
+            guard n > 10 else { return .hit(nil) }
+            if asciiLower(buf[0]) != 115 || asciiLower(buf[1]) != 116 || asciiLower(buf[2]) != 97 ||
+               asciiLower(buf[3]) != 121 || asciiLower(buf[4]) != 108 || asciiLower(buf[5]) != 105 ||
+               asciiLower(buf[6]) != 100 || buf[7] != 58 || buf[8] != 47 || buf[9] != 47 {
+                return .hit(nil)
+            }
+            var qIdx = n
+            for i in 10..<n {
+                let c = buf[i]
+                if c == 63 { qIdx = i; break }
+                if c == 47 || c == 35 || c == 64 || c == 58 || c == 37 { return .fallback }
+            }
+            let hostLen = qIdx - 10
+            guard hostLen > 0 else { return .hit(nil) }
+            var mins: Int? = nil
+            var hasItems = false
+            if qIdx < n {
+                let qStart = qIdx + 1
+                if qStart < n {
+                    hasItems = true
+                    var eqIdx = -1
+                    for i in qStart..<n {
+                        let c = buf[i]
+                        if c == 37 || c == 35 || c == 43 { return .fallback }
+                        if c == 38 { return .hit(nil) }
+                        if c == 61 && eqIdx < 0 { eqIdx = i }
+                    }
+                    guard eqIdx > qStart else { return .hit(nil) }
+                    let kLen = eqIdx - qStart
+                    let isM = kLen == 1 && asciiLower(buf[qStart]) == 109
+                    let isMinutes = kLen == 7 &&
+                        asciiLower(buf[qStart]) == 109 && asciiLower(buf[qStart + 1]) == 105 &&
+                        asciiLower(buf[qStart + 2]) == 110 && asciiLower(buf[qStart + 3]) == 117 &&
+                        asciiLower(buf[qStart + 4]) == 116 && asciiLower(buf[qStart + 5]) == 101 &&
+                        asciiLower(buf[qStart + 6]) == 115
+                    guard isM || isMinutes else { return .hit(nil) }
+                    let vStart = eqIdx + 1, vLen = n - vStart
+                    guard vLen >= 1 else { return .hit(nil) }
+                    if vLen > 18 { return .fallback }
+                    var v = 0
+                    for i in vStart..<n {
+                        let c = buf[i]
+                        guard c >= 48 && c <= 57 else { return .hit(nil) }
+                        v = v * 10 + Int(c - 48)
+                    }
+                    guard v >= 1 else { return .hit(nil) }
+                    mins = min(1440, v)
+                }
+            }
+            @inline(__always) func eqHost(_ s: StaticString) -> Bool {
+                guard hostLen == s.utf8CodeUnitCount else { return false }
+                return s.withUTF8Buffer { sb in
+                    for i in 0..<hostLen { if asciiLower(buf[10 + i]) != sb[i] { return false } }
+                    return true
+                }
+            }
+            if eqHost("on") || eqHost("enable") { return .hit(.on(minutes: mins)) }
+            if eqHost("off") || eqHost("disable") { return .hit(hasItems ? nil : .off) }
+            if eqHost("toggle") { return .hit(hasItems ? nil : .toggle) }
+            if eqHost("timer") { return .hit(mins.map(Self.timer)) }
+            if eqHost("dim") || eqHost("blackout") { return .hit(hasItems ? nil : .dim) }
+            if eqHost("until-open") || eqHost("oneshot") { return .hit(hasItems ? nil : .untilOpen) }
+            return .hit(nil)
+        } ?? .fallback
+        switch fast {
+        case .hit(let cmd): return cmd
+        case .fallback:
+            guard url.scheme?.lowercased() == "staylid", let host = url.host else { return nil }
+            return parseViaComponents(url, host: host)
+        }
+    }
+    private static func parseViaComponents(_ url: URL, host: String) -> URLCommand? {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         guard items.allSatisfy({ ["minutes", "m"].contains($0.name.lowercased()) }), items.count <= 1 else { return nil }
         var mins: Int? = nil
         if let item = items.first { guard let v = item.value.flatMap({ Int($0) }), v >= 1 else { return nil }; mins = min(1440, v) }
-        switch host {
+        return mapHost(host, mins: mins, hasItems: !items.isEmpty)
+    }
+    @inline(__always)
+    private static func mapHost(_ host: String, mins: Int?, hasItems: Bool) -> URLCommand? {
+        let h = host.lowercased()
+        switch h {
         case "on", "enable": return .on(minutes: mins)
-        case "off", "disable": return items.isEmpty ? .off : nil
-        case "toggle": return items.isEmpty ? .toggle : nil
+        case "off", "disable": return hasItems ? nil : .off
+        case "toggle": return hasItems ? nil : .toggle
         case "timer": return mins.map(Self.timer)
-        case "dim", "blackout": return items.isEmpty ? .dim : nil
-        case "until-open", "oneshot": return items.isEmpty ? .untilOpen : nil
+        case "dim", "blackout": return hasItems ? nil : .dim
+        case "until-open", "oneshot": return hasItems ? nil : .untilOpen
         default: return nil
         }
     }
@@ -424,9 +682,33 @@ enum StayLidCore {
         }
         return result.isEmpty ? "task" : result
     }
+    @inline(__always)
     static func formatRemaining(_ seconds: TimeInterval) -> String {
         let t = max(0, Int(seconds.rounded(.up))), h = t / 3600, m = (t % 3600) / 60, s = t % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+        guard h < 10_000_000 else { return "\(h):\(m < 10 ? "0" : "")\(m):\(s < 10 ? "0" : "")\(s)" }
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        return withUnsafeMutableBytes(of: &buf) { raw in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var i = 0
+            @inline(__always) func writeInt(_ v: Int) {
+                var n = v
+                var tmp: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0)
+                withUnsafeMutableBytes(of: &tmp) { tr in
+                    let tp = tr.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    var k = 0
+                    repeat { tp[k] = 48 &+ UInt8(n % 10); n /= 10; k &+= 1 } while n > 0
+                    while k > 0 { k &-= 1; p[i] = tp[k]; i &+= 1 }
+                }
+            }
+            if h > 0 {
+                writeInt(h); p[i] = 58; i &+= 1
+                p[i] = 48 &+ UInt8(m / 10); p[i &+ 1] = 48 &+ UInt8(m % 10); p[i &+ 2] = 58; i &+= 3
+            } else {
+                writeInt(m); p[i] = 58; i &+= 1
+            }
+            p[i] = 48 &+ UInt8(s / 10); p[i &+ 1] = 48 &+ UInt8(s % 10); i &+= 2
+            return String(decoding: UnsafeBufferPointer(start: p, count: i), as: UTF8.self)
+        }
     }
     static func formatCompactBadge(_ seconds: TimeInterval) -> String {
         let t = max(0, Int(seconds.rounded(.up)))
@@ -639,13 +921,21 @@ enum StayLidCore {
                 if wantDim && s.isOn && !s.isBusy && s.lidClosed != true && !s.backlightDimmed { s.manualDimActive = true; s.dimFailures = 0; sink.emit(.dimBacklight) }
                 if !s.wantsAwake && !s.isBusy && s.isOn { s.startDisable(unownedReason ?? .cli, sink: &sink) }
             } else if attempt > 0 && attempt < StayLidState.maxRestoreAttempts {
-                s.pendingRestore = PendingRestore(at: now + StayLidState.restoreRetrySeconds, attempt: attempt + 1, fromPause: fromPause, silentResume: silentResume, immediate: immediate)
+                if s.wantsAwake || s.shouldRestoreOnLaunch {
+                    s.pendingRestore = PendingRestore(at: now + StayLidState.restoreRetrySeconds, attempt: attempt + 1, fromPause: fromPause, silentResume: silentResume, immediate: immediate)
+                } else {
+                    s.resetIntent(sink: &sink)
+                }
             } else if attempt >= StayLidState.maxRestoreAttempts { s.resetIntent(.autoResumeFailed(fromPause: fromPause), sink: &sink) }
             else {
-                if let wid = s.scheduleHeldWindowID { s.suppressedScheduleWindowID = wid }
+                if let wid = s.scheduleHeldWindowID {
+                    s.suppressedScheduleWindowID = wid
+                    s.scheduleHeldWindowID = nil
+                }
                 if !s.isOn {
                     if s.isPaused {
                         if !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen { s.userHeld = false }
+                        if !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(sink: &sink) }
                     } else {
                         s.userHeld = false; s.scheduleHeldWindowID = nil; s.clearOneShot()
                         if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; sink.emit(.dropCliLeases) }
@@ -704,14 +994,19 @@ enum StayLidCore {
                     }
                 }
             } else {
+                var alerted = false
                 switch reason {
-                case .user: sink.emit(.alert(.disableFailed))
+                case .user: sink.emit(.alert(.disableFailed)); alerted = true
                 case .timer: if s.timerRetryAt == nil { sink.emit(.notify(.timerOffFailed)) }; s.timerRetryAt = now + StayLidState.timerRetrySeconds
                 case .battery: s.batteryArmed = true
                 case .thermal: s.thermalArmed = true
                 case .lidOpened, .schedule, .cli:
                     s.userHeld = true; s.shouldRestoreOnLaunch = !s.autoOffOnLidOpen; sink.emit(.persistState)
-                    sink.emit(.alert(.disableFailed))
+                    sink.emit(.alert(.disableFailed)); alerted = true
+                }
+                if !s.wantsAwake {
+                    s.userHeld = true; s.shouldRestoreOnLaunch = !s.autoOffOnLidOpen; sink.emit(.persistState)
+                    if !alerted { sink.emit(.alert(.disableFailed)) }
                 }
             }
         case .wake(let on, let bat, let therm, let lid, let rule, let scheduleWindowID):
@@ -741,13 +1036,14 @@ enum StayLidCore {
         case .powerOffRequested(let before): s.doExit(interactive: false, beforeCleanup: before, now: now, sink: &sink); s.powerOffToken += 1; sink.emit(.schedulePowerOffGrace(token: s.powerOffToken))
         case .powerOffGraceElapsed(let tok, let on, let rule):
             s.ruleAvailable = rule; guard tok == s.powerOffToken, s.terminating, !s.userQuit else { return }
-            s.terminating = false; s.op = nil; if s.backlightDimmed { s.lidWatcherActive = true }
+            s.terminating = false; s.op = nil; if s.backlightDimmed { s.lidWatcherActive = true }; if s.schedule.isValid { s.powerWatcherActive = true }
             if on == true { reduceInto(&s, event: .systemSync(sleepDisabled: true, ruleAvailable: rule), now: now, sink: &sink) }
             else if s.shouldRestoreOnLaunch || s.pauseReason != nil { s.attemptRestore(attempt: 1, fromPause: s.pauseReason, silentResume: false, immediate: false, notifyIfHeld: s.pauseReason == nil, now: now, sink: &sink) }
         case .exitCleanup(let interactive, let before): s.doExit(interactive: interactive, beforeCleanup: before, now: now, sink: &sink)
         case .uninstallCommit(let confirmed, let removed):
             guard confirmed && removed else { sink.emit(.alert(.uninstallFailedSleep)); return }
             s.uninstalled = true; s.terminating = true; s.op = nil; s.pendingRestore = nil; s.isOn = false; s.sessionStartedAt = nil; s.lastSession = nil
+            s.unownedEnableReason = nil; s.pendingAutoOffOnEnable = false; s.pendingManualDimOnEnable = false
             if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; sink.emit(.dropCliLeases) }
             s.schedule.enabled = false; s.resetIntent(sink: &sink); s.stopProtection(restoreWhileClosed: true, keepPowerWatcher: false, sink: &sink); s.lidWatcherActive = false
         }

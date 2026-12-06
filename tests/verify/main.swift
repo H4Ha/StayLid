@@ -1097,9 +1097,37 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         }
         // I33: no dangling CLI leases when completely off, idle, not retrying restore, and unpaused
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.cliLeaseCount > 0 { return 33 }
+        // I34: pending enable flags only exist while op is .enabling
+        if (after.pendingManualDimOnEnable || after.pendingAutoOffOnEnable) && !after.isEnabling { return 34 }
+        // I35: unownedEnableReason only exists while op is .enabling
+        if after.unownedEnableReason != nil && !after.isEnabling { return 35 }
+        // I36: one-shot mode never persists across relaunch
+        if after.autoOffOnLidOpen && after.shouldRestoreOnLaunch { return 36 }
+        // I37: suppressed schedule window is never simultaneously held
+        if let held = after.scheduleHeldWindowID, held == after.suppressedScheduleWindowID { return 37 }
+        // I38: held schedule window requires valid schedule, matching current window, and AC if acOnly
+        if let held = after.scheduleHeldWindowID, !after.terminating {
+            if !after.schedule.isValid || after.currentScheduleWindowID != held || (after.schedule.acOnly && after.battery?.onBattery != false) { return 38 }
+        }
+        // I39: active non-busy non-terminating state must always have at least one awake owner
+        if after.isOn && !after.isBusy && !after.terminating && !after.wantsAwake { return 39 }
+        // I40: paused non-busy non-terminating state must always have an owner or restore intent
+        if after.isPaused && !after.isBusy && !after.terminating && !after.wantsAwake && !after.shouldRestoreOnLaunch { return 40 }
+        // I41: CLI lease count stays bounded and is zero while terminating
+        if after.cliLeaseCount < 0 || after.cliLeaseCount > StayLidState.maxCliLeases || (after.terminating && after.cliLeaseCount > 0) { return 41 }
+        // I42: valid schedule keeps powerWatcherActive while running
+        if after.schedule.isValid && !after.terminating && !after.powerWatcherActive { return 42 }
+        // I43: waking from schedule-only pause after window ended or AC-blocked never re-enables sleep disable
+        if case .wake(let wakeOn, let wakeBat, _, _, _, let widOpt) = event,
+           before.isPaused, !before.isBusy, !before.terminating,
+           !before.userHeld, before.cliLeaseCount == 0, !before.shouldRestoreOnLaunch, before.schedule.isValid {
+            let effWid = widOpt ?? before.currentScheduleWindowID
+            let acBlocked = before.schedule.acOnly && (wakeBat?.onBattery != false)
+            if wakeOn != true && (effWid == nil || acBlocked) && fx.has(EffectMask.setSleepOn) { return 43 }
+        }
     } else {
         // I30: uninstalled clears all v1.2 state
-        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil { return 30 }
+        if after.cliLeaseCount > 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable { return 30 }
     }
     return 0
 }
@@ -1194,7 +1222,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 22: ev = .powerOffGraceElapsed(token: rng.bool() ? s.powerOffToken : max(0, s.powerOffToken - 1), sleepDisabled: [nil, false, true][rng.int(3)], ruleAvailable: rng.bool())
             case 23:
                 let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [15, 22, 25, 80, 100][rng.int(5)])
-                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, thermal: thermals[rng.int(thermals.count)], lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0)
+                let swid: Int?? = [nil, .some(nil), .some(1), .some(2)][rng.int(4)]
+                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, thermal: thermals[rng.int(thermals.count)], lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0, scheduleWindowID: swid)
             case 24: ev = .displayWake(lidClosed: [nil, false, true][rng.int(3)])
             case 25: ev = .exitCleanup(interactive: false, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
             case 26: ev = .exitCleanup(interactive: true, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
@@ -1271,6 +1300,193 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let lbl = StayLidCore.sanitizeLeaseLabel("test_\(m)_\n\t")
         guard !lbl.isEmpty && lbl.utf8.count <= 32 else { propertyFailure = "sanitizeLeaseLabel invalid"; return }
         helperChecks += 2
+    }
+
+    // MARK: Bug-to-Property Regression Suite (B23–B33)
+    // B23: Waking from schedule-only pause after window ended or AC-blocked never re-enables
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: rng.bool())
+        s.currentScheduleWindowID = 100; s.scheduleHeldWindowID = 100
+        s.pauseReason = rng.bool() ? .thermal : .battery
+        s.thermal = .critical; s.battery = BatteryReading(onBattery: rng.bool(), percent: 15)
+        let wakeAC = BatteryReading(onBattery: false, percent: 90)
+        let wakeBat = BatteryReading(onBattery: true, percent: 90)
+        let ended = rng.bool()
+        let bat = ended ? (rng.bool() ? wakeAC : wakeBat) : (s.schedule.acOnly ? wakeBat : wakeAC)
+        let swid: Int?? = ended ? .some(nil) : .some(100)
+        if !ended && !s.schedule.acOnly { continue }
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .wake(sleepDisabled: false, battery: bat, thermal: .nominal, lidClosed: rng.bool(), ruleAvailable: true, scheduleWindowID: swid), now: 5000, sink: &fx)
+        guard !fx.has(EffectMask.setSleepOn) && s.scheduleHeldWindowID == nil else {
+            propertyFailure = "B23 VIOLATED: schedule-only wake resumed expired/AC-blocked window"; return
+        }
+        helperChecks += 1
+    }
+    // B24: One-shot lid-open across active, paused, and wake never leaves restore persistence
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.battery = BatteryReading(onBattery: false, percent: 90); s.lidClosed = true
+        s.autoOffOnLidOpen = true; s.lidClosedSeenWhileArmed = true; s.userHeld = true
+        if rng.bool() { s.isOn = true } else { s.pauseReason = rng.bool() ? .battery : .thermal }
+        var fx = EffectMask()
+        let ev: StayLidEvent = rng.bool()
+            ? .wake(sleepDisabled: rng.bool(), battery: s.battery, thermal: .nominal, lidClosed: false, ruleAvailable: true)
+            : .lidChanged(closed: false, clamshellCausesSleep: true)
+        StayLidCore.reduceInto(&s, event: ev, now: 5000, sink: &fx)
+        guard !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen else {
+            propertyFailure = "B24 VIOLATED: one-shot leaked autoOffOnLidOpen or shouldRestoreOnLaunch"; return
+        }
+        helperChecks += 1
+    }
+    // B25: Silent resume / battery / thermal recovery never re-enables an expired user-only timer
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.userHeld = true; s.shouldRestoreOnLaunch = true; s.pauseReason = rng.bool() ? .battery : .thermal
+        s.deadline = 4000; s.battery = BatteryReading(onBattery: true, percent: 10); s.thermal = .critical
+        var fx = EffectMask()
+        let ev: StayLidEvent = [
+            .batteryChanged(BatteryReading(onBattery: false, percent: 100), ruleAvailable: true),
+            .thermalChanged(.nominal, ruleAvailable: true),
+            .wake(sleepDisabled: false, battery: BatteryReading(onBattery: false, percent: 100), thermal: .nominal, lidClosed: false, ruleAvailable: true)
+        ][rng.int(3)]
+        StayLidCore.reduceInto(&s, event: ev, now: 5000, sink: &fx)
+        guard !fx.has(EffectMask.setSleepOn) && !s.isOn && s.deadline == nil else {
+            propertyFailure = "B25 VIOLATED: expired timer re-enabled on \(ev)"; return
+        }
+        helperChecks += 1
+    }
+    // B26: Unreadable battery fails closed across CLI lease, schedule, and restore when batteryThreshold > 0
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.batteryThreshold = [10, 20, 30, StayLidState.acOnlyThreshold][rng.int(4)]
+        s.battery = nil
+        var fx = EffectMask()
+        switch rng.int(3) {
+        case 0: StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 5000, sink: &fx)
+        case 1:
+            let sched = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+            StayLidCore.reduceInto(&s, event: .setSchedule(sched, windowID: 1), now: 5000, sink: &fx)
+        default:
+            s.userHeld = true; s.shouldRestoreOnLaunch = true; s.pauseReason = .battery
+            s.pendingRestore = PendingRestore(at: 4999, attempt: 1, fromPause: .battery, silentResume: false, immediate: false)
+            StayLidCore.reduceInto(&s, event: .restoreRetryFired(ruleAvailable: true), now: 5000, sink: &fx)
+        }
+        guard !fx.has(EffectMask.setSleepOn) else { propertyFailure = "B26 VIOLATED: enabled with unreadable battery"; return }
+        helperChecks += 1
+    }
+    // B27: Failed disable when last owner already left adopts userHeld instead of orphan active (I39)
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.isOn = true; s.cliLeaseCount = 1; s.battery = BatteryReading(onBattery: true, percent: 15)
+        s.op = .disabling(reason: rng.bool() ? .battery : .thermal, thresholdAtStart: 20)
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5000, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 5001, sink: &fx)
+        guard s.isOn && s.wantsAwake else { propertyFailure = "B27 VIOLATED: orphan active after failed disable"; return }
+        helperChecks += 1
+    }
+    // B28: Failed restore retry drops cleanly when last owner already left (no zombie pendingRestore, I40)
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.pauseReason = .battery; s.cliLeaseCount = 1
+        s.op = .enabling(safetyConsent: false, fromPause: .battery, silentResume: true, attempt: 1, allowImmediateResume: false)
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 5000, sink: &fx)
+        StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: 5001, sink: &fx)
+        guard s.pendingRestore == nil && !s.isPaused && !s.wantsAwake else { propertyFailure = "B28 VIOLATED: zombie retry scheduled after owner dropped"; return }
+        helperChecks += 1
+    }
+    // B29: Failed attempt-0 enable while paused with held schedule clears scheduleHeldWindowID (I37/I40)
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+        s.currentScheduleWindowID = 77; s.scheduleHeldWindowID = 77; s.pauseReason = .battery
+        s.userHeld = rng.bool(); s.shouldRestoreOnLaunch = s.userHeld
+        s.op = .enabling(safetyConsent: true, fromPause: nil, silentResume: false, attempt: 0, allowImmediateResume: false)
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: 5000, sink: &fx)
+        guard s.scheduleHeldWindowID == nil && s.suppressedScheduleWindowID == 77 && (!s.isPaused || s.wantsAwake || s.shouldRestoreOnLaunch) else {
+            propertyFailure = "B29 VIOLATED: schedule held & suppressed simultaneously"; return
+        }
+        helperChecks += 1
+    }
+    // B30: Non-interactive exit clears stale scheduleHeldWindowID and powerOffGraceElapsed restores powerWatcherActive
+    for _ in 0..<2_000 {
+        var s = StayLidState()
+        s.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+        s.currentScheduleWindowID = 88; s.scheduleHeldWindowID = 88; s.isOn = true
+        s.battery = BatteryReading(onBattery: false, percent: 90)
+        var fx = EffectMask()
+        StayLidCore.reduceInto(&s, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 5000, sink: &fx)
+        guard s.scheduleHeldWindowID == nil else { propertyFailure = "B30a VIOLATED: stale scheduleHeldWindowID after powerOff"; return }
+        s.battery = BatteryReading(onBattery: true, percent: 90)
+        StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 5025, sink: &fx)
+        guard s.powerWatcherActive && !s.isOn && !s.isBusy else { propertyFailure = "B30b VIOLATED: grace elapsed broke powerWatcher or resurrected stale schedule"; return }
+        helperChecks += 1
+    }
+    // B31: Differential oracle — DailySchedule O(1) fast path matches Calendar.nextDate reference across 5 timezones & DST transitions
+    let tzIDs = ["UTC", "America/Los_Angeles", "Europe/London", "Asia/Tokyo", "Australia/Lord_Howe"]
+    let tzCals: [Calendar] = tzIDs.compactMap { id in
+        guard let tz = TimeZone(identifier: id) else { return nil }
+        var c = Calendar(identifier: .gregorian); c.timeZone = tz; return c
+    }
+    // Anchors include US spring-forward (2026-03-08), US fall-back (2026-11-01), mid-winter, mid-summer
+    let anchorEpochs: [TimeInterval] = [1_772_928_000, 1_793_491_200, 1_768_000_000, 1_783_000_000]
+    for i in 0..<500 {
+        let c = tzCals[i % tzCals.count]
+        let base = anchorEpochs[rng.int(anchorEpochs.count)]
+        let dt = Date(timeIntervalSince1970: base + Double(rng.int(86400 * 14) - 86400 * 3) + Double(rng.int(60)))
+        let sched = DailySchedule(enabled: true, startMinute: rng.int(1440), endMinute: rng.int(1440), weekdayMask: 1 + rng.int(127), acOnly: rng.bool())
+        let fastW = sched.activeWindowID(at: dt, calendar: c)
+        let refW = sched.activeWindowIDReference(at: dt, calendar: c)
+        guard fastW == refW else { propertyFailure = "B31 activeWindowID mismatch tz=\(c.timeZone.identifier) dt=\(dt) fast=\(String(describing: fastW)) ref=\(String(describing: refW))"; return }
+        let fastD = sched.nextBoundaryDelay(at: dt, calendar: c)
+        let refD = sched.nextBoundaryDelayReference(at: dt, calendar: c)
+        let dMatch: Bool = {
+            switch (fastD, refD) {
+            case (nil, nil): return true
+            case let (a?, b?): return abs(a - b) < 1e-6
+            default: return false
+            }
+        }()
+        guard dMatch else { propertyFailure = "B31 nextBoundaryDelay mismatch tz=\(c.timeZone.identifier) dt=\(dt) fast=\(String(describing: fastD)) ref=\(String(describing: refD))"; return }
+        helperChecks += 2
+    }
+    // B32: Differential oracle — URLCommand.parse fast UTF-8 parser matches URLComponents reference
+    func refParseURL(_ url: URL) -> URLCommand? {
+        guard url.scheme?.lowercased() == "staylid", let host = url.host?.lowercased() else { return nil }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard items.allSatisfy({ ["minutes", "m"].contains($0.name.lowercased()) }), items.count <= 1 else { return nil }
+        var mins: Int? = nil
+        if let item = items.first { guard let v = item.value.flatMap({ Int($0) }), v >= 1 else { return nil }; mins = min(1440, v) }
+        switch host {
+        case "on", "enable": return .on(minutes: mins)
+        case "off", "disable": return items.isEmpty ? .off : nil
+        case "toggle": return items.isEmpty ? .toggle : nil
+        case "timer": return mins.map(URLCommand.timer)
+        case "dim", "blackout": return items.isEmpty ? .dim : nil
+        case "until-open", "oneshot": return items.isEmpty ? .untilOpen : nil
+        default: return nil
+        }
+    }
+    let urlHosts = ["on", "ON", "enable", "off", "disable", "toggle", "timer", "dim", "blackout", "until-open", "oneshot", "bogus"]
+    let urlQueries = ["", "?", "?m=1", "?minutes=60", "?MINUTES=99999", "?m=0", "?m=-5", "?m=+60", "?m=6%30", "?m=60&x=1", "?foo=60", "?m=999999999999999999999999", "/extra?m=30", "?m=30#frag"]
+    for _ in 0..<3_000 {
+        let sch = rng.int(10) == 0 ? "https" : (rng.bool() ? "staylid" : "StayLid")
+        let s = "\(sch)://\(urlHosts[rng.int(urlHosts.count)])\(urlQueries[rng.int(urlQueries.count)])"
+        if let u = URL(string: s) {
+            guard URLCommand.parse(u) == refParseURL(u) else { propertyFailure = "B32 URLCommand.parse mismatch for \(s)"; return }
+            helperChecks += 1
+        }
+    }
+    // B33: Differential oracle — zero-alloc formatRemaining matches String(format:)
+    for _ in 0..<5_000 {
+        let sec = Double(rng.int(400_000)) - 10.0 + Double(rng.int(1000)) / 1000.0
+        let t = max(0, Int(sec.rounded(.up))), h = t / 3600, m = (t % 3600) / 60, sv = t % 60
+        let ref = h > 0 ? String(format: "%d:%02d:%02d", h, m, sv) : String(format: "%d:%02d", m, sv)
+        guard StayLidCore.formatRemaining(sec) == ref else { propertyFailure = "B33 formatRemaining mismatch for \(sec)"; return }
+        helperChecks += 1
     }
 }
 
@@ -1502,7 +1718,7 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
     let shardCount = 8
     // 256K total slots for v1.0.2 domain (~160k states, 2MB L2-resident, zero grow)
     let rawTables = UnsafeMutablePointer<FlatUInt64Set>.allocate(capacity: shardCount)
-    for sh in 0..<shardCount { rawTables.advanced(by: sh).initialize(to: FlatUInt64Set(capacityPow2: includeThermalAndAcOnly ? 1 << 19 : 1 << 15)) }
+    for sh in 0..<shardCount { rawTables.advanced(by: sh).initialize(to: FlatUInt64Set(capacityPow2: includeThermalAndAcOnly ? 1 << 20 : 1 << 15)) }
     defer { for sh in 0..<shardCount { rawTables[sh].destroy() }; rawTables.deinitialize(count: shardCount); rawTables.deallocate() }
     let shardTables = ShardPtrBox(ptr: rawTables)
 
@@ -1580,7 +1796,7 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                 for i in lo..<hi {
                     let curKey = fBuf[i]
                     let state = unpackCanonical(curKey, origin: origin, includeThermalAndAcOnly: includeThermalAndAcOnly)
-                    var lastSeenNk = curKey
+                    var r0 = curKey, r1 = curKey, r2 = curKey, r3 = curKey, rIdx = 0
 
                     @inline(__always) func emitKey(_ ev: StayLidEvent, _ tNow: TimeInterval) -> Bool {
                         var next = state
@@ -1590,8 +1806,9 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                         let vCode = checkStepInvariantsCode(before: state, event: ev, after: next, fx: fx, now: tNow)
                         if vCode != 0 { ce = "\(invariantMessage(vCode)) on \(ev)"; return false }
                         let nk = packCanonical(next, at: tNow, includeThermalAndAcOnly: includeThermalAndAcOnly)
-                        if nk != curKey && nk != lastSeenNk {
-                            lastSeenNk = nk
+                        if nk != curKey && nk != r0 && nk != r1 && nk != r2 && nk != r3 {
+                            switch rIdx & 3 { case 0: r0 = nk; case 1: r1 = nk; case 2: r2 = nk; default: r3 = nk }
+                            rIdx &+= 1
                             let sh = Int((nk &* 0x9e3779b97f4a7c15) >> 61)
                             if !tblPtr[sh].contains(nk) {
                                 switch sh {
@@ -1639,17 +1856,27 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                         if let d = state.timerRetryAt, d > origin { var n = state; n.timerRetryAt = origin; pushState(n) }
                         if let d = state.pendingTimerDeadlineOnEnable, d > origin { var n = state; n.pendingTimerDeadlineOnEnable = origin; pushState(n) }
                         if let r = state.pendingRestore, r.at > origin { var n = state; n.pendingRestore!.at = origin; pushState(n) }
-                        // richer alphabet
-                        for sd in [Optional(state.isOn), Optional(!state.isOn), nil] as [Bool?] {
-                            for th in [ThermalLevel.nominal, .serious, .critical] {
-                                for b in [state.battery, batAC, batLow] as [BatteryReading?] {
-                                    if !emitKey(.wake(sleepDisabled: sd, battery: b, thermal: th, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { break }
-                                }
+                        // richer alphabet (zero heap allocations, no duplicate transitions)
+                        @inline(__always) func emitWake(_ sd: Bool?, _ th: ThermalLevel) -> Bool {
+                            if !emitKey(.wake(sleepDisabled: sd, battery: batAC, thermal: th, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { return false }
+                            if !emitKey(.wake(sleepDisabled: sd, battery: batLow, thermal: th, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { return false }
+                            if state.battery != batAC && state.battery != batLow {
+                                if !emitKey(.wake(sleepDisabled: sd, battery: state.battery, thermal: th, lidClosed: state.lidClosed, ruleAvailable: state.ruleAvailable), origin) { return false }
                             }
+                            return true
                         }
-                        if ce != nil { break }
-                        for th in [ThermalLevel.nominal, .serious, .critical] { if !emitKey(.thermalChanged(th, ruleAvailable: state.ruleAvailable), origin) { break } }
-                        for b in [batAC, batLow, batHyst, batRec, nil] as [BatteryReading?] { if !emitKey(.batteryChanged(b, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        @inline(__always) func emitWakeAllTh(_ sd: Bool?) -> Bool {
+                            emitWake(sd, .nominal) && emitWake(sd, .serious) && emitWake(sd, .critical)
+                        }
+                        if !(emitWakeAllTh(state.isOn) && emitWakeAllTh(!state.isOn) && emitWakeAllTh(nil)) { break }
+                        if !emitKey(.thermalChanged(.nominal, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.thermalChanged(.serious, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.thermalChanged(.critical, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.batteryChanged(batHyst, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.batteryChanged(batRec, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if !emitKey(.batteryChanged(nil, ruleAvailable: state.ruleAvailable), origin) { break }
                         if !emitKey(.batteryChanged(state.battery, ruleAvailable: !state.ruleAvailable), origin) { break }
                         if !emitKey(.timerTick, origin) { break }
                         if !emitKey(.lidDebounceFired, origin) { break }
@@ -1668,20 +1895,18 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                         if !emitKey(.lidChanged(closed: state.lidClosed == true, clamshellCausesSleep: !state.clamshellCausesSleep), origin) { break }
                         if !emitKey(.displayWake(lidClosed: state.lidClosed), origin) { break }
                         // relaunch from persisted fields
-                        if !state.uninstalled {
-                            var persisted = StayLidState()
-                            persisted.shouldRestoreOnLaunch = state.shouldRestoreOnLaunch; persisted.pauseReason = state.pauseReason
-                            persisted.deadline = state.deadline; persisted.batteryThreshold = state.batteryThreshold; persisted.thermalGuardEnabled = state.thermalGuardEnabled
-                            for sd in [false, true] {
-                                var n = persisted; var fx = EffectMask()
-                                let ev = StayLidEvent.launch(sleepDisabled: sd, backlightDimmed: state.backlightDimmed, lidClosed: state.lidClosed, clamshellCausesSleep: state.clamshellCausesSleep, battery: state.battery, thermal: state.thermal, ruleAvailable: state.ruleAvailable)
-                                StayLidCore.reduceInto(&n, event: ev, now: origin, sink: &fx); tCount += 1
-                                let vCode = checkStepInvariantsCode(before: persisted, event: ev, after: n, fx: fx, now: origin)
-                                if vCode != 0 { ce = "\(invariantMessage(vCode)) on RELAUNCH \(ev)\n   PERSISTED: \(persisted)\n   AFTER: \(n)"; break }
-                                pushState(n)
-                            }
-                            if ce != nil { break }
+                        var persisted = StayLidState()
+                        persisted.shouldRestoreOnLaunch = state.shouldRestoreOnLaunch; persisted.pauseReason = state.pauseReason
+                        persisted.deadline = state.deadline; persisted.batteryThreshold = state.batteryThreshold; persisted.thermalGuardEnabled = state.thermalGuardEnabled
+                        @inline(__always) func relaunchStep(_ sd: Bool) -> Bool {
+                            var n = persisted; var fx = EffectMask()
+                            let ev = StayLidEvent.launch(sleepDisabled: sd, backlightDimmed: state.backlightDimmed, lidClosed: state.lidClosed, clamshellCausesSleep: state.clamshellCausesSleep, battery: state.battery, thermal: state.thermal, ruleAvailable: state.ruleAvailable)
+                            StayLidCore.reduceInto(&n, event: ev, now: origin, sink: &fx); tCount += 1
+                            let vCode = checkStepInvariantsCode(before: persisted, event: ev, after: n, fx: fx, now: origin)
+                            if vCode != 0 { ce = "\(invariantMessage(vCode)) on RELAUNCH \(ev)\n   PERSISTED: \(persisted)\n   AFTER: \(n)"; return false }
+                            pushState(n); return true
                         }
+                        if !(relaunchStep(false) && relaunchStep(true)) { break }
                     }
 
                     // Core transitions
@@ -1713,9 +1938,6 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                         if !emitKey(.setThermalGuard(!state.thermalGuardEnabled), origin) { break }
                         if !emitKey(.exitCleanup(interactive: false, beforeCleanupSleepDisabled: state.isOn), origin) { break }
                         if !emitKey(.systemSync(sleepDisabled: nil, ruleAvailable: state.ruleAvailable), origin) { break }
-                        if state.thermal != .nominal { if !emitKey(.thermalChanged(.nominal, ruleAvailable: state.ruleAvailable), origin) { break } }
-                        if state.thermal != .serious { if !emitKey(.thermalChanged(.serious, ruleAvailable: state.ruleAvailable), origin) { break } }
-                        if state.thermal != .critical { if !emitKey(.thermalChanged(.critical, ruleAvailable: state.ruleAvailable), origin) { break } }
                     }
 
                     if state.isOn && !state.idleAssertionHeld {
@@ -1750,13 +1972,15 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
                         if !emitKey(.backlightDimResult(ok: true), origin) { break }
                         if !emitKey(.backlightDimResult(ok: false), origin) { break }
                     }
-                    if state.battery != batAC { if !emitKey(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable), origin) { break } }
-                    if state.battery != batLow { if !emitKey(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable), origin) { break } }
-                    if !state.isAcOnly {
-                        if state.battery != batHyst { if !emitKey(.batteryChanged(batHyst, ruleAvailable: state.ruleAvailable), origin) { break } }
-                        if state.battery != batRec { if !emitKey(.batteryChanged(batRec, ruleAvailable: state.ruleAvailable), origin) { break } }
+                    if !includeThermalAndAcOnly {
+                        if state.battery != batAC { if !emitKey(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if state.battery != batLow { if !emitKey(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        if !state.isAcOnly {
+                            if state.battery != batHyst { if !emitKey(.batteryChanged(batHyst, ruleAvailable: state.ruleAvailable), origin) { break } }
+                            if state.battery != batRec { if !emitKey(.batteryChanged(batRec, ruleAvailable: state.ruleAvailable), origin) { break } }
+                        }
+                        if state.battery != nil { if !emitKey(.batteryChanged(nil, ruleAvailable: state.ruleAvailable), origin) { break } }
                     }
-                    if state.battery != nil { if !emitKey(.batteryChanged(nil, ruleAvailable: state.ruleAvailable), origin) { break } }
                 }
                 box.trans = tCount; box.live = lViol; box.ce = ce
             }
@@ -1830,6 +2054,305 @@ func runParallelFormalVerifier(maxStates: Int, includeThermalAndAcOnly: Bool, ve
     return res
 }
 
+// MARK: - Layer 3C: Exhaustive v1.2.0 Composition Model Check (Schedule + CLI + One-Shot + Manual Dim + Wake + Safety)
+
+@inline(__always)
+func packV120(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
+    var k: UInt64 = 0
+    if s.isOn { k |= 1 << 0 }
+    if s.terminating { k |= 1 << 1 }
+    if s.shouldRestoreOnLaunch { k |= 1 << 2 }
+    if s.userHeld { k |= 1 << 3 }
+    if s.cliLeaseCount > 0 { k |= 1 << 4 }
+    if s.schedule.enabled { k |= 1 << 5 }
+    if s.schedule.acOnly { k |= 1 << 6 }
+    let prC: UInt64 = s.pauseReason == nil ? 0 : (s.pauseReason == .battery ? 1 : 2)
+    k |= prC << 7 // bits 7..8
+    var opC: UInt64 = 0
+    if let op = s.op {
+        switch op {
+        case .enabling(let c, let fp, let sil, let att, _, _):
+            let fpC: UInt64 = fp == nil ? 0 : (fp == .battery ? 1 : 2)
+            opC = 1 + (c ? 1 : 0) + (sil ? 2 : 0) + (att > 0 ? 4 : 0) + fpC * 8 // 1..24
+        case .disabling(let r, _):
+            let rC: UInt64 = { switch r { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6 } }()
+            opC = 25 + rC // 25..31
+        }
+    }
+    k |= (opC & 0x1F) << 9 // bits 9..13
+    @inline(__always) func wCode(_ w: Int?) -> UInt64 { w == nil ? 0 : (w == 1 ? 1 : 2) }
+    k |= wCode(s.currentScheduleWindowID) << 14 // 14..15
+    k |= wCode(s.scheduleHeldWindowID) << 16 // 16..17
+    k |= wCode(s.suppressedScheduleWindowID) << 18 // 18..19
+    if s.autoOffOnLidOpen { k |= 1 << 20 }
+    if s.lidClosedSeenWhileArmed { k |= 1 << 21 }
+    if s.pendingAutoOffOnEnable { k |= 1 << 22 }
+    if s.manualDimActive { k |= 1 << 23 }
+    if s.pendingManualDimOnEnable { k |= 1 << 24 }
+    let uorC: UInt64 = s.unownedEnableReason == nil ? 0 : (s.unownedEnableReason == .cli ? 1 : (s.unownedEnableReason == .schedule ? 2 : 3))
+    k |= uorC << 25 // 25..26
+    if s.lidClosed == true { k |= 1 << 27 }
+    if s.backlightDimmed { k |= 1 << 28 }
+    if s.idleAssertionHeld { k |= 1 << 29 }
+    if s.lidWatcherActive { k |= 1 << 30 }
+    if s.powerWatcherActive { k |= 1 << 31 }
+    let batC: UInt64 = s.battery == nil ? 0 : (!s.battery!.onBattery ? 1 : (s.battery!.percent <= 20 ? 2 : 3))
+    k |= batC << 32 // 32..33
+    if s.thermal == .critical { k |= 1 << 34 }
+    if s.ruleAvailable { k |= 1 << 35 }
+    if s.lockOnLidClose { k |= 1 << 36 }
+    if s.unplugReminderEnabled { k |= 1 << 37 }
+    let dlC: UInt64 = s.deadline == nil ? 0 : (s.deadline! <= t ? 1 : 2)
+    k |= dlC << 38 // 38..39
+    if s.pendingRestore != nil { k |= 1 << 40 }
+    if !s.isOn || s.batteryArmed { k |= 1 << 41 }
+    if !s.isOn || s.thermalArmed { k |= 1 << 42 }
+    return k
+}
+
+@inline(__always)
+func unpackV120(_ k: UInt64, origin: TimeInterval) -> StayLidState {
+    var s = StayLidState()
+    s.isOn = (k & (1 << 0)) != 0
+    s.terminating = (k & (1 << 1)) != 0
+    s.powerOffToken = s.terminating ? 1 : 0
+    s.shouldRestoreOnLaunch = (k & (1 << 2)) != 0
+    s.userHeld = (k & (1 << 3)) != 0
+    s.cliLeaseCount = (k & (1 << 4)) != 0 ? 1 : 0
+    s.schedule = DailySchedule(enabled: (k & (1 << 5)) != 0, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: (k & (1 << 6)) != 0)
+    let prC = (k >> 7) & 0x3
+    s.pauseReason = prC == 0 ? nil : (prC == 1 ? .battery : .thermal)
+    let opC = (k >> 9) & 0x1F
+    if opC >= 1 && opC <= 24 {
+        let v = opC - 1
+        let c = (v & 1) != 0, sil = (v & 2) != 0, att = (v & 4) != 0 ? 1 : 0
+        let fpC = v / 8
+        let fp: PauseReason? = fpC == 0 ? nil : (fpC == 1 ? .battery : .thermal)
+        s.op = .enabling(safetyConsent: c, fromPause: fp, silentResume: sil, attempt: att, allowImmediateResume: false)
+    } else if opC >= 25 {
+        let r: OffReason = { switch opC - 25 { case 0: return .user; case 1: return .timer; case 2: return .battery; case 3: return .thermal; case 4: return .lidOpened; case 5: return .schedule; default: return .cli } }()
+        s.op = .disabling(reason: r, thresholdAtStart: 20)
+    }
+    @inline(__always) func unW(_ c: UInt64) -> Int? { c == 0 ? nil : (c == 1 ? 1 : 2) }
+    s.currentScheduleWindowID = unW((k >> 14) & 0x3)
+    s.scheduleHeldWindowID = unW((k >> 16) & 0x3)
+    s.suppressedScheduleWindowID = unW((k >> 18) & 0x3)
+    s.autoOffOnLidOpen = (k & (1 << 20)) != 0
+    s.lidClosedSeenWhileArmed = (k & (1 << 21)) != 0
+    s.pendingAutoOffOnEnable = (k & (1 << 22)) != 0
+    s.manualDimActive = (k & (1 << 23)) != 0
+    s.pendingManualDimOnEnable = (k & (1 << 24)) != 0
+    let uorC = (k >> 25) & 0x3
+    s.unownedEnableReason = uorC == 0 ? nil : (uorC == 1 ? .cli : (uorC == 2 ? .schedule : .lidOpened))
+    s.lidClosed = (k & (1 << 27)) != 0
+    s.backlightDimmed = (k & (1 << 28)) != 0
+    s.idleAssertionHeld = (k & (1 << 29)) != 0
+    s.lidWatcherActive = (k & (1 << 30)) != 0
+    s.powerWatcherActive = (k & (1 << 31)) != 0
+    switch (k >> 32) & 0x3 {
+    case 1: s.battery = BatteryReading(onBattery: false, percent: 100)
+    case 2: s.battery = BatteryReading(onBattery: true, percent: 15)
+    case 3: s.battery = BatteryReading(onBattery: true, percent: 50)
+    default: s.battery = nil
+    }
+    s.thermal = (k & (1 << 34)) != 0 ? .critical : .nominal
+    s.ruleAvailable = (k & (1 << 35)) != 0
+    s.lockOnLidClose = (k & (1 << 36)) != 0
+    s.unplugReminderEnabled = (k & (1 << 37)) != 0
+    let dlC = (k >> 38) & 0x3
+    s.deadline = dlC == 0 ? nil : (dlC == 1 ? origin : origin + 100)
+    if (k & (1 << 40)) != 0 { s.pendingRestore = PendingRestore(at: origin, attempt: 1, fromPause: s.pauseReason, silentResume: true, immediate: false) }
+    s.batteryArmed = (k & (1 << 41)) != 0
+    s.thermalArmed = (k & (1 << 42)) != 0
+    s.batteryThreshold = 20; s.thermalGuardEnabled = true; s.clamshellCausesSleep = true
+    return s
+}
+
+func runV120FormalVerifier(maxStates: Int = 1_500_000) -> FormalResult {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let origin: TimeInterval = 10_000
+    var res = FormalResult()
+    let workers = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+    let shardCount = 8
+    let rawTables = UnsafeMutablePointer<FlatUInt64Set>.allocate(capacity: shardCount)
+    for sh in 0..<shardCount { rawTables.advanced(by: sh).initialize(to: FlatUInt64Set(capacityPow2: 1 << 17)) }
+    defer { for sh in 0..<shardCount { rawTables[sh].destroy() }; rawTables.deinitialize(count: shardCount); rawTables.deallocate() }
+    let shardTables = ShardPtrBox(ptr: rawTables)
+    let batAC = BatteryReading(onBattery: false, percent: 100)
+    let batLow = BatteryReading(onBattery: true, percent: 15)
+    let batOk = BatteryReading(onBattery: true, percent: 50)
+    let schedOnAC = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+    let schedOnAny = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false)
+    let schedOff = DailySchedule(enabled: false, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+
+    var frontier = ContiguousArray<UInt64>(); frontier.reserveCapacity(65_536)
+    var allStates = ContiguousArray<UInt64>(); allStates.reserveCapacity(524_288)
+    for initOn in [false, true] {
+        for initLid in [false, true] {
+            for initBat in [batAC, batLow, nil] as [BatteryReading?] {
+                var s = StayLidState()
+                s.lockOnLidClose = true; s.unplugReminderEnabled = true
+                var fx = EffectMask()
+                StayLidCore.reduceInto(&s, event: .launch(sleepDisabled: initOn, backlightDimmed: false, lidClosed: initLid, clamshellCausesSleep: true, battery: initBat, thermal: .nominal, ruleAvailable: true), now: origin, sink: &fx)
+                let key = packV120(s, at: origin)
+                let sh = Int((key &* 0x9e3779b97f4a7c15) >> 61)
+                if shardTables.ptr[sh].insert(key) { frontier.append(key); allStates.append(key) }
+            }
+        }
+    }
+
+    final class WBox {
+        var trans = 0, live = 0, stuck = 0, ce: String? = nil
+        var shards: [ContiguousArray<UInt64>]
+        init(shardCount: Int, cap: Int) { shards = (0..<shardCount).map { _ in var a = ContiguousArray<UInt64>(); a.reserveCapacity(cap); return a } }
+    }
+    let wBoxes = (0..<workers).map { _ in WBox(shardCount: shardCount, cap: 2048) }
+    let nextShards = (0..<shardCount).map { _ in WBox(shardCount: 1, cap: 8192) }
+
+    while !frontier.isEmpty && res.visitedStates < maxStates {
+        let levelCount = frontier.count
+        res.visitedStates += levelCount
+        let activeW = levelCount < 128 ? 1 : workers
+        let chunk = (levelCount + activeW - 1) / activeW
+        frontier.withUnsafeBufferPointer { fBuf in
+            DispatchQueue.concurrentPerform(iterations: activeW) { w in
+                let box = wBoxes[w]; box.trans = 0; box.live = 0; box.ce = nil
+                var s0 = ContiguousArray<UInt64>(); swap(&s0, &box.shards[0]); s0.removeAll(keepingCapacity: true)
+                var s1 = ContiguousArray<UInt64>(); swap(&s1, &box.shards[1]); s1.removeAll(keepingCapacity: true)
+                var s2 = ContiguousArray<UInt64>(); swap(&s2, &box.shards[2]); s2.removeAll(keepingCapacity: true)
+                var s3 = ContiguousArray<UInt64>(); swap(&s3, &box.shards[3]); s3.removeAll(keepingCapacity: true)
+                var s4 = ContiguousArray<UInt64>(); swap(&s4, &box.shards[4]); s4.removeAll(keepingCapacity: true)
+                var s5 = ContiguousArray<UInt64>(); swap(&s5, &box.shards[5]); s5.removeAll(keepingCapacity: true)
+                var s6 = ContiguousArray<UInt64>(); swap(&s6, &box.shards[6]); s6.removeAll(keepingCapacity: true)
+                var s7 = ContiguousArray<UInt64>(); swap(&s7, &box.shards[7]); s7.removeAll(keepingCapacity: true)
+                defer {
+                    swap(&s0, &box.shards[0]); swap(&s1, &box.shards[1]); swap(&s2, &box.shards[2]); swap(&s3, &box.shards[3])
+                    swap(&s4, &box.shards[4]); swap(&s5, &box.shards[5]); swap(&s6, &box.shards[6]); swap(&s7, &box.shards[7])
+                }
+                let lo = w * chunk, hi = min(levelCount, lo + chunk)
+                guard lo < hi else { return }
+                var tCount = 0, ce: String? = nil
+                let tblPtr = shardTables.ptr
+
+                for i in lo..<hi {
+                    let curKey = fBuf[i]
+                    let state = unpackV120(curKey, origin: origin)
+                    var lastSeen = curKey
+                    @inline(__always) func step(_ ev: StayLidEvent, _ tNow: TimeInterval = origin) -> Bool {
+                        var next = state; var fx = EffectMask()
+                        StayLidCore.reduceInto(&next, event: ev, now: tNow, sink: &fx)
+                        tCount += 1
+                        let vc = checkStepInvariantsCode(before: state, event: ev, after: next, fx: fx, now: tNow)
+                        if vc != 0 { ce = "\(invariantMessage(vc)) on \(ev)\n   BEFORE: \(state)\n   AFTER: \(next)"; return false }
+                        let nk = packV120(next, at: tNow)
+                        if nk != curKey && nk != lastSeen {
+                            lastSeen = nk
+                            let sh = Int((nk &* 0x9e3779b97f4a7c15) >> 61)
+                            if !tblPtr[sh].contains(nk) {
+                                switch sh { case 0: s0.append(nk); case 1: s1.append(nk); case 2: s2.append(nk); case 3: s3.append(nk); case 4: s4.append(nk); case 5: s5.append(nk); case 6: s6.append(nk); default: s7.append(nk) }
+                            }
+                        }
+                        return true
+                    }
+                    // User / one-shot / manual-dim / CLI / schedule / safety / wake alphabet
+                    if !step(.requestEnable(safetyConsent: false, timerDuration: nil)) { break }
+                    if !step(.requestEnable(safetyConsent: false, timerDuration: 60)) { break }
+                    if !step(.requestEnable(safetyConsent: false, timerDuration: nil, autoOffOnLidOpen: true)) { break }
+                    if !step(.requestEnable(safetyConsent: false, timerDuration: nil, manualDim: true)) { break }
+                    if !step(.requestDisable) { break }
+                    if !step(.cancelSafetyPause) { break }
+                    if !step(.claimManualHold) { break }
+                    if !step(.setAutoOffOnLidOpen(!state.autoOffOnLidOpen)) { break }
+                    if !step(.requestManualDim) { break }
+                    if state.manualDimActive { if !step(.userInputWhileManualDim) { break } }
+                    if !step(.cliLeaseChanged(count: state.cliLeaseCount == 0 ? 1 : 0, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.setSchedule(state.schedule.enabled ? (state.schedule.acOnly ? schedOnAny : schedOff) : schedOnAC, windowID: state.schedule.enabled ? nil : 1)) { break }
+                    if state.schedule.enabled {
+                        if !step(.scheduleTick(windowID: nil)) { break }
+                        if !step(.scheduleTick(windowID: 1)) { break }
+                        if !step(.scheduleTick(windowID: 2)) { break }
+                    }
+                    if !step(.lidChanged(closed: !(state.lidClosed == true), clamshellCausesSleep: true, openToClosed: state.lidClosed == false)) { break }
+                    if !step(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.batteryChanged(batOk, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.batteryChanged(nil, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.thermalChanged(state.thermal == .critical ? .nominal : .critical, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.wake(sleepDisabled: false, battery: batAC, thermal: .nominal, lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil))) { break }
+                    if !step(.wake(sleepDisabled: false, battery: batOk, thermal: .nominal, lidClosed: state.lidClosed, ruleAvailable: true, scheduleWindowID: .some(1))) { break }
+                    if !step(.wake(sleepDisabled: true, battery: batAC, thermal: .nominal, lidClosed: false, ruleAvailable: true, scheduleWindowID: .some(nil))) { break }
+                    if !step(.powerOffRequested(beforeCleanupSleepDisabled: state.isOn)) { break }
+                    if state.terminating { if !step(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: true), origin + 25) { break } }
+                    if case .enabling = state.op {
+                        if !step(.enableCompleted(ok: true)) { break }
+                        if !step(.enableCompleted(ok: false)) { break }
+                    }
+                    if case .disabling = state.op {
+                        if !step(.disableCompleted(ok: true, sleepConfirmedEnabled: true)) { break }
+                        if !step(.disableCompleted(ok: false, sleepConfirmedEnabled: false)) { break }
+                    }
+                    if state.deadline != nil { if !step(.timerTick, origin + 200) { break } }
+                    if state.pendingRestore != nil { if !step(.restoreRetryFired(ruleAvailable: true), origin + 5) { break } }
+                    if state.backlightDimmed { if !step(.backlightRestoreResult(ok: true)) { break } }
+                    else if state.isOn { if !step(.backlightDimResult(ok: true)) { break } }
+                }
+                box.trans = tCount; box.ce = ce
+            }
+        }
+        for w in 0..<activeW {
+            res.transitionsChecked += wBoxes[w].trans
+            if res.counterexample == nil, let ce = wBoxes[w].ce { res.counterexample = ce }
+        }
+        if res.counterexample != nil { break }
+        DispatchQueue.concurrentPerform(iterations: shardCount) { sh in
+            let outBox = nextShards[sh]
+            var out = ContiguousArray<UInt64>(); swap(&out, &outBox.shards[0]); out.removeAll(keepingCapacity: true)
+            for w in 0..<activeW {
+                for nk in wBoxes[w].shards[sh] { if shardTables.ptr[sh].insert(nk) { out.append(nk) } }
+            }
+            swap(&out, &outBox.shards[0])
+        }
+        frontier.removeAll(keepingCapacity: true)
+        for sh in 0..<shardCount {
+            let ch = nextShards[sh].shards[0]
+            frontier.append(contentsOf: ch); allStates.append(contentsOf: ch)
+        }
+    }
+    res.completed = frontier.isEmpty && res.counterexample == nil
+    res.bfsElapsed = CFAbsoluteTimeGetCurrent() - t0
+    let tLive = CFAbsoluteTimeGetCurrent()
+    if res.completed {
+        let total = allStates.count, chunk = (total + workers - 1) / workers
+        allStates.withUnsafeBufferPointer { buf in
+            DispatchQueue.concurrentPerform(iterations: workers) { w in
+                let lo = min(total, w * chunk), hi = min(total, lo + chunk)
+                var stuck = 0, ns = NullSink()
+                for i in lo..<hi {
+                    var s = unpackV120(buf[i], origin: origin); var t = origin
+                    if s.terminating { t += 25; StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: t, sink: &ns) }
+                    for _ in 0..<2 {
+                        if case .enabling = s.op { StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: t, sink: &ns) }
+                        if case .disabling = s.op { StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns) }
+                    }
+                    if s.isOn {
+                        StayLidCore.reduceInto(&s, event: .requestDisable, now: t, sink: &ns)
+                        StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns)
+                    } else if s.isPaused || s.pendingRestore != nil || s.cliLeaseCount > 0 {
+                        StayLidCore.reduceInto(&s, event: .cancelSafetyPause, now: t, sink: &ns)
+                    }
+                    if s.lidClosed == true { StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: t, sink: &ns) }
+                    if s.backlightDimmed { StayLidCore.reduceInto(&s, event: .backlightRestoreResult(ok: true), now: t, sink: &ns) }
+                    if s.isOn || s.isBusy || s.isPaused || s.backlightDimmed || s.idleAssertionHeld || s.terminating || s.cliLeaseCount > 0 || s.manualDimActive { stuck += 1 }
+                }
+                wBoxes[w].stuck = stuck
+            }
+        }
+        res.unreachableSafeOffStates = wBoxes.reduce(0) { $0 + $1.stuck }
+    }
+    res.livenessElapsed = CFAbsoluteTimeGetCurrent() - tLive
+    return res
+}
+
 // MARK: - Run All Verification Layers
 
 runRegressionScenarios()
@@ -1843,6 +2366,8 @@ let tProp = CFAbsoluteTimeGetCurrent() - tPropStart
 let bench = runParallelFormalVerifier(maxStates: 500_000, includeThermalAndAcOnly: false, verifyMultiStepLiveness: true)
 // 3B: Finite v1.1 reducer model check (Thermal Guard + AC-Only + persisted-launch seeds + SafeOff reachability)
 let full = runParallelFormalVerifier(maxStates: 5_000_000, includeThermalAndAcOnly: true, verifyMultiStepLiveness: true)
+// 3C: Finite v1.2.0 composition model check (Schedule + CLI + One-Shot + Manual Dim + Wake + Safety)
+let v120mc = runV120FormalVerifier(maxStates: 1_500_000)
 
 let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
@@ -1851,7 +2376,7 @@ let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 print("=== StayLid v1.2.0 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S101): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B22, I1–I33): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B33, I1–I43): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
@@ -1861,7 +2386,11 @@ print(String(format: "3B. Finite v1.1 reducer model check (Thermal + AC-Only + P
              full.visitedStates, full.transitionsChecked, full.livenessViolations, full.unreachableSafeOffStates,
              (full.completed && full.livenessViolations == 0 && full.unreachableSafeOffStates == 0) ? "PASS (no counterexample in explored abstraction)" : (full.counterexample != nil ? "COUNTEREXAMPLE" : (!full.completed ? "STATE-LIMIT" : "FAIL")),
              full.bfsElapsed, full.livenessElapsed))
-for (label, r) in [("3A", bench), ("3B", full)] {
+print(String(format: "3C. Finite v1.2.0 composition model check (Schedule + CLI + One-Shot + Manual Dim + Wake): %d states / %d transitions / stuck=%d -> %@ (BFS %.4fs, reachability %.4fs)",
+             v120mc.visitedStates, v120mc.transitionsChecked, v120mc.unreachableSafeOffStates,
+             (v120mc.completed && v120mc.counterexample == nil && v120mc.unreachableSafeOffStates == 0) ? "PASS (no counterexample in explored abstraction)" : (v120mc.counterexample != nil ? "COUNTEREXAMPLE" : (!v120mc.completed ? "STATE-LIMIT" : "FAIL")),
+             v120mc.bfsElapsed, v120mc.livenessElapsed))
+for (label, r) in [("3A", bench), ("3B", full), ("3C", v120mc)] {
     if let ce = r.counterexample { print("   🔍 Counterexample (\(label)): \(ce)") }
 }
 print(String(format: "Total verification runtime: %.4fs", totalTime))
@@ -1869,4 +2398,5 @@ print(String(format: "Total verification runtime: %.4fs", totalTime))
 let allOK = failMessages.isEmpty && propertyFailure == nil
     && bench.completed && bench.counterexample == nil && bench.livenessViolations == 0 && bench.unreachableSafeOffStates == 0
     && full.completed && full.counterexample == nil && full.livenessViolations == 0 && full.unreachableSafeOffStates == 0
+    && v120mc.completed && v120mc.counterexample == nil && v120mc.unreachableSafeOffStates == 0
 exit(allOK ? 0 : 1)
