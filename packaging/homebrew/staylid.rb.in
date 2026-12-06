@@ -7,7 +7,7 @@ cask "staylid" do
   desc "Keep your MacBook running safely with the lid closed and the display off"
   homepage "https://github.com/H4Ha/StayLid"
 
-  depends_on macos: ">= :big_sur"
+  depends_on macos: :big_sur
 
   app "StayLid.app"
   binary "#{appdir}/StayLid.app/Contents/MacOS/StayLid", target: "staylid"

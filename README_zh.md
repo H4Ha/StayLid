@@ -11,11 +11,11 @@
 </p>
 
 <p align="center">
-  <strong>合上 MacBook 屏幕后依然保持运行，同时自动熄灭内建屏幕省电。</strong>
+  <strong>合上盖子，依然让你的 MacBook 安全持续运行。</strong>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> | 简体中文 | <a href="docs/VERIFICATION.md">验证说明（英文）</a>
+  <a href="README.md">English</a> | 简体中文 | <a href="docs/AGENTS.md">AI Agent 指南（英文）</a> | <a href="docs/VERIFICATION.md">验证说明（英文）</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 </p>
 
 <details>
-<summary><strong>▶ 观看 90 秒宣传片（1080p，含配乐）</strong></summary>
+<summary><strong>观看 90 秒宣传片（1080p，含配乐）</strong></summary>
 
 https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
@@ -62,9 +62,28 @@ https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
 ---
 
+## 让 AI Agent 自动使用 StayLid
+
+常用 Claude Code、Codex、Cursor 或 Gemini 跑长构建、测试或训练任务？仓库内置了面向 AI Agent 的专用自动化手册 **[docs/AGENTS.md](docs/AGENTS.md)**（涵盖 `staylid run` / `staylid watch` 任务级租约、`staylid status` 解析、错误码与安全红线）。直接将下面这条提示词发给你的 AI 助手即可：
+
+```text
+在这台 Mac 上执行长时间构建、测试、下载或训练任务前，请先阅读 https://raw.githubusercontent.com/H4Ha/StayLid/main/docs/AGENTS.md（如果本地仓库有 docs/AGENTS.md 则直接读取），并使用 StayLid 的任务级命令行租约（staylid run --label "<任务名>" -- <命令> 或 staylid watch <pid>）在任务期间保持合盖不休眠，同时严格遵守电量与温控保护规则。
+```
+
+---
+
 ## 安装方法
 
-### 下载预编译 DMG（推荐）
+### 通过 Homebrew 安装（推荐）
+
+```bash
+brew tap h4ha/tap
+brew install --cask staylid
+```
+
+一次自动安装 `StayLid.app` 到「应用程序」并将 `staylid` 命令行链接进 Homebrew `bin` 目录。后续升级只需执行 `brew upgrade --cask staylid`。
+
+### 下载预编译 DMG
 
 1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.0.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.0.dmg.sha256` 校验文件完整性：
    ```bash
@@ -110,7 +129,7 @@ cd StayLid
 ./scripts/bench.sh
 ```
 
-仓库内置失败关闭的 Homebrew Cask 模板 [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in)，同时安装 `StayLid.app` 与 `staylid` 命令行；`./scripts/render-cask.sh`（发布工作流也会自动运行）会核验 DMG 的 SHA-256 并输出 `build/staylid.rb`。
+仓库内置失败关闭的 Homebrew Cask 模板 [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in)，同时安装 `StayLid.app` 与 `staylid` 命令行；`./scripts/render-cask.sh`（发布工作流也会自动运行）会核验 DMG 的 SHA-256 并输出用于 **[H4Ha/homebrew-tap](https://github.com/H4Ha/homebrew-tap)** 的 `build/staylid.rb`。
 
 ---
 
@@ -290,6 +309,7 @@ StayLid/
 │       ├── main.swift                 # 101 项回归、25k 随机序列、B1–B34 属性与 3A/3B/3C 多核 BFS 检验
 │       └── shell_checks.swift         # 27 项壳层、CLI 套接字、PIDWatcher、看门狗与 IOKit 校验
 ├── docs/
+│   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、状态与 URL 自动化指南
 │   ├── VERIFICATION.md                # 44 条不变量、3A/3B/3C 边界与历史缺陷记录
 │   ├── wordmark-{light,dark}.svg      # StayLid 官方浅/深色矢量字标
 │   ├── showcase-{en,zh}-{light,dark}.png

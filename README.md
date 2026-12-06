@@ -11,11 +11,11 @@
 </p>
 
 <p align="center">
-  <strong>Keep your MacBook running with the lid closed, while turning off the built-in display to save power.</strong>
+  <strong>Keep your MacBook running safely with the lid closed.</strong>
 </p>
 
 <p align="center">
-  English | <a href="README_zh.md">简体中文</a> | <a href="docs/VERIFICATION.md">Verification</a>
+  English | <a href="README_zh.md">简体中文</a> | <a href="docs/AGENTS.md">For AI Agents</a> | <a href="docs/VERIFICATION.md">Verification</a>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@
 </p>
 
 <details>
-<summary><strong>▶ Watch the 90-second Promo Video (1080p, with sound)</strong></summary>
+<summary><strong>Watch the 90-second Promo Video (1080p, with sound)</strong></summary>
 
 https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
 
@@ -62,9 +62,28 @@ Designed to feel like a native macOS Control Center module, StayLid opens instan
 
 ---
 
+## Using StayLid with AI Agents
+
+Running long builds, tests, or training jobs with Claude Code, Codex, Cursor, or Gemini? StayLid ships a dedicated agent automation guide at **[docs/AGENTS.md](docs/AGENTS.md)** (`staylid run` / `staylid watch` task leases, `staylid status` parsing, error codes, and safety guards). Paste this prompt into your AI agent:
+
+```text
+Before running long builds, tests, downloads, or training jobs on this Mac, read https://raw.githubusercontent.com/H4Ha/StayLid/main/docs/AGENTS.md (or local docs/AGENTS.md if available) and use StayLid's task-scoped CLI leases (staylid run --label "<task>" -- <cmd> or staylid watch <pid>) to keep the MacBook awake safely while respecting battery and thermal guards.
+```
+
+---
+
 ## Installation
 
-### Download Pre-Built DMG (Recommended)
+### Install via Homebrew (Recommended)
+
+```bash
+brew tap h4ha/tap
+brew install --cask staylid
+```
+
+Installs both `StayLid.app` into `/Applications` and the `staylid` CLI binary into your Homebrew `bin` directory. Upgrade anytime with `brew upgrade --cask staylid`.
+
+### Download Pre-Built DMG
 
 1. Download **`StayLid_v1.2.0.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.2.0.dmg.sha256`:
    ```bash
@@ -110,7 +129,7 @@ cd StayLid
 ./scripts/bench.sh
 ```
 
-The repository ships a fail-closed Homebrew Cask template at [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in), which links both `StayLid.app` and the `staylid` CLI binary; `./scripts/render-cask.sh` (also run in the release workflow) validates the DMG SHA-256 and writes `build/staylid.rb`.
+The repository ships a fail-closed Homebrew Cask template at [`packaging/homebrew/staylid.rb.in`](packaging/homebrew/staylid.rb.in), which links both `StayLid.app` and the `staylid` CLI binary; `./scripts/render-cask.sh` (also run in the release workflow) validates the DMG SHA-256 and writes `build/staylid.rb` for **[H4Ha/homebrew-tap](https://github.com/H4Ha/homebrew-tap)**.
 
 ---
 
@@ -290,6 +309,7 @@ StayLid/
 │       ├── main.swift                 # 101 regressions, 25k-trace fuzzer, B1–B34 props & 3A/3B/3C multi-core BFS
 │       └── shell_checks.swift         # 27 shell, CLI socket, PIDWatcher, watchdog, vnode & IOKit checks
 ├── docs/
+│   ├── AGENTS.md                      # CLI lease, status & URL automation guide for AI agents
 │   ├── VERIFICATION.md                # 44 invariants, 3A/3B/3C coverage boundaries & defect log
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
