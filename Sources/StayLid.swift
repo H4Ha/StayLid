@@ -2245,7 +2245,7 @@ struct HeroModel {
             let oneShotSub: String? = s.autoOffOnLidOpen ? (
                 hasOtherOwner
                     ? (s.lidClosedSeenWhileArmed ? L("Closed, one-shot ends on reopen", "已合盖，再开盖后取消单次") : L("One-shot ends on reopen", "合盖后保持，再开盖取消单次"))
-                    : (s.lidClosedSeenWhileArmed ? L("Lid closed, off on reopen", "已合盖，再开盖后关闭") : L("Stays on until lid reopens", "合盖后保持，再开盖关闭"))
+                    : (s.lidClosedSeenWhileArmed ? L("Lid closed, off on reopen", "已合盖，再开盖后关闭") : L("Turns off on lid reopen", "合盖后保持，再开盖关闭"))
             ) : nil
             let sub = oneShotSub ?? (backlightWarning ? L("Stays awake with lid closed", "合盖保持运行") : (s.lidClosed == true ? (!s.clamshellCausesSleep ? L("Lid closed (external display)", "已合盖（外接显示器）") : (s.backlightDimmed ? L("Lid closed, display off", "已合盖，屏幕已熄灭") : L("Lid closed", "已合盖"))) : (s.lidClosed == false ? L("Screen off when lid closes", "合盖后自动熄屏") : L("Stays awake with lid closed", "合盖保持运行"))))
             self.init(tone: Pal.awake, owl: visual == .on ? .on : .off, symbol: nil, title: visual == .on ? L("Active", "运行中") : L("Turning Off…", "正在关闭…"), subtitle: sub, resumeLabel: nil, resumePrimary: false)
@@ -2534,7 +2534,7 @@ struct HomePage: View {
                             Text(L("This Close Only", "单次合盖")).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.8)
                         }.foregroundColor(Pal.awake.ink).padding(.horizontal, 9).frame(height: 24).background(Capsule().fill(Pal.awake.fill.opacity(0.14)))
-                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot active: stays awake while closed, then turns off when you reopen the lid (an active schedule or CLI task can keep StayLid on). Click to cancel (O).", "已开启单次合盖：下次合盖期间保持运行，再开盖时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）。点击取消（O）。")).accessibility(label: Text(L("Cancel This Close Only", "取消单次合盖")))
+                    }.buttonStyle(PlainButtonStyle()).keyHint("O", ui.showKeyHints).help(L("One-shot active: stays awake while closed, then turns off when you reopen the lid (an active schedule or CLI task can keep StayLid on). Click to cancel (O).", "已开启单次合盖：合盖期间保持运行，再开盖时自动关闭（若有生效中的日程或命令行任务，则会继续保持运行）。点击取消（O）。")).accessibility(label: Text(L("Cancel This Close Only", "取消单次合盖")))
                 } else if !s.isPaused {
                     Button(action: { if !store.state.isBusy { store.enableUntilLidOpens(); ui.closeDrawer() } }) {
                         HStack(spacing: 5) {
@@ -2697,9 +2697,10 @@ struct SettingsPage: View {
                                         Text(lbl).font(.system(size: 11, weight: on ? .semibold : .medium))
                                             .foregroundColor(on ? .white : Pal.secondary)
                                             .frame(maxWidth: .infinity).frame(height: 24)
-                                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Pal.awake.fill : Pal.control))
+                                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Pal.cta : Pal.control))
                                             .contentShape(Rectangle())
                                     }.buttonStyle(PlainButtonStyle()).animation(Motion.knobSpring, value: on)
+                                        .disabled(s.schedule.clampedMask == (1 << bit))
                                         .accessibility(label: Text(a11y)).accessibility(addTraits: on ? .isSelected : [])
                                 }
                             }.padding(.horizontal, 12)
