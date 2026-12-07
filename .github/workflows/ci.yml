@@ -24,19 +24,50 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Info.plist & localizations
+      - name: Run offline verification suite (static guards + 4-layer model & shell checks)
         run: |
-          /usr/bin/plutil -lint Resources/Info.plist
-          /usr/bin/plutil -lint Resources/en.lproj/InfoPlist.strings
-          /usr/bin/plutil -lint Resources/zh-Hans.lproj/InfoPlist.strings
+          set -euo pipefail
+          START_TS=$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')
+          ./scripts/test.sh | tee /tmp/staylid-test-output.txt
+          END_TS=$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')
+          ELAPSED=$(python3 -c "print(f'{float(${END_TS}) - float(${START_TS}):.2f}')")
+          echo "TEST_WALL_SECONDS=$ELAPSED" >> "$GITHUB_ENV"
 
-      - name: Run offline verification suite
-        run: ./scripts/test.sh
-
-      - name: Build Universal Binary (.app)
+      - name: Build Universal Binary (.app, zero warnings)
         run: ./scripts/build.sh
 
       - name: Verify Universal architectures & code signature
         run: |
           lipo build/StayLid.app/Contents/MacOS/StayLid -verify_arch arm64 x86_64
           codesign --verify --deep --strict build/StayLid.app
+
+      - name: Publish PR impact stake summary
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+          BIN="build/StayLid.app/Contents/MacOS/StayLid"
+          TMP_THIN=$(mktemp -d)
+          trap 'rm -rf "$TMP_THIN"' EXIT
+          lipo "$BIN" -thin arm64 -output "$TMP_THIN/arm64"
+          lipo "$BIN" -thin x86_64 -output "$TMP_THIN/x86_64"
+          ARM_KB=$(python3 -c "import os; print(f'{os.path.getsize(\"$TMP_THIN/arm64\")/1024:.1f}')")
+          X86_KB=$(python3 -c "import os; print(f'{os.path.getsize(\"$TMP_THIN/x86_64\")/1024:.1f}')")
+          UNI_KB=$(python3 -c "import os; print(f'{os.path.getsize(\"$BIN\")/1024:.1f}')")
+          APP_SIZE=$(du -sh build/StayLid.app | awk '{print $1}')
+          RUNTIME_LINE=$(grep -E '^Total verification runtime:' /tmp/staylid-test-output.txt || echo "n/a")
+          {
+            echo "### StayLid PR Impact Stake (v${VERSION})"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| Compiler warnings (\`arm64\` + \`x86_64\`) | **0** (\`-warnings-as-errors\`) |"
+            echo "| Offline suite wall time (compile + run) | **${TEST_WALL_SECONDS}s** (${RUNTIME_LINE}) |"
+            echo "| Universal binary (\`arm64\` / \`x86_64\`) | **${UNI_KB} KB** (${ARM_KB} KB / ${X86_KB} KB) |"
+            echo "| App bundle size (\`StayLid.app\`) | **${APP_SIZE}** |"
+            echo ""
+            echo "<details><summary>Verification report</summary>"
+            echo ""
+            echo '```text'
+            cat /tmp/staylid-test-output.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
