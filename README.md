@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.0 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.2.3 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
   </picture>
 </p>
 
@@ -321,6 +321,7 @@ StayLid/
 │   ├── use-cases-{en,zh}-{light,dark}.svg
 │   ├── highlights-{en,zh}-{light,dark}.svg
 │   └── preview-*.png
+├── AGENTS.md                          # Repository development contract for agents modifying StayLid (distinct from docs/AGENTS.md)
 ├── README.md
 ├── README_zh.md
 └── LICENSE

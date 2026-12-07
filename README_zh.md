@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-zh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-zh-light.png">
-    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.2.0 界面预览：运行中倒计时圆环与立即熄灭屏幕、staylid 命令行、以及自定义定时与单次合盖">
+    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.2.3 界面预览：运行中倒计时圆环与立即熄灭屏幕、staylid 命令行、以及自定义定时与单次合盖">
   </picture>
 </p>
 
@@ -321,6 +321,7 @@ StayLid/
 │   ├── use-cases-{en,zh}-{light,dark}.svg
 │   ├── highlights-{en,zh}-{light,dark}.svg
 │   └── preview-*.png
+├── AGENTS.md                          # 面向修改 StayLid 仓库的开发契约（区别于 docs/AGENTS.md）
 ├── README.md
 ├── README_zh.md
 └── LICENSE

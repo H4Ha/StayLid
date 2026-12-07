@@ -101,7 +101,7 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1`.
 |---|---|---|---|
 | `ERR missing_rule` | Direct CLI | No recognized sudoers rule is available | Stop and ask the user to enable StayLid once in the menu bar UI (do **not** edit `/etc/sudoers.d` yourself) |
 | `ERR battery` | Direct CLI | The Mac is running on battery power at or below the user's Low-Battery Pause threshold, the Mac is unplugged in AC-Only mode, or an existing low-battery pause has not yet met the recovery threshold | Respect the safety guard; inform the user and ask them to plug in power |
-| `ERR battery_unavailable` | Direct CLI | Low-Battery Pause is enabled and there is no usable internal battery reading | Inform the user to set **Low-Battery Pause** to **Off** in StayLid Settings |
+| `ERR battery_unavailable` | Direct CLI | Low-Battery Pause is enabled and there is no usable internal battery reading | Inform the user to set **Low-Battery Pause** to **Off** in **Settings → Power** |
 | `ERR thermal` | Direct CLI | The thermal guard is enabled and macOS reports Critical thermal pressure or an existing thermal pause has yet to recover from Serious pressure | Respect the thermal guard; wait for cooldown rather than bypassing |
 | `ERR busy` | Direct CLI | StayLid is mid-transition, showing a modal alert, uninstalling, or shutting down | Wait ~1 second and retry once, or inform the user |
 | `ERR backlight_unavailable` | Direct CLI (`dim`) | There is no available backlight or the lid cannot be confirmed open | Skip dimming; awake protection still works normally |
@@ -115,7 +115,7 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1`.
 
 ## 5. Opt-In URL Automation (`staylid://`)
 
-URL automation is **disabled by default** for security. If the user enables **URL Automation** in StayLid Settings, scripts, Apple Shortcuts (**Open URLs**), Raycast Script Commands, or Alfred workflows can call:
+URL automation is **disabled by default** for security. If the user enables **URL Automation** in **Settings → Automation**, scripts, Apple Shortcuts (**Open URLs**), Raycast Script Commands, or Alfred workflows can call:
 
 ```bash
 open "staylid://on"
