@@ -34,9 +34,9 @@
 </p>
 
 <details>
-<summary><strong>Watch the 90-second Promo Video (1080p, with sound)</strong></summary>
+<summary><strong>Watch the 2-minute Promo Video (1080p, with sound)</strong></summary>
 
-https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
+https://github.com/user-attachments/assets/9c3b8b22-f21f-4602-8f21-f092300e9e4d
 
 </details>
 

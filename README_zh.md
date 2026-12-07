@@ -34,9 +34,9 @@
 </p>
 
 <details>
-<summary><strong>观看 90 秒宣传片（1080p，含配乐）</strong></summary>
+<summary><strong>观看 2 分钟宣传片（1080p，含配乐）</strong></summary>
 
-https://github.com/user-attachments/assets/34e17ece-5f88-4a55-a0a7-3afadd959898
+https://github.com/user-attachments/assets/9c3b8b22-f21f-4602-8f21-f092300e9e4d
 
 </details>
 
