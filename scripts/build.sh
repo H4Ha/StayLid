@@ -41,10 +41,12 @@ cleanup_build() {
 }
 trap cleanup_build EXIT
 
-# 2. Compile Universal Binary (arm64 + x86_64, minOS 11.0)
+# 2. Compile Universal Binary (arm64 + x86_64, minOS 11.0, zero warnings)
+WARNINGS_FLAG="-warnings-as-errors"
+if [ "${STAYLID_ALLOW_WARNINGS:-0}" = "1" ]; then WARNINGS_FLAG=""; fi
 for ARCH in arm64 x86_64; do
     echo "📝 Compiling $APP_NAME ($ARCH)..."
-    swiftc -O -swift-version 5 \
+    swiftc -O -swift-version 5 $WARNINGS_FLAG \
         -target "$ARCH-apple-macos$MIN_MACOS" \
         -o "$TMP_DIR/${APP_NAME}_${ARCH}" \
         "$PROJECT_DIR/Sources/StayLidCore.swift" \
