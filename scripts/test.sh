@@ -43,15 +43,19 @@ if en_keys != zh_keys:
 
 for doc_name in ("README.md", "README_zh.md"):
     text = (root / doc_name).read_text(encoding="utf-8")
-    expected_badge = f"version-v{version}-"
-    expected_dmg = f"StayLid_v{version}.dmg"
-    if expected_badge not in text:
-        sys.exit(f"{doc_name} missing version badge '{expected_badge}' matching Info.plist ({version})")
-    if expected_dmg not in text:
-        sys.exit(f"{doc_name} missing DMG filename '{expected_dmg}' matching Info.plist ({version})")
+    for label, pattern in (
+        ("version badge", r"version-v(\d+\.\d+\.\d+)-"),
+        ("DMG filename", r"StayLid_v(\d+\.\d+\.\d+)\.dmg"),
+    ):
+        found = sorted(set(re.findall(pattern, text)))
+        if found != [version]:
+            sys.exit(f"{doc_name} {label} versions {found} must all match Info.plist ({version})")
 
 core_src = (root / "Sources/StayLidCore.swift").read_text(encoding="utf-8")
-imports = re.findall(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)", core_src, re.MULTILINE)
+imports = re.findall(
+    r"(?:^|;)[ \t]*(?:(?:@\w+(?:\([^)\n]*\))?|public|package|internal|fileprivate|private)[ \t]+)*"
+    r"import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?([A-Za-z_][\w.]*)",
+    core_src, re.MULTILINE)
 if imports != ["Foundation"]:
     sys.exit(f"Sources/StayLidCore.swift must remain pure (import Foundation only); found: {imports}")
 

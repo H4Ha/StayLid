@@ -27,11 +27,9 @@ jobs:
       - name: Run offline verification suite (static guards + 4-layer model & shell checks)
         run: |
           set -euo pipefail
-          START_TS=$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')
-          ./scripts/test.sh | tee /tmp/staylid-test-output.txt
-          END_TS=$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')
-          ELAPSED=$(python3 -c "print(f'{float(${END_TS}) - float(${START_TS}):.2f}')")
-          echo "TEST_WALL_SECONDS=$ELAPSED" >> "$GITHUB_ENV"
+          SECONDS=0
+          ./scripts/test.sh | tee "$RUNNER_TEMP/staylid-test-output.txt"
+          echo "TEST_WALL_SECONDS=$SECONDS" >> "$GITHUB_ENV"
 
       - name: Build Universal Binary (.app, zero warnings)
         run: ./scripts/build.sh
@@ -43,6 +41,7 @@ jobs:
 
       - name: Publish PR impact stake summary
         run: |
+          set -euo pipefail
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
           BIN="build/StayLid.app/Contents/MacOS/StayLid"
           TMP_THIN=$(mktemp -d)
@@ -53,21 +52,21 @@ jobs:
           X86_KB=$(python3 -c "import os; print(f'{os.path.getsize(\"$TMP_THIN/x86_64\")/1024:.1f}')")
           UNI_KB=$(python3 -c "import os; print(f'{os.path.getsize(\"$BIN\")/1024:.1f}')")
           APP_SIZE=$(du -sh build/StayLid.app | awk '{print $1}')
-          RUNTIME_LINE=$(grep -E '^Total verification runtime:' /tmp/staylid-test-output.txt || echo "n/a")
+          RUNTIME=$(awk -F': ' '/^Total verification runtime:/ {print $2}' "$RUNNER_TEMP/staylid-test-output.txt")
           {
             echo "### StayLid PR Impact Stake (v${VERSION})"
             echo ""
             echo "| Metric | Value |"
             echo "|---|---|"
             echo "| Compiler warnings (\`arm64\` + \`x86_64\`) | **0** (\`-warnings-as-errors\`) |"
-            echo "| Offline suite wall time (compile + run) | **${TEST_WALL_SECONDS}s** (${RUNTIME_LINE}) |"
+            echo "| Offline suite wall time (compile + run) | **${TEST_WALL_SECONDS}s** (reducer layers 1–3: ${RUNTIME:-n/a}) |"
             echo "| Universal binary (\`arm64\` / \`x86_64\`) | **${UNI_KB} KB** (${ARM_KB} KB / ${X86_KB} KB) |"
             echo "| App bundle size (\`StayLid.app\`) | **${APP_SIZE}** |"
             echo ""
             echo "<details><summary>Verification report</summary>"
             echo ""
             echo '```text'
-            cat /tmp/staylid-test-output.txt
+            cat "$RUNNER_TEMP/staylid-test-output.txt"
             echo '```'
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
