@@ -147,9 +147,17 @@ enum Power {
     }
     static var sleepDisabled: Bool { sleepDisabledReading ?? false }
     static var sleepConfirmedEnabled: Bool { sleepDisabledReading == false }
-    static var thermalLevel: ThermalLevel {
-        switch ProcessInfo.processInfo.thermalState { case .nominal: return .nominal; case .fair: return .fair; case .serious: return .serious; case .critical: return .critical; @unknown default: return .nominal }
+    static func mapThermalState(_ state: ProcessInfo.ThermalState, unknownAsRestrictive: Bool = false) -> ThermalLevel {
+        switch state {
+        case .nominal: return .nominal
+        case .fair: return .fair
+        case .serious: return .serious
+        case .critical: return .critical
+        @unknown default: return unknownAsRestrictive ? .serious : .nominal
+        }
     }
+    static var thermalLevel: ThermalLevel { mapThermalState(ProcessInfo.processInfo.thermalState, unknownAsRestrictive: false) }
+    static var wakeThermalLevel: ThermalLevel { mapThermalState(ProcessInfo.processInfo.thermalState, unknownAsRestrictive: true) }
     enum LegacyTimers { case none, allNever, v16Off }
     static func legacyTimers() -> LegacyTimers {
         var map: [String: [String: String]] = [:], sec = ""
@@ -172,16 +180,27 @@ enum Power {
     static var isConfirmedOnAC: Bool {
         isConfirmedACPowerSource(providingPowerSource)
     }
-    static func battery() -> BatteryReading? {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+    static func powerSnapshot() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?) {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
+            return (nil, false, nil)
+        }
         let providing = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String?
+        let confirmedAC = isConfirmedACPowerSource(providing)
+        guard let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return (nil, confirmedAC, providing)
+        }
         for src in list {
             guard let d = IOPSGetPowerSourceDescription(info, src)?.takeUnretainedValue() as? [String: Any], d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
                   let cur = d[kIOPSCurrentCapacityKey] as? Int, let maxV = d[kIOPSMaxCapacityKey] as? Int, maxV > 0 else { continue }
             let onBat = providing == kIOPSBatteryPowerValue, charging = (d[kIOPSIsChargingKey] as? Bool) == true
             let raw = onBat ? (d[kIOPSTimeToEmptyKey] as? Int) : (charging ? (d[kIOPSTimeToFullChargeKey] as? Int) : nil)
-            return BatteryReading(onBattery: onBat, percent: cur * 100 / maxV, isCharging: charging, minutesRemaining: raw.flatMap { $0 > 0 && $0 < 10_000 ? $0 : nil })
-        }; return nil
+            let reading = BatteryReading(onBattery: onBat, percent: cur * 100 / maxV, isCharging: charging, minutesRemaining: raw.flatMap { $0 > 0 && $0 < 10_000 ? $0 : nil })
+            return (reading, confirmedAC && !onBat, providing)
+        }
+        return (nil, confirmedAC, providing)
+    }
+    static func battery() -> BatteryReading? {
+        powerSnapshot().battery
     }
 }
 
@@ -229,13 +248,27 @@ enum Privileged {
             step = min(0.04, step * 2)
         }
     }
-    static func setSleepDisabled(_ on: Bool) -> Bool {
+    static func setSleepDisabledWithOutcome(_ on: Bool) -> (ok: Bool, sleepConfirmedEnabled: Bool) {
         let r = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"])
-        guard r.status == 0 else { invalidateRuleCache(); Log.write("pmset \(on ? 1 : 0) failed (\(r.status)): \(r.output)"); return false }
-        if waitForSleepDisabled(on, timeout: on ? 2.0 : 3.0) { return true }
+        guard r.status == 0 else {
+            invalidateRuleCache()
+            Log.write("pmset \(on ? 1 : 0) failed (\(r.status)): \(r.output)")
+            return (false, Power.sleepConfirmedEnabled)
+        }
+        if waitForSleepDisabled(on, timeout: on ? 2.0 : 3.0) {
+            return (true, !on)
+        }
         Log.write("pmset \(on ? 1 : 0) exited 0 but SleepDisabled was not confirmed")
-        if on { let rb = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"]); Log.write("↩️ Rolled back unconfirmed enable (status \(rb.status))") }
-        return false
+        if on {
+            let rb = run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"])
+            let rbConfirmed = (rb.status == 0 && waitForSleepDisabled(false, timeout: 2.0)) || Power.sleepConfirmedEnabled
+            Log.write("↩️ Rolled back unconfirmed enable (status \(rb.status), confirmed=\(rbConfirmed))")
+            return (false, rbConfirmed)
+        }
+        return (false, Power.sleepConfirmedEnabled)
+    }
+    static func setSleepDisabled(_ on: Bool) -> Bool {
+        setSleepDisabledWithOutcome(on).ok
     }
     static func appleScriptSource(_ script: String, prompt: String) -> String {
         let q: (String) -> String = { "\"" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
@@ -264,6 +297,7 @@ enum Privileged {
 enum CrashWatchdog {
     static let flag = "--watchdog"
     static let cleanByte: UInt8 = UInt8(ascii: "C")
+    static let readyByte: UInt8 = UInt8(ascii: "R")
     enum Outcome: Equatable { case disarmed, recover, keepWaiting, error }
     static func classify(bytesRead: Int, byte: UInt8) -> Outcome { bytesRead > 0 ? (byte == cleanByte ? .disarmed : .keepWaiting) : (bytesRead == 0 ? .recover : .error) }
     static func isPipeFD(_ fd: Int32) -> Bool { var st = stat(); return fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFIFO }
@@ -284,6 +318,10 @@ enum CrashWatchdog {
     static func runChild() -> Never {
         signal(SIGPIPE, SIG_IGN)
         guard isPipeFD(STDIN_FILENO) else { _exit(0) }
+        if isPipeFD(STDOUT_FILENO) {
+            var r = readyByte
+            while Darwin.write(STDOUT_FILENO, &r, 1) < 0 && errno == EINTR {}
+        }
         runLoop(readFD: STDIN_FILENO) {
             if Power.sleepDisabledFast == false { Thread.sleep(forTimeInterval: 0.25) }
             if Power.sleepDisabledFast != false {
@@ -300,59 +338,145 @@ enum CrashWatchdog {
 
 final class WatchdogController {
     static var enabled = false
-    private let lock = NSLock()
+    private let controlQueue = DispatchQueue(label: "staylid.watchdog.controller")
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private var proc: Process?, writeHandle: FileHandle?, lastFailure = Date.distantPast
-    var isArmed: Bool { lock.lock(); defer { lock.unlock() }; return proc?.isRunning == true && writeHandle != nil }
-    var hasWriter: Bool { lock.lock(); defer { lock.unlock() }; return writeHandle != nil }
-    @discardableResult
-    func arm(executableURL: URL? = Bundle.main.executableURL, arguments: [String] = [CrashWatchdog.flag]) -> Bool {
-        guard Self.enabled || executableURL != Bundle.main.executableURL else { return false }
-        lock.lock()
-        if let p = proc, p.isRunning, writeHandle != nil { lock.unlock(); return true }
-        if writeHandle != nil { lock.unlock(); disarm(); lock.lock() }
-        guard Date().timeIntervalSince(lastFailure) > 60, let url = executableURL else { lock.unlock(); return false }
-        lock.unlock()
-        let pipe = Pipe(), p = Process()
-        let wfd = pipe.fileHandleForWriting.fileDescriptor, flags = fcntl(wfd, F_GETFD)
-        guard flags != -1, fcntl(wfd, F_SETFD, flags | FD_CLOEXEC) != -1 else {
-            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
-            lock.lock(); lastFailure = Date(); lock.unlock(); return false
-        }
-        p.executableURL = url; p.arguments = arguments
-        p.standardInput = pipe.fileHandleForReading; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        do {
-            try p.run(); try? pipe.fileHandleForReading.close()
-            lock.lock()
-            if proc?.isRunning == true && writeHandle != nil {
-                lock.unlock()
-                var c = CrashWatchdog.cleanByte; while Darwin.write(pipe.fileHandleForWriting.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
-                try? pipe.fileHandleForWriting.close()
-                return true
-            } else {
-                proc = p; writeHandle = pipe.fileHandleForWriting
-                lock.unlock()
-                return true
-            }
-        } catch {
-            try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
-            lock.lock(); lastFailure = Date(); lock.unlock()
-            Log.write("⚠️ Watchdog launch failed: \(error.localizedDescription)")
-            return false
+    var onUnexpectedExit: (() -> Void)?
+
+    init() {
+        controlQueue.setSpecific(key: queueKey, value: 1)
+    }
+
+    private func onControlQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
+        return controlQueue.sync(execute: body)
+    }
+
+    var isArmed: Bool { onControlQueue { proc?.isRunning == true && writeHandle != nil } }
+    var hasWriter: Bool { onControlQueue { writeHandle != nil } }
+
+    private static func waitForReadyByte(fd: Int32, timeout: TimeInterval) -> Bool {
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0.05, timeout) * 1_000_000_000)
+        while true {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < deadlineNs else { return false }
+            let remMs = max(1, Int32(min(Int64(Int32.max), Int64((deadlineNs &- nowNs) / 1_000_000))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, remMs)
+            if pr < 0 && errno == EINTR { continue }
+            guard pr > 0 else { return false }
+            var b: UInt8 = 0
+            let n = Darwin.read(fd, &b, 1)
+            if n < 0 && errno == EINTR { continue }
+            guard n == 1 else { return false }
+            if b == CrashWatchdog.readyByte { return true }
         }
     }
-    func disarm() {
-        lock.lock()
+
+    @discardableResult
+    func arm(executableURL: URL? = Bundle.main.executableURL, arguments: [String] = [CrashWatchdog.flag], requireReadiness: Bool? = nil, readinessTimeout: TimeInterval = 2.0) -> Bool {
+        guard Self.enabled || executableURL != Bundle.main.executableURL else { return false }
+        let needReady = requireReadiness ?? (arguments == [CrashWatchdog.flag])
+        return onControlQueue {
+            if let p = proc, p.isRunning, writeHandle != nil { return true }
+            if writeHandle != nil { disarmLocked() }
+            guard Date().timeIntervalSince(lastFailure) > 60, let url = executableURL else { return false }
+
+            let pipe = Pipe(), p = Process()
+            let wfd = pipe.fileHandleForWriting.fileDescriptor, flags = fcntl(wfd, F_GETFD)
+            guard flags != -1, fcntl(wfd, F_SETFD, flags | FD_CLOEXEC) != -1 else {
+                try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
+                lastFailure = Date()
+                return false
+            }
+            _ = fcntl(wfd, F_SETNOSIGPIPE, 1)
+            let readyPipe: Pipe? = needReady ? Pipe() : nil
+            if let rp = readyPipe {
+                let rfd = rp.fileHandleForReading.fileDescriptor, rflags = fcntl(rfd, F_GETFD)
+                guard rflags != -1, fcntl(rfd, F_SETFD, rflags | FD_CLOEXEC) != -1 else {
+                    try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
+                    try? rp.fileHandleForReading.close(); try? rp.fileHandleForWriting.close()
+                    lastFailure = Date()
+                    return false
+                }
+            }
+            p.executableURL = url; p.arguments = arguments
+            p.standardInput = pipe.fileHandleForReading
+            p.standardOutput = readyPipe?.fileHandleForWriting ?? FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            p.terminationHandler = { [weak self] exited in
+                guard let self = self else { return }
+                let unexpected: Bool = self.onControlQueue {
+                    guard self.proc === exited else { return false }
+                    if let wh = self.writeHandle { try? wh.close() }
+                    self.writeHandle = nil
+                    self.proc = nil
+                    return true
+                }
+                if unexpected {
+                    Log.write("⚠️ Watchdog process exited unexpectedly (status \(exited.terminationStatus))")
+                    DispatchQueue.main.async { [weak self] in self?.onUnexpectedExit?() }
+                }
+            }
+            do {
+                try p.run()
+                try? pipe.fileHandleForReading.close()
+                try? readyPipe?.fileHandleForWriting.close()
+                if let rp = readyPipe {
+                    let ready = Self.waitForReadyByte(fd: rp.fileHandleForReading.fileDescriptor, timeout: readinessTimeout)
+                    try? rp.fileHandleForReading.close()
+                    guard ready, p.isRunning else {
+                        if p.isRunning {
+                            var clean = CrashWatchdog.cleanByte
+                            while Darwin.write(pipe.fileHandleForWriting.fileDescriptor, &clean, 1) < 0 && errno == EINTR {}
+                        }
+                        try? pipe.fileHandleForWriting.close()
+                        lastFailure = Date()
+                        Log.write("⚠️ Watchdog failed readiness handshake or exited prematurely")
+                        return false
+                    }
+                }
+                guard p.isRunning else {
+                    try? pipe.fileHandleForWriting.close()
+                    lastFailure = Date()
+                    return false
+                }
+                if proc?.isRunning == true, writeHandle != nil {
+                    var clean = CrashWatchdog.cleanByte
+                    while Darwin.write(pipe.fileHandleForWriting.fileDescriptor, &clean, 1) < 0 && errno == EINTR {}
+                    try? pipe.fileHandleForWriting.close()
+                    return true
+                }
+                proc = p
+                writeHandle = pipe.fileHandleForWriting
+                return true
+            } catch {
+                try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close()
+                try? readyPipe?.fileHandleForReading.close(); try? readyPipe?.fileHandleForWriting.close()
+                lastFailure = Date()
+                Log.write("⚠️ Watchdog launch failed: \(error.localizedDescription)")
+                return false
+            }
+        }
+    }
+
+    private func disarmLocked() {
+        let p = proc
         let wh = writeHandle; writeHandle = nil; proc = nil
-        lock.unlock()
         guard let wh = wh else { return }
-        var c = CrashWatchdog.cleanByte; while Darwin.write(wh.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
+        if p?.isRunning == true {
+            var c = CrashWatchdog.cleanByte; while Darwin.write(wh.fileDescriptor, &c, 1) < 0 && errno == EINTR {}
+        }
         try? wh.close()
     }
+
+    func disarm() {
+        onControlQueue { disarmLocked() }
+    }
+
     deinit {
-        lock.lock()
-        let wh = writeHandle; writeHandle = nil; proc = nil
-        lock.unlock()
-        if let wh = wh { try? wh.close() }
+        if let wh = writeHandle { try? wh.close() }
+        writeHandle = nil; proc = nil
     }
 }
 
@@ -445,7 +569,7 @@ final class ManualDimMonitor {
 enum CLIProtocol {
     static let knownSubcommands: Set<String> = ["run", "watch", "lease", "wake", "on", "off", "toggle", "status", "dim", "help", "--help", "-h", "version", "--version", "-v"]
     static let maxLineBytes = 1024
-    static let maxReplyBytes = 16384
+    static let maxReplyBytes = 65_536
     static let unplugCategoryID = "STAYLID_UNPLUG"
     static let actionTurnOffID = "STAYLID_TURN_OFF"
     static let actionKeepAwakeID = "STAYLID_KEEP_AWAKE"
@@ -1502,7 +1626,7 @@ final class CLIServer {
 
     enum AutoDisableCommitDecision: Equatable {
         case commit(generation: UInt64)
-        case skipDueToAdmission(activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64)
+        case skipDueToAdmission(activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64, acScopedCount: Int)
     }
 
     struct LeaseSnapshot: Equatable {
@@ -1614,12 +1738,15 @@ final class CLIServer {
     private var appHasNonCLIOwner = false
     private var appHasNonWakeNonCLIOwner = false
     private var appWakeHoldActive = false
+    private var appLingerAcScoped = false
     private var appIsExpiringUserTimerOnly = false
     private var appIsLingering = false
     private var appIsAwake = false
     private var appIsPaused = false
     private var appIsBusy = false
     private var cleanGraceUntil: TimeInterval = 0
+    private var pendingCleanLingerUntil: TimeInterval = 0
+    private var pendingCleanLingerAcScoped = false
     private var _defaultLingerSeconds: TimeInterval = StayLidState.defaultCliLingerSeconds
 
     var nowMonoSec: () -> TimeInterval
@@ -1627,8 +1754,8 @@ final class CLIServer {
     private var socketName: String { (socketPath as NSString).lastPathComponent }
 
     var onCommand: ((String, @escaping (String) -> Void) -> Void)?
-    /// (labels, leaseGeneration, releaseDisposition, lingerDeadlineMono)
-    var onLeasesChanged: (([String], UInt64, LeaseReleaseDisposition, TimeInterval?) -> Void)?
+    /// (labels, leaseGeneration, acScopedCount, releaseDisposition, lingerDeadlineMono)
+    var onLeasesChanged: (([String], UInt64, Int, LeaseReleaseDisposition, TimeInterval?) -> Void)?
 
     var defaultLingerSeconds: TimeInterval {
         get { onQueue { _defaultLingerSeconds } }
@@ -1673,11 +1800,21 @@ final class CLIServer {
         return c
     }
 
+    private func clearPendingLingerLocked() {
+        pendingCleanLingerUntil = 0
+        pendingCleanLingerAcScoped = false
+    }
+
     private func shouldInheritAcScopeLocked() -> Bool {
         guard !appHasNonWakeNonCLIOwner else { return false }
         if appWakeHoldActive { return true }
         let total = totalActiveLeaseCountLocked()
-        return total > 0 && acScopedLeaseCountLocked() == total
+        if total > 0 {
+            return acScopedLeaseCountLocked() == total
+        }
+        if appIsLingering && appLingerAcScoped { return true }
+        let now = nowMonoSec()
+        return pendingCleanLingerUntil > now && pendingCleanLingerAcScoped
     }
 
     func acScopedLeaseCount() -> Int { onQueue { acScopedLeaseCountLocked() } }
@@ -1704,23 +1841,44 @@ final class CLIServer {
     func injectPIDExitForTesting(pid: pid_t, regGen: UInt64) { onQueue { pidWatcher.handleExitEvent(pid: pid, regGen: regGen) } }
     func setPIDDeleteOverrideForTesting(_ hook: ((Int32, pid_t) -> (Int32, Int32))?) { onQueue { pidWatcher.keventDeleteOverrideForTesting = hook } }
 
-    func syncAppOwnership(isAwake: Bool, hasNonCLIOwner: Bool, isLingering: Bool, isPaused: Bool, isBusy: Bool, isExpiringUserTimerOnly: Bool = false, wakeHoldActive: Bool = false, hasNonWakeNonCLIOwner: Bool = false) {
+    @discardableResult
+    func syncAppOwnership(
+        isAwake: Bool,
+        hasNonCLIOwner: Bool,
+        isLingering: Bool,
+        isPaused: Bool,
+        isBusy: Bool,
+        isExpiringUserTimerOnly: Bool = false,
+        wakeHoldActive: Bool = false,
+        hasNonWakeNonCLIOwner: Bool = false,
+        lingerAcScoped: Bool = false,
+        evictAcScopedLeases: Bool = false,
+        evictionReason: String = "ERR ac_lost"
+    ) -> (labels: [String], generation: UInt64, acScopedCount: Int, ownershipGeneration: UInt64) {
         onQueue {
+            if evictAcScopedLeases {
+                _ = dropAcScopedLeasesLocked(pendingReply: evictionReason, notifyCallback: false)
+            }
             let gainedOwner = !appHasNonCLIOwner && hasNonCLIOwner
             appIsAwake = isAwake
             appHasNonCLIOwner = hasNonCLIOwner
             appWakeHoldActive = wakeHoldActive
             appHasNonWakeNonCLIOwner = hasNonWakeNonCLIOwner
             appIsLingering = isLingering
+            appLingerAcScoped = isLingering && lingerAcScoped
             appIsPaused = isPaused
             appIsBusy = isBusy
             appIsExpiringUserTimerOnly = isExpiringUserTimerOnly
             if gainedOwner { ownershipGeneration &+= 1 }
+            if hasNonWakeNonCLIOwner || isLingering || evictAcScopedLeases || totalActiveLeaseCountLocked() > 0 || (!isAwake && !isBusy && !isLingering) {
+                clearPendingLingerLocked()
+            }
             if !isAwake && !isBusy && !isLingering { cleanGraceUntil = 0 }
+            return (activeLabelsLocked(), leaseGeneration, acScopedLeaseCountLocked(), ownershipGeneration)
         }
     }
 
-    func clearCleanGrace() { onQueue { cleanGraceUntil = 0 } }
+    func clearCleanGrace() { onQueue { cleanGraceUntil = 0; clearPendingLingerLocked() } }
 
     func reserveIdleOff(expectedGeneration: UInt64) -> Bool {
         onQueue {
@@ -1729,14 +1887,15 @@ final class CLIServer {
                   totalActiveLeaseCountLocked() == 0, !appHasNonCLIOwner else { return false }
             disableCommitPhase = .idleOffReserved(gen: expectedGeneration)
             cleanGraceUntil = 0
+            clearPendingLingerLocked()
             return true
         }
     }
 
-    func leaseOwnershipSnapshot() -> (labels: [String], generation: UInt64) {
+    func leaseOwnershipSnapshot() -> (labels: [String], generation: UInt64, acScopedCount: Int) {
         onQueue {
             _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
-            return (activeLabelsLocked(), leaseGeneration)
+            return (activeLabelsLocked(), leaseGeneration, acScopedLeaseCountLocked())
         }
     }
 
@@ -1748,7 +1907,7 @@ final class CLIServer {
             if active > 0 || (appHasNonCLIOwner && !appIsExpiringUserTimerOnly)
                 || ownershipGeneration != expectedGeneration {
                 if case .idleOffReserved = disableCommitPhase { disableCommitPhase = .idle }
-                return .skipDueToAdmission(activeCount: active, labels: activeLabelsLocked(), leaseGeneration: leaseGeneration, ownershipGeneration: ownershipGeneration)
+                return .skipDueToAdmission(activeCount: active, labels: activeLabelsLocked(), leaseGeneration: leaseGeneration, ownershipGeneration: ownershipGeneration, acScopedCount: acScopedLeaseCountLocked())
             }
             disableCommitPhase = .disablingInFlight(gen: ownershipGeneration)
             return .commit(generation: ownershipGeneration)
@@ -1756,11 +1915,11 @@ final class CLIServer {
     }
 
     /// Completes an in-flight automatic disable on the commit boundary and returns any leases admitted while OS disable ran.
-    func completeAutomaticDisable() -> (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64) {
+    func completeAutomaticDisable() -> (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64, acScopedCount: Int) {
         onQueue {
             if case .disablingInFlight = disableCommitPhase { disableCommitPhase = .idle }
             _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
-            return (totalActiveLeaseCountLocked(), activeLabelsLocked(), leaseGeneration, ownershipGeneration)
+            return (totalActiveLeaseCountLocked(), activeLabelsLocked(), leaseGeneration, ownershipGeneration, acScopedLeaseCountLocked())
         }
     }
 
@@ -2167,32 +2326,40 @@ final class CLIServer {
 
     func dropAllLeases() { onQueue { dropAllLeasesLocked(notifyCallback: true) } }
 
-    func dropAcScopedLeases() {
-        onQueue {
-            var removed = false
-            for fd in Array(socketLeaseOrder) {
-                guard let rec = socketLeases[fd], rec.acScoped else { continue }
-                _ = CLIProtocol.writeLine(fd: fd, rec.pendingReply ? "ERR ac_lost" : "CANCELLED")
-                removeSocketLeaseLocked(fd)
-                removed = true
-            }
-            for k in Array(keyedLeaseOrder) {
-                guard let rec = keyedLeases[k], rec.acScoped else { continue }
-                removeKeyedLeaseLocked(k, replyIfPending: "ERR ac_lost")
-                removed = true
-            }
-            guard removed else { return }
-            leaseGeneration &+= 1
-            ownershipGeneration &+= 1
-            if totalActiveLeaseCountLocked() == 0 { cleanGraceUntil = 0 }
-            emitLeasesChangedLocked(releaseDisposition: .none)
+    @discardableResult
+    private func dropAcScopedLeasesLocked(pendingReply: String = "ERR ac_lost", notifyCallback: Bool) -> Bool {
+        var removed = false
+        for fd in Array(socketLeaseOrder) {
+            guard let rec = socketLeases[fd], rec.acScoped else { continue }
+            _ = CLIProtocol.writeLine(fd: fd, rec.pendingReply ? pendingReply : "CANCELLED")
+            removeSocketLeaseLocked(fd)
+            removed = true
         }
+        for k in Array(keyedLeaseOrder) {
+            guard let rec = keyedLeases[k], rec.acScoped else { continue }
+            removeKeyedLeaseLocked(k, replyIfPending: pendingReply)
+            removed = true
+        }
+        if pendingCleanLingerAcScoped {
+            clearPendingLingerLocked()
+        }
+        guard removed else { return false }
+        leaseGeneration &+= 1
+        ownershipGeneration &+= 1
+        if totalActiveLeaseCountLocked() == 0 { cleanGraceUntil = 0; clearPendingLingerLocked() }
+        if notifyCallback { emitLeasesChangedLocked(releaseDisposition: .none) }
+        return true
+    }
+
+    func dropAcScopedLeases() {
+        onQueue { _ = dropAcScopedLeasesLocked(notifyCallback: true) }
     }
 
     private func dropAllLeasesLocked(notifyCallback: Bool) {
         leaseGeneration &+= 1
         ownershipGeneration &+= 1
         cleanGraceUntil = 0
+        clearPendingLingerLocked()
         for fd in Array(socketLeaseOrder) {
             let pending = socketLeases[fd]?.pendingReply == true
             _ = CLIProtocol.writeLine(fd: fd, pending ? "ERR cancelled" : "CANCELLED")
@@ -2209,12 +2376,13 @@ final class CLIServer {
     private func emitLeasesChangedLocked(releaseDisposition: LeaseReleaseDisposition = .none, lingerDeadlineMono: TimeInterval? = nil) {
         let generation = leaseGeneration
         let labels = activeLabelsLocked()
+        let acScopedCount = acScopedLeaseCountLocked()
         let callback = onLeasesChanged
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.onQueue({ self.leaseGeneration == generation }) else { return }
             let effectiveDeadline: TimeInterval? = (releaseDisposition != .none) ? lingerDeadlineMono : nil
             let effectiveDisposition: LeaseReleaseDisposition = effectiveDeadline != nil ? releaseDisposition : .none
-            callback?(labels, generation, effectiveDisposition, effectiveDeadline)
+            callback?(labels, generation, acScopedCount, effectiveDisposition, effectiveDeadline)
         }
     }
 
@@ -2271,13 +2439,14 @@ final class CLIServer {
     private func completeSocketReleaseLocked(fd cfd: Int32, explicitClean: Bool) {
         guard let rec = socketLeases[cfd] else { return }
         let wasPending = rec.pendingReply
+        let wasAllAcScoped = !appHasNonWakeNonCLIOwner && totalActiveLeaseCountLocked() > 0 && acScopedLeaseCountLocked() == totalActiveLeaseCountLocked()
         removeSocketLeaseLocked(cfd)
         leaseGeneration &+= 1
         ownershipGeneration &+= 1
         let remainingCount = totalActiveLeaseCountLocked()
         let now = nowMonoSec()
         if wasPending {
-            if remainingCount == 0 { cleanGraceUntil = 0 }
+            if remainingCount == 0 { cleanGraceUntil = 0; clearPendingLingerLocked() }
             emitLeasesChangedLocked(releaseDisposition: .none)
             return
         }
@@ -2288,13 +2457,19 @@ final class CLIServer {
                 if remainingCount == 0 {
                     let eff = min(StayLidState.maxCliLingerSeconds, max(reqLinger, max(0, cleanGraceUntil - now)))
                     cleanGraceUntil = 0
+                    if eff > 0 {
+                        pendingCleanLingerUntil = now + eff
+                        pendingCleanLingerAcScoped = wasAllAcScoped
+                    } else {
+                        clearPendingLingerLocked()
+                    }
                     emitLeasesChangedLocked(releaseDisposition: eff > 0 ? .explicitClean : .none, lingerDeadlineMono: eff > 0 ? (now + eff) : nil)
                 } else {
                     emitLeasesChangedLocked(releaseDisposition: .none)
                 }
             } else {
                 // Abrupt EOF on HOLD2 (crash/signal): bypass all grace if final lease.
-                if remainingCount == 0 { cleanGraceUntil = 0 }
+                if remainingCount == 0 { cleanGraceUntil = 0; clearPendingLingerLocked() }
                 emitLeasesChangedLocked(releaseDisposition: .none)
             }
         } else {
@@ -2302,6 +2477,12 @@ final class CLIServer {
             if remainingCount == 0 {
                 let compat = min(60.0, effectiveLingerLocked(nil))
                 cleanGraceUntil = 0
+                if compat > 0 {
+                    pendingCleanLingerUntil = now + compat
+                    pendingCleanLingerAcScoped = wasAllAcScoped
+                } else {
+                    clearPendingLingerLocked()
+                }
                 emitLeasesChangedLocked(releaseDisposition: compat > 0 ? .legacyCompatEOF : .none, lingerDeadlineMono: compat > 0 ? (now + compat) : nil)
             } else {
                 emitLeasesChangedLocked(releaseDisposition: .none)
@@ -2316,6 +2497,7 @@ final class CLIServer {
         }
         let timer = scheduleSocketHandshakeTimeoutLocked(fd: cfd)
         let inheritAcScope = shouldInheritAcScopeLocked()
+        clearPendingLingerLocked()
         let rec = SocketLeaseRecord(fd: cfd, label: label, isLegacyHold: isLegacy,
                                     requestedLingerSeconds: requestedLinger, acquiredAtWall: nowWallSec(),
                                     pendingReply: true, readBuf: [], handshakeTimer: timer,
@@ -2485,6 +2667,7 @@ final class CLIServer {
         let label = StayLidCore.sanitizeLeaseLabel(rawLabel.isEmpty ? leaseKey : rawLabel)
         let timer = scheduleKeyedHandshakeTimeoutLocked(key: leaseKey, incarnation: newIncarnation)
         let inheritAcScope = existingRecord?.acScoped ?? shouldInheritAcScopeLocked()
+        clearPendingLingerLocked()
         let rec = KeyedLeaseRecord(
             key: leaseKey,
             incarnation: newIncarnation,
@@ -2619,6 +2802,7 @@ final class CLIServer {
             return
         }
         let wasPending = rec.pendingReplyFD != nil
+        let wasAllAcScoped = !appHasNonWakeNonCLIOwner && totalActiveLeaseCountLocked() > 0 && acScopedLeaseCountLocked() == totalActiveLeaseCountLocked()
         let reqLinger = effectiveLingerLocked(lingerOverride ?? rec.requestedLingerSeconds)
         let now = nowMonoSec()
         let stillEligibleForCleanGrace: Bool = {
@@ -2636,12 +2820,18 @@ final class CLIServer {
             if remaining == 0 {
                 let eff = min(StayLidState.maxCliLingerSeconds, max(reqLinger, max(0, cleanGraceUntil - now)))
                 cleanGraceUntil = 0
+                if eff > 0 {
+                    pendingCleanLingerUntil = now + eff
+                    pendingCleanLingerAcScoped = wasAllAcScoped
+                } else {
+                    clearPendingLingerLocked()
+                }
                 emitLeasesChangedLocked(releaseDisposition: eff > 0 ? .explicitClean : .none, lingerDeadlineMono: eff > 0 ? (now + eff) : nil)
             } else {
                 emitLeasesChangedLocked(releaseDisposition: .none)
             }
         } else {
-            if remaining == 0 { cleanGraceUntil = 0 }
+            if remaining == 0 { cleanGraceUntil = 0; clearPendingLingerLocked() }
             emitLeasesChangedLocked(releaseDisposition: .none)
         }
 
@@ -3387,11 +3577,25 @@ enum CLIClient {
         return nil
     }
 
-    static func sendOneShot(_ command: String, socketPath: String = CLIProtocol.defaultSocketPath, launchIfNeeded: Bool = true, timeoutMs: Int32 = 3000) -> String? {
-        guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else { return nil }
+    enum OneShotReply: Equatable {
+        case reply(String)
+        case notRunning
+        case protocolError
+    }
+
+    static func sendOneShotDetailed(_ command: String, socketPath: String = CLIProtocol.defaultSocketPath, launchIfNeeded: Bool = true, timeoutMs: Int32 = 3000) -> OneShotReply {
+        guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else { return .notRunning }
         defer { close(fd) }
-        guard CLIProtocol.writeLine(fd: fd, command) else { return nil }
-        return CLIProtocol.readLine(fd: fd, maxBytes: CLIProtocol.maxReplyBytes, timeoutMs: timeoutMs)
+        guard CLIProtocol.writeLine(fd: fd, command) else { return .protocolError }
+        guard let line = CLIProtocol.readLine(fd: fd, maxBytes: CLIProtocol.maxReplyBytes, timeoutMs: timeoutMs) else { return .protocolError }
+        return .reply(line)
+    }
+
+    static func sendOneShot(_ command: String, socketPath: String = CLIProtocol.defaultSocketPath, launchIfNeeded: Bool = true, timeoutMs: Int32 = 3000) -> String? {
+        if case .reply(let line) = sendOneShotDetailed(command, socketPath: socketPath, launchIfNeeded: launchIfNeeded, timeoutMs: timeoutMs) {
+            return line
+        }
+        return nil
     }
 
     private static func randomLeaseKey() -> String {
@@ -4044,13 +4248,15 @@ enum CLIClient {
             targetEpoch = parsed
         } else if let inStr = inRaw {
             guard let dur = ScheduledWakeStore.parseWakeDurationSeconds(inStr, maxSeconds: ScheduledWakeStore.maxHorizonSec) else { return nil }
-            targetEpoch = nowEpochSec + dur
+            let (sum, addOverflow) = nowEpochSec.addingReportingOverflow(dur)
+            guard !addOverflow else { return nil }
+            targetEpoch = sum
         } else {
             return nil
         }
 
-        let delta = targetEpoch - nowEpochSec
-        guard delta >= ScheduledWakeStore.minHorizonSec && delta <= ScheduledWakeStore.maxHorizonSec else { return nil }
+        let (delta, subOverflow) = targetEpoch.subtractingReportingOverflow(nowEpochSec)
+        guard !subOverflow, delta >= ScheduledWakeStore.minHorizonSec && delta <= ScheduledWakeStore.maxHorizonSec else { return nil }
 
         let holdSec: Int
         if let hStr = holdRaw {
@@ -4065,6 +4271,29 @@ enum CLIClient {
         return .schedule(targetEpochSec: targetEpoch, holdSec: holdSec, label: label, json: wantJSON)
     }
 
+    static func classifyWakeListReply(_ reply: String, wantJSON: Bool) -> (ok: Bool, output: String) {
+        if wantJSON {
+            guard let data = reply.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  obj is [Any] else {
+                return (false, #"{"error":"malformed_reply","ok":false}"#)
+            }
+            return (true, reply)
+        }
+        return (reply.hasPrefix("OK "), reply)
+    }
+
+    static func classifyWakeMutationReply(_ reply: String, wantJSON: Bool) -> (ok: Bool, output: String) {
+        if wantJSON {
+            guard let data = reply.data(using: .utf8),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return (false, #"{"error":"malformed_reply","ok":false}"#)
+            }
+            return (dict["ok"] as? Bool == true, reply)
+        }
+        return (reply.hasPrefix("OK "), reply)
+    }
+
     private static func runWakeSubcommand(_ args: [String]) -> Never {
         guard let cmd = parseWakeArgs(args) else {
             fputs("\(wakeUsageLine)\n", stderr)
@@ -4073,34 +4302,54 @@ enum CLIClient {
         }
         switch cmd {
         case .list(let wantJSON):
-            guard let reply = sendOneShot(wantJSON ? "WAKE_LIST JSON" : "WAKE_LIST", launchIfNeeded: false) else {
+            switch sendOneShotDetailed(wantJSON ? "WAKE_LIST JSON" : "WAKE_LIST", launchIfNeeded: false) {
+            case .notRunning:
                 if wantJSON { print(#"{"error":"not_running","running":false}"#) }
                 else { fputs("StayLid is not running.\n", stderr) }
                 exit(1)
+            case .protocolError:
+                if wantJSON { print(#"{"error":"protocol_error","ok":false}"#) }
+                else { fputs("Failed to read reply from StayLid.\n", stderr) }
+                exit(1)
+            case .reply(let reply):
+                let res = classifyWakeListReply(reply, wantJSON: wantJSON)
+                print(res.output)
+                exit(res.ok ? 0 : 1)
             }
-            print(reply); exit(0)
         case .schedule(let targetEpochSec, let holdSec, let label, let wantJSON):
             let jsonPart = wantJSON ? " json=1" : ""
             let wire = "WAKE_ADD epoch=\(targetEpochSec) hold=\(holdSec)\(jsonPart) -- \(label)"
-            guard let reply = sendOneShot(wire, launchIfNeeded: true, timeoutMs: 65000) else {
+            switch sendOneShotDetailed(wire, launchIfNeeded: true, timeoutMs: 65000) {
+            case .notRunning:
                 if wantJSON { print(#"{"error":"not_running","ok":false}"#) }
                 else { fputs("Could not connect to StayLid.\n", stderr) }
                 exit(1)
+            case .protocolError:
+                if wantJSON { print(#"{"error":"protocol_error","ok":false}"#) }
+                else { fputs("Failed to read reply from StayLid.\n", stderr) }
+                exit(1)
+            case .reply(let reply):
+                let res = classifyWakeMutationReply(reply, wantJSON: wantJSON)
+                print(res.output)
+                exit(res.ok ? 0 : 1)
             }
-            print(reply)
-            let ok = wantJSON ? reply.contains(#""ok":true"#) : reply.hasPrefix("OK ")
-            exit(ok ? 0 : 1)
         case .cancel(let id, let all, let wantJSON):
             let jsonPart = wantJSON ? " json=1" : ""
             let wire = all ? "WAKE_CANCEL all=1\(jsonPart)" : "WAKE_CANCEL id=\(id ?? "")\(jsonPart)"
-            guard let reply = sendOneShot(wire, launchIfNeeded: false, timeoutMs: 65000) else {
+            switch sendOneShotDetailed(wire, launchIfNeeded: false, timeoutMs: 65000) {
+            case .notRunning:
                 if wantJSON { print(#"{"error":"not_running","ok":false}"#) }
                 else { fputs("StayLid is not running.\n", stderr) }
                 exit(1)
+            case .protocolError:
+                if wantJSON { print(#"{"error":"protocol_error","ok":false}"#) }
+                else { fputs("Failed to read reply from StayLid.\n", stderr) }
+                exit(1)
+            case .reply(let reply):
+                let res = classifyWakeMutationReply(reply, wantJSON: wantJSON)
+                print(res.output)
+                exit(res.ok ? 0 : 1)
             }
-            print(reply)
-            let ok = wantJSON ? reply.contains(#""ok":true"#) : reply.hasPrefix("OK ")
-            exit(ok ? 0 : 1)
         }
     }
 
@@ -4307,11 +4556,21 @@ enum CLIClient {
                 fputs("Usage: staylid status [--json]\n", stderr); exit(2)
             }
             if wantJSON {
-                guard let reply = sendOneShot("STATUS JSON", launchIfNeeded: false) else {
+                switch sendOneShotDetailed("STATUS JSON", launchIfNeeded: false) {
+                case .notRunning:
                     print(#"{"error":"not_running","running":false}"#)
                     exit(1)
+                case .protocolError:
+                    print(#"{"error":"protocol_error","running":true}"#)
+                    exit(1)
+                case .reply(let reply):
+                    guard let data = reply.data(using: .utf8),
+                          (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
+                        print(#"{"error":"malformed_reply","running":true}"#)
+                        exit(1)
+                    }
+                    print(reply); exit(0)
                 }
-                print(reply); exit(0)
             }
             runOneShot("STATUS", launchIfNeeded: false, requireOK: false, failMessage: "StayLid is not running.")
         case "on":
@@ -4454,22 +4713,32 @@ final class ManualEnableGate {
 // MARK: - Experimental Scheduled Wake & DarkWake Bridge (v1.4.0)
 
 /// Monitors IOPMrootDomain system power messages via IORegisterForSystemPower.
-/// Immediately acknowledges kIOMessageCanSystemSleep and kIOMessageSystemWillSleep
-/// with IOAllowPowerChange on the callback thread, performing zero privileged work
-/// or blocking IPC on the callback thread.
+/// Serializes registration, delivery, and teardown on a single serial callbackQueue,
+/// immediately acknowledges kIOMessageCanSystemSleep and kIOMessageSystemWillSleep
+/// with IOAllowPowerChange on that queue, and checks owning generation before
+/// delivering asynchronous wake callbacks.
 final class SystemPowerWakeMonitor {
     static let msgCanSystemSleep: UInt32 = 0xE000_0270
     static let msgSystemWillSleep: UInt32 = 0xE000_0280
     static let msgSystemHasPoweredOn: UInt32 = 0xE000_0300
 
+    private final class RegistrationContext {
+        weak var monitor: SystemPowerWakeMonitor?
+        var rootPort: io_connect_t = 0
+        var detached = false
+        init(monitor: SystemPowerWakeMonitor) { self.monitor = monitor }
+    }
+
     var onSystemHasPoweredOn: (() -> Void)?
     private let callbackQueue = DispatchQueue(label: "staylid.syspower.wake")
+    private let callbackQueueKey = DispatchSpecificKey<UInt8>()
     private let allowPowerChange: (io_connect_t, Int) -> Void
     private let dispatchWake: (@escaping () -> Void) -> Void
-    private let lock = NSLock()
     private var rootPort: io_connect_t = 0
     private var notifyPort: IONotificationPortRef?
     private var notifier: io_object_t = 0
+    private var activeContext: RegistrationContext?
+    private var generation: UInt64 = 0
 
     init(
         allowPowerChange: @escaping (io_connect_t, Int) -> Void = { port, arg in _ = IOAllowPowerChange(port, arg) },
@@ -4477,19 +4746,35 @@ final class SystemPowerWakeMonitor {
     ) {
         self.allowPowerChange = allowPowerChange
         self.dispatchWake = dispatchWake
+        callbackQueue.setSpecific(key: callbackQueueKey, value: 1)
     }
 
-    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return rootPort != 0 }
+    private func onCallbackQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: callbackQueueKey) != nil { return body() }
+        return callbackQueue.sync(execute: body)
+    }
+
+    var isRunning: Bool { onCallbackQueue { rootPort != 0 } }
+    var currentGeneration: UInt64 { onCallbackQueue { generation } }
+
+    func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        onCallbackQueue { generation == gen }
+    }
 
     /// Processes a single IOKit power message. Must never perform privileged work or blocking IPC.
     func handleMessage(rootPort port: io_connect_t, messageType: UInt32, messageArgument: UnsafeMutableRawPointer?) {
         switch messageType {
         case Self.msgCanSystemSleep, Self.msgSystemWillSleep:
+            guard port != 0 else { return }
             allowPowerChange(port, Int(bitPattern: messageArgument))
         case Self.msgSystemHasPoweredOn:
             // Caller MUST NOT call IOAllowPowerChange for kIOMessageSystemHasPoweredOn (IOPMLib.h:149).
+            let gen = onCallbackQueue { generation }
             let handler = onSystemHasPoweredOn
-            dispatchWake { handler?() }
+            dispatchWake { [weak self] in
+                guard let self = self, self.isCurrentGeneration(gen) else { return }
+                handler?()
+            }
         default:
             break
         }
@@ -4497,54 +4782,69 @@ final class SystemPowerWakeMonitor {
 
     @discardableResult
     func start() -> Bool {
-        lock.lock()
-        guard rootPort == 0 else { lock.unlock(); return true }
-        var portRef: IONotificationPortRef?
-        var notif: io_object_t = 0
-        let conn = IORegisterForSystemPower(
-            Unmanaged.passUnretained(self).toOpaque(),
-            &portRef,
-            { refcon, _, messageType, messageArgument in
-                guard let refcon = refcon else { return }
-                let monitor = Unmanaged<SystemPowerWakeMonitor>.fromOpaque(refcon).takeUnretainedValue()
-                monitor.lock.lock()
-                let port = monitor.rootPort
-                monitor.lock.unlock()
-                monitor.handleMessage(rootPort: port, messageType: messageType, messageArgument: messageArgument)
-            },
-            &notif
-        )
-        guard conn != 0, let portRef = portRef else {
-            lock.unlock()
-            return false
+        onCallbackQueue {
+            guard rootPort == 0 else { return true }
+            let ctx = RegistrationContext(monitor: self)
+            var portRef: IONotificationPortRef?
+            var notif: io_object_t = 0
+            let retainedPtr = Unmanaged.passRetained(ctx).toOpaque()
+            let conn = IORegisterForSystemPower(
+                retainedPtr,
+                &portRef,
+                { refcon, _, messageType, messageArgument in
+                    guard let refcon = refcon else { return }
+                    let ctx = Unmanaged<RegistrationContext>.fromOpaque(refcon).takeUnretainedValue()
+                    guard !ctx.detached, let monitor = ctx.monitor else { return }
+                    let port = monitor.rootPort
+                    guard port != 0, port == ctx.rootPort else { return }
+                    monitor.handleMessage(rootPort: port, messageType: messageType, messageArgument: messageArgument)
+                },
+                &notif
+            )
+            guard conn != 0, let portRef = portRef else {
+                Unmanaged<RegistrationContext>.fromOpaque(retainedPtr).release()
+                return false
+            }
+            ctx.rootPort = conn
+            rootPort = conn
+            notifyPort = portRef
+            notifier = notif
+            activeContext = ctx
+            generation &+= 1
+            IONotificationPortSetDispatchQueue(portRef, callbackQueue)
+            return true
         }
-        rootPort = conn
-        notifyPort = portRef
-        notifier = notif
-        IONotificationPortSetDispatchQueue(portRef, callbackQueue)
-        lock.unlock()
-        return true
     }
 
     func stop() {
-        lock.lock()
-        let conn = rootPort
-        let port = notifyPort
-        var notif = notifier
-        rootPort = 0
-        notifyPort = nil
-        notifier = 0
-        lock.unlock()
-        if notif != 0 { _ = IODeregisterForSystemPower(&notif) }
-        if let port = port { IONotificationPortDestroy(port) }
-        if conn != 0 { _ = IOServiceClose(conn) }
+        let detachedCtx: RegistrationContext? = onCallbackQueue {
+            generation &+= 1
+            guard rootPort != 0 else { return nil }
+            activeContext?.detached = true
+            if notifier != 0 { _ = IODeregisterForSystemPower(&notifier) }
+            if let port = notifyPort {
+                IONotificationPortSetDispatchQueue(port, nil)
+                IONotificationPortDestroy(port)
+            }
+            _ = IOServiceClose(rootPort)
+            rootPort = 0
+            notifyPort = nil
+            notifier = 0
+            let prev = activeContext
+            activeContext = nil
+            return prev
+        }
+        if let ctx = detachedCtx {
+            Unmanaged.passUnretained(ctx).release()
+        }
     }
 
     deinit { stop() }
 }
 
 /// OS-bounded kIOPMAssertNetworkClientActive assertion bridging the brief pmset enable transition.
-/// Acquired ONLY after positive AC confirmation and deterministically released on every path.
+/// Acquired ONLY after positive AC confirmation, bound to a single wake ID, and deterministically
+/// released on every path with release-error visibility.
 final class DarkWakeBridgeAssertion {
     static let defaultTimeoutSeconds = 10
     static let maxTimeoutSeconds = 10
@@ -4554,11 +4854,15 @@ final class DarkWakeBridgeAssertion {
 
     private let lock = NSLock()
     private var assertionID: IOPMAssertionID = 0
+    private var ownerWakeID: String? = nil
+    private var _lastReleaseFailure: (code: IOReturn, wakeID: String?)? = nil
     private let isConfirmedOnAC: () -> Bool
     private let createAssertion: CreateFn
     private let releaseAssertion: ReleaseFn
 
     var isHeld: Bool { lock.lock(); defer { lock.unlock() }; return assertionID != 0 }
+    var currentOwnerWakeID: String? { lock.lock(); defer { lock.unlock() }; return ownerWakeID }
+    var lastReleaseFailure: (code: IOReturn, wakeID: String?)? { lock.lock(); defer { lock.unlock() }; return _lastReleaseFailure }
 
     init(
         isConfirmedOnAC: @escaping () -> Bool = { Power.isConfirmedOnAC },
@@ -4575,13 +4879,19 @@ final class DarkWakeBridgeAssertion {
     }
 
     @discardableResult
-    func acquire(timeoutSeconds: Int = DarkWakeBridgeAssertion.defaultTimeoutSeconds) -> Bool {
+    func acquire(forWakeID wakeID: String = "_default", timeoutSeconds: Int = DarkWakeBridgeAssertion.defaultTimeoutSeconds) -> Bool {
+        lock.lock()
+        if assertionID != 0 && ownerWakeID != wakeID {
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
         guard isConfirmedOnAC() else {
-            release()
+            release(forWakeID: wakeID)
             return false
         }
         let clampedTimeout = max(1, min(Self.maxTimeoutSeconds, timeoutSeconds))
-        release()
+        release(forWakeID: wakeID)
         let props: [String: Any] = [
             kIOPMAssertionTypeKey as String: kIOPMAssertNetworkClientActive as String,
             kIOPMAssertionNameKey as String: "StayLid DarkWake Bridge",
@@ -4593,30 +4903,69 @@ final class DarkWakeBridgeAssertion {
         guard rc == kIOReturnSuccess, id != 0 else { return false }
         // Re-check AC immediately after acquiring so we never keep an assertion off AC.
         guard isConfirmedOnAC() else {
-            _ = releaseAssertion(id)
+            let relRC = releaseAssertion(id)
+            if relRC != kIOReturnSuccess {
+                lock.lock(); _lastReleaseFailure = (relRC, wakeID); lock.unlock()
+                Log.write("⚠️ DarkWakeBridgeAssertion release failed after AC drop (rc=\(relRC)) for wake \(wakeID)")
+            }
             return false
         }
         lock.lock()
+        if assertionID != 0 && ownerWakeID != wakeID {
+            lock.unlock()
+            _ = releaseAssertion(id)
+            return false
+        }
         let previous = assertionID
         assertionID = id
+        ownerWakeID = wakeID
         lock.unlock()
-        if previous != 0 { _ = releaseAssertion(previous) }
+        if previous != 0 {
+            let relRC = releaseAssertion(previous)
+            if relRC != kIOReturnSuccess {
+                lock.lock(); _lastReleaseFailure = (relRC, wakeID); lock.unlock()
+                Log.write("⚠️ DarkWakeBridgeAssertion prior-id release failed (rc=\(relRC)) for wake \(wakeID)")
+            }
+        }
         return true
     }
 
-    func release() {
+    func release(forWakeID wakeID: String? = nil) {
         lock.lock()
+        guard assertionID != 0 else { lock.unlock(); return }
+        if let wakeID = wakeID, ownerWakeID != wakeID {
+            lock.unlock()
+            return
+        }
         let id = assertionID
-        assertionID = 0
+        let owner = ownerWakeID
         lock.unlock()
-        if id != 0 { _ = releaseAssertion(id) }
+
+        let rc = releaseAssertion(id)
+        lock.lock()
+        if rc != kIOReturnSuccess {
+            _lastReleaseFailure = (rc, owner)
+            Log.write("⚠️ DarkWakeBridgeAssertion release failed (rc=\(rc)) for wake \(owner ?? "unknown"); OS timeout remains final bound")
+        }
+        if assertionID == id {
+            assertionID = 0
+            ownerWakeID = nil
+        }
+        lock.unlock()
     }
 
     deinit { release() }
 }
 
 enum ScheduledWakeStatus: String, Codable, Equatable {
-    case scheduled, fired, missed, declined, cancelled
+    case pendingAdd = "pending_add"
+    case scheduled
+    case pendingCancel = "pending_cancel"
+    case reserved
+    case fired
+    case missed
+    case declined
+    case cancelled
 }
 
 struct ScheduledWakeRecord: Codable, Equatable {
@@ -4653,11 +5002,14 @@ enum WakeScheduleError: Error, Equatable {
     case horizonTooShort
     case horizonTooLong
     case invalidHoldDuration
+    case duplicateTarget
     case quotaExceeded
     case osQuotaExceeded
+    case osInventoryUnavailable
     case notFound
     case backendCancelled
     case backendFailed(String)
+    case partialCancelFailed(cancelledIDs: [String], failedIDs: [String], reason: String)
     case persistenceFailed
 
     var wireCode: String {
@@ -4666,11 +5018,15 @@ enum WakeScheduleError: Error, Equatable {
         case .horizonTooShort: return "ERR horizon_too_short"
         case .horizonTooLong: return "ERR horizon_too_long"
         case .invalidHoldDuration: return "ERR invalid_hold"
+        case .duplicateTarget: return "ERR duplicate_target"
         case .quotaExceeded: return "ERR wake_quota_exceeded"
         case .osQuotaExceeded: return "ERR os_wake_quota"
+        case .osInventoryUnavailable: return "ERR os_inventory_unavailable"
         case .notFound: return "ERR not_found"
         case .backendCancelled: return "ERR cancelled"
         case .backendFailed(let msg): return "ERR backend_failed \(msg)"
+        case .partialCancelFailed(let cancelled, let failed, let reason):
+            return "ERR partial_cancel cancelled=\(cancelled.joined(separator: ",")) failed=\(failed.joined(separator: ",")) reason=\(reason)"
         case .persistenceFailed: return "ERR persistence_failed"
         }
     }
@@ -4682,19 +5038,37 @@ struct OSScheduledPowerEvent: Equatable {
     let owner: String
 }
 
+struct OSScheduledPowerEventsSnapshot: Equatable {
+    let rawCount: Int
+    let events: [OSScheduledPowerEvent]
+    let decodeFailureCount: Int
+}
+
 enum WakeSchedulerBackendError: Error, Equatable {
     case cancelled
+    case quotaExceeded
+    case osQuotaExceeded
+    case duplicateTarget
+    case invalidHorizon
     case failed(String)
 }
 
 protocol WakeSchedulerBackend {
+    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot?
     func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]?
     func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError>
     func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError>
 }
 
+extension WakeSchedulerBackend {
+    func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]? {
+        copyScheduledPowerEventsSnapshot()?.events
+    }
+}
+
 enum WakeAdminHelper {
     static let flag = "--wake-helper"
+    static let txLockPath = "/var/run/staylid-wake-tx.lock"
 
     static func parseArgs(_ args: [String], nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> (op: String, epoch: Int64, uid: uid_t)? {
         guard args.count == 5, args[1] == flag else { return nil }
@@ -4702,23 +5076,96 @@ enum WakeAdminHelper {
         guard op == "schedule" || op == "cancel" else { return nil }
         guard let epoch = Int64(args[3]), let uidRaw = UInt32(args[4]) else { return nil }
         if op == "schedule" {
-            let delta = epoch - nowEpochSec
-            guard delta >= ScheduledWakeStore.minHorizonSec - 60 && delta <= ScheduledWakeStore.maxHorizonSec + 60 else { return nil }
+            let (delta, overflow) = epoch.subtractingReportingOverflow(nowEpochSec)
+            guard !overflow, (ScheduledWakeStore.minHorizonSec...ScheduledWakeStore.maxHorizonSec).contains(delta) else {
+                return nil
+            }
         }
         return (op, epoch, uid_t(uidRaw))
+    }
+
+    /// Authoritative privileged schedule admission check executed under a serialized transaction lock.
+    /// Samples fresh clock, revalidates exact 120..2,592,000s horizon, counts raw OS entries against
+    /// aggregate limit (refusing if adding would leave >= 900 entries), counts future OS events in
+    /// the authenticated StayLid UID namespace against the per-UID cap of 8, and rejects exact
+    /// duplicate (type, owner, instant) reservations.
+    static func admitScheduleTransaction(
+        targetEpochSec: Int64,
+        owner: String,
+        nowEpochSec: Int64,
+        readSnapshot: () -> OSScheduledPowerEventsSnapshot?,
+        scheduleOS: (Int64, String) -> Bool
+    ) -> Result<Void, WakeSchedulerBackendError> {
+        let (delta, overflow) = targetEpochSec.subtractingReportingOverflow(nowEpochSec)
+        guard !overflow, (ScheduledWakeStore.minHorizonSec...ScheduledWakeStore.maxHorizonSec).contains(delta) else {
+            return .failure(.invalidHorizon)
+        }
+        guard let snapshot = readSnapshot() else {
+            return .failure(.failed("os_inventory_unavailable"))
+        }
+        guard snapshot.rawCount + 1 < ScheduledWakeStore.maxTotalOSEvents else {
+            return .failure(.osQuotaExceeded)
+        }
+        if snapshot.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) {
+            return .failure(.duplicateTarget)
+        }
+        let uidFutureCount = snapshot.events.filter { $0.owner == owner && $0.timeEpochSec >= nowEpochSec }.count
+        guard uidFutureCount < ScheduledWakeStore.maxActivePerUID else {
+            return .failure(.quotaExceeded)
+        }
+        return scheduleOS(targetEpochSec, owner) ? .success(()) : .failure(.failed("io_schedule_failed"))
+    }
+
+    static func copyOSScheduledEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+        // IOPMLib.h:261 documents NULL for an empty event list; treat NULL as empty rather than decode failure.
+        guard let cfArray = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() else {
+            return OSScheduledPowerEventsSnapshot(rawCount: 0, events: [], decodeFailureCount: 0)
+        }
+        guard let rawItems = cfArray as? [Any] else { return nil }
+        var out: [OSScheduledPowerEvent] = []
+        out.reserveCapacity(rawItems.count)
+        var decodeFailures = 0
+        for rawItem in rawItems {
+            guard let item = rawItem as? [String: Any],
+                  let date = item[kIOPMPowerEventTimeKey as String] as? Date,
+                  let type = item[kIOPMPowerEventTypeKey as String] as? String,
+                  let owner = item[kIOPMPowerEventAppNameKey as String] as? String else {
+                decodeFailures += 1
+                continue
+            }
+            out.append(OSScheduledPowerEvent(timeEpochSec: Int64(date.timeIntervalSince1970.rounded()), type: type, owner: owner))
+        }
+        return OSScheduledPowerEventsSnapshot(rawCount: rawItems.count, events: out, decodeFailureCount: decodeFailures)
     }
 
     static func run() -> Never {
         guard geteuid() == 0, let parsed = parseArgs(CommandLine.arguments) else { _exit(1) }
         let owner = ScheduledWakeStore.ownerForUID(parsed.uid)
-        let date = Date(timeIntervalSince1970: TimeInterval(parsed.epoch)) as CFDate
-        let rc: IOReturn
-        if parsed.op == "schedule" {
-            rc = IOPMSchedulePowerEvent(date, owner as CFString, kIOPMAutoWakeOrPowerOn as CFString)
-        } else {
-            rc = IOPMCancelScheduledPowerEvent(date, owner as CFString, kIOPMAutoWakeOrPowerOn as CFString)
+        let lockFD = Darwin.open(txLockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0, flock(lockFD, LOCK_EX) == 0 else {
+            if lockFD >= 0 { close(lockFD) }
+            _exit(1)
         }
-        _exit(rc == kIOReturnSuccess ? 0 : 1)
+        defer { _ = flock(lockFD, LOCK_UN); close(lockFD) }
+        if parsed.op == "schedule" {
+            let now = Int64(Date().timeIntervalSince1970)
+            let res = admitScheduleTransaction(
+                targetEpochSec: parsed.epoch,
+                owner: owner,
+                nowEpochSec: now,
+                readSnapshot: { copyOSScheduledEventsSnapshot() },
+                scheduleOS: { epoch, ow in
+                    let date = Date(timeIntervalSince1970: TimeInterval(epoch)) as CFDate
+                    return IOPMSchedulePowerEvent(date, ow as CFString, kIOPMAutoWakeOrPowerOn as CFString) == kIOReturnSuccess
+                }
+            )
+            if case .success = res { _exit(0) } else { _exit(1) }
+        } else {
+            // Cancellation remains available regardless of quota.
+            let date = Date(timeIntervalSince1970: TimeInterval(parsed.epoch)) as CFDate
+            let rc = IOPMCancelScheduledPowerEvent(date, owner as CFString, kIOPMAutoWakeOrPowerOn as CFString)
+            _exit(rc == kIOReturnSuccess ? 0 : 1)
+        }
     }
 }
 
@@ -4728,7 +5175,7 @@ final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
     private let uidProvider: () -> uid_t
 
     init(
-        executablePathProvider: @escaping () -> String? = { Bundle.main.executableURL?.resolvingSymlinksInPath().path },
+        executablePathProvider: @escaping () -> String? = { nil },
         adminRunner: @escaping (String, String) -> String? = { script, prompt in Privileged.runAsAdmin(script, prompt: prompt) },
         uidProvider: @escaping () -> uid_t = { getuid() }
     ) {
@@ -4748,24 +5195,19 @@ final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
         return "\(escapedPath) \(WakeAdminHelper.flag) \(op) \(targetEpochSec) \(uid)"
     }
 
-    func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]? {
-        guard let raw = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() as? [[String: Any]] else { return nil }
-        var out: [OSScheduledPowerEvent] = []
-        out.reserveCapacity(raw.count)
-        for item in raw {
-            guard let date = item[kIOPMPowerEventTimeKey as String] as? Date,
-                  let type = item[kIOPMPowerEventTypeKey as String] as? String,
-                  let owner = item[kIOPMPowerEventAppNameKey as String] as? String else { continue }
-            out.append(OSScheduledPowerEvent(timeEpochSec: Int64(date.timeIntervalSince1970.rounded()), type: type, owner: owner))
-        }
-        return out
+    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+        WakeAdminHelper.copyOSScheduledEventsSnapshot()
     }
 
     func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let uid = uidProvider()
-        guard owner == ScheduledWakeStore.ownerForUID(uid),
-              let exe = executablePathProvider(),
-              let script = Self.buildAdminScript(executablePath: exe, op: "schedule", targetEpochSec: targetEpochSec, uid: uid) else {
+        guard owner == ScheduledWakeStore.ownerForUID(uid) else {
+            return .failure(.failed("invalid_scheduler_args"))
+        }
+        guard let exe = executablePathProvider() else {
+            return .failure(.failed("privileged_helper_unavailable"))
+        }
+        guard let script = Self.buildAdminScript(executablePath: exe, op: "schedule", targetEpochSec: targetEpochSec, uid: uid) else {
             return .failure(.failed("invalid_scheduler_args"))
         }
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
@@ -4781,9 +5223,13 @@ final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
 
     func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let uid = uidProvider()
-        guard owner == ScheduledWakeStore.ownerForUID(uid),
-              let exe = executablePathProvider(),
-              let script = Self.buildAdminScript(executablePath: exe, op: "cancel", targetEpochSec: targetEpochSec, uid: uid) else {
+        guard owner == ScheduledWakeStore.ownerForUID(uid) else {
+            return .failure(.failed("invalid_scheduler_args"))
+        }
+        guard let exe = executablePathProvider() else {
+            return .failure(.failed("privileged_helper_unavailable"))
+        }
+        guard let script = Self.buildAdminScript(executablePath: exe, op: "cancel", targetEpochSec: targetEpochSec, uid: uid) else {
             return .failure(.failed("invalid_scheduler_args"))
         }
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
@@ -4801,11 +5247,20 @@ final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
 final class MockWakeSchedulerBackend: WakeSchedulerBackend {
     private let lock = NSLock()
     private var events: [OSScheduledPowerEvent] = []
+    var extraRawUnparsedEntries: Int = 0
     var failNextSchedule: WakeSchedulerBackendError? = nil
     var failNextCancel: WakeSchedulerBackendError? = nil
+    var failCancelEpochs: Set<Int64> = []
     var copyReturnsNil = false
+    var nowEpochSec: () -> Int64
+    var onBeforeSchedule: (() -> Void)?
+    var onBeforeCancel: (() -> Void)?
     private(set) var scheduleCalls = 0
     private(set) var cancelCalls = 0
+
+    init(nowEpochSec: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970) }) {
+        self.nowEpochSec = nowEpochSec
+    }
 
     func seedEvents(_ list: [OSScheduledPowerEvent]) {
         lock.lock(); events = list; lock.unlock()
@@ -4815,25 +5270,47 @@ final class MockWakeSchedulerBackend: WakeSchedulerBackend {
         lock.lock(); defer { lock.unlock() }; return events
     }
 
-    func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]? {
+    private func snapshotLocked() -> OSScheduledPowerEventsSnapshot? {
+        if copyReturnsNil { return nil }
+        return OSScheduledPowerEventsSnapshot(
+            rawCount: events.count + extraRawUnparsedEntries,
+            events: events,
+            decodeFailureCount: extraRawUnparsedEntries
+        )
+    }
+
+    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
         lock.lock(); defer { lock.unlock() }
-        return copyReturnsNil ? nil : events
+        return snapshotLocked()
     }
 
     func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+        onBeforeSchedule?()
         lock.lock(); defer { lock.unlock() }
         scheduleCalls += 1
         if let err = failNextSchedule { failNextSchedule = nil; return .failure(err) }
-        let ev = OSScheduledPowerEvent(timeEpochSec: targetEpochSec, type: kIOPMAutoWakeOrPowerOn as String, owner: owner)
-        events.append(ev)
-        return .success(())
+        return WakeAdminHelper.admitScheduleTransaction(
+            targetEpochSec: targetEpochSec,
+            owner: owner,
+            nowEpochSec: nowEpochSec(),
+            readSnapshot: { self.snapshotLocked() },
+            scheduleOS: { epoch, ow in
+                let ev = OSScheduledPowerEvent(timeEpochSec: epoch, type: kIOPMAutoWakeOrPowerOn as String, owner: ow)
+                self.events.append(ev)
+                return true
+            }
+        )
     }
 
     func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+        onBeforeCancel?()
         lock.lock(); defer { lock.unlock() }
         cancelCalls += 1
         if let err = failNextCancel { failNextCancel = nil; return .failure(err) }
-        events.removeAll { abs($0.timeEpochSec - targetEpochSec) <= 1 && $0.owner == owner }
+        if failCancelEpochs.contains(targetEpochSec) {
+            return .failure(.failed("injected_cancel_error"))
+        }
+        events.removeAll { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }
         return .success(())
     }
 }
@@ -4950,9 +5427,34 @@ final class ScheduledWakeStore {
         return localEpoch - tzOffsetSec
     }
 
+    static let persistedEpochRange: ClosedRange<Int64> = -86_400...4_134_067_200
+
+    static func validPersistedRecord(_ record: ScheduledWakeRecord) -> Bool {
+        isValidWakeID(record.id)
+            && persistedEpochRange.contains(record.targetEpochSec)
+            && (minHoldSec...maxHoldSec).contains(record.holdSec)
+            && record.label == StayLidCore.sanitizeLeaseLabel(record.label)
+    }
+
+    static func matchesOSIdentity(_ event: OSScheduledPowerEvent, epoch: Int64, owner: String) -> Bool {
+        event.owner == owner
+            && event.type == (kIOPMAutoWakeOrPowerOn as String)
+            && event.timeEpochSec == epoch
+    }
+
+    static func validateHorizon(targetEpochSec: Int64, nowEpochSec: Int64) -> WakeScheduleError? {
+        guard persistedEpochRange.contains(targetEpochSec) else { return .invalidTimestamp }
+        let (delta, overflow) = targetEpochSec.subtractingReportingOverflow(nowEpochSec)
+        guard !overflow else { return .invalidTimestamp }
+        if delta < minHorizonSec { return .horizonTooShort }
+        if delta > maxHorizonSec { return .horizonTooLong }
+        return nil
+    }
+
     static func formatISO8601UTC(_ epochSec: Int64) -> String {
-        let days = epochSec >= 0 ? (epochSec / 86_400) : ((epochSec - 86_399) / 86_400)
-        let sod = Int(epochSec - days * 86_400)
+        let clamped = max(-62_135_596_800, min(253_402_300_799, epochSec))
+        let days = clamped >= 0 ? (clamped / 86_400) : ((clamped - 86_399) / 86_400)
+        let sod = Int(clamped - days * 86_400)
         let z = days + 719_468
         let era = (z >= 0 ? z : z - 146_096) / 146_097
         let doe = z - era * 146_097
@@ -5003,6 +5505,8 @@ final class ScheduledWakeStore {
     private let fileURL: URL
     private let lock = NSLock()
     private var records: [ScheduledWakeRecord] = []
+    /// Optional test hook invoked instead of disk write when non-nil; return false to inject persistence failure.
+    var writeHookForTesting: ((Data) -> Bool)? = nil
 
     init(fileURL: URL = ScheduledWakeStore.defaultStoreURL) {
         self.fileURL = fileURL
@@ -5015,12 +5519,29 @@ final class ScheduledWakeStore {
               let decoded = try? JSONDecoder().decode([ScheduledWakeRecord].self, from: data) else {
             return
         }
+        guard decoded.allSatisfy(Self.validPersistedRecord),
+              Set(decoded.map(\.id)).count == decoded.count else {
+            return
+        }
         records = decoded
     }
 
+    private static func isActiveLifecycleStatus(_ status: ScheduledWakeStatus) -> Bool {
+        switch status {
+        case .pendingAdd, .scheduled, .pendingCancel, .reserved:
+            return true
+        case .fired, .missed, .declined, .cancelled:
+            return false
+        }
+    }
+
+    private static func countsTowardQuota(_ status: ScheduledWakeStatus) -> Bool {
+        status == .pendingAdd || status == .scheduled || status == .pendingCancel
+    }
+
     private func pruneHistoryLocked() {
-        let active = records.filter { $0.status == .scheduled }
-        var history = records.filter { $0.status != .scheduled }
+        let active = records.filter { Self.isActiveLifecycleStatus($0.status) }
+        var history = records.filter { !Self.isActiveLifecycleStatus($0.status) }
         if history.count > Self.maxHistoryRecords {
             history.sort { ($0.resolvedAt ?? $0.createdAt) < ($1.resolvedAt ?? $1.createdAt) }
             history.removeFirst(history.count - Self.maxHistoryRecords)
@@ -5035,6 +5556,9 @@ final class ScheduledWakeStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(records) else { return false }
+        if let hook = writeHookForTesting {
+            return hook(data)
+        }
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let tmpName = ".\(fileURL.lastPathComponent).tmp.\(arc4random())"
@@ -5067,31 +5591,118 @@ final class ScheduledWakeStore {
         lock.lock(); defer { lock.unlock() }; return records
     }
 
+    func record(id: String, owner: String) -> ScheduledWakeRecord? {
+        lock.lock(); defer { lock.unlock() }
+        return records.first(where: { $0.id == id && $0.owner == owner })
+    }
+
     func activeScheduledRecords(forOwner owner: String) -> [ScheduledWakeRecord] {
         lock.lock(); defer { lock.unlock() }
         return records.filter { $0.status == .scheduled && $0.owner == owner }
     }
 
+    func cancellableRecords(forOwner owner: String) -> [ScheduledWakeRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return records.filter { $0.owner == owner && ($0.status == .scheduled || $0.status == .pendingAdd || $0.status == .pendingCancel) }
+    }
+
     func validateAdd(targetEpochSec: Int64, holdSec: Int, owner: String, nowEpochSec: Int64) -> WakeScheduleError? {
-        let delta = targetEpochSec - nowEpochSec
-        if delta < Self.minHorizonSec { return .horizonTooShort }
-        if delta > Self.maxHorizonSec { return .horizonTooLong }
+        if let err = Self.validateHorizon(targetEpochSec: targetEpochSec, nowEpochSec: nowEpochSec) { return err }
+        guard Self.persistedEpochRange.contains(targetEpochSec) else { return .invalidTimestamp }
         if holdSec < Self.minHoldSec || holdSec > Self.maxHoldSec { return .invalidHoldDuration }
         lock.lock()
-        let activeCount = records.filter { $0.status == .scheduled && $0.owner == owner }.count
+        let ownerActive = records.filter { $0.owner == owner && Self.countsTowardQuota($0.status) }
         lock.unlock()
-        if activeCount >= Self.maxActivePerUID { return .quotaExceeded }
+        if ownerActive.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .duplicateTarget }
+        if ownerActive.count >= Self.maxActivePerUID { return .quotaExceeded }
         return nil
     }
 
+    /// Persists a `.pendingAdd` record BEFORE invoking the privileged scheduler.
+    /// A `.pendingAdd` record is ineligible for hold admission until promoted after OS confirmation.
+    func createPendingAdd(targetEpochSec: Int64, holdSec: Int, label: String, owner: String, nowEpochSec: Int64) -> Result<ScheduledWakeRecord, WakeScheduleError> {
+        lock.lock(); defer { lock.unlock() }
+        if let err = Self.validateHorizon(targetEpochSec: targetEpochSec, nowEpochSec: nowEpochSec) { return .failure(err) }
+        guard Self.persistedEpochRange.contains(targetEpochSec) else { return .failure(.invalidTimestamp) }
+        if holdSec < Self.minHoldSec || holdSec > Self.maxHoldSec { return .failure(.invalidHoldDuration) }
+        let ownerActive = records.filter { $0.owner == owner && Self.countsTowardQuota($0.status) }
+        if ownerActive.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .failure(.duplicateTarget) }
+        if ownerActive.count >= Self.maxActivePerUID { return .failure(.quotaExceeded) }
+
+        let previous = records
+        let rec = ScheduledWakeRecord(
+            id: Self.mintWakeID(),
+            targetEpochSec: targetEpochSec,
+            holdSec: holdSec,
+            label: StayLidCore.sanitizeLeaseLabel(label.isEmpty ? "wake" : label),
+            owner: owner,
+            status: .pendingAdd,
+            reason: nil,
+            createdAt: nowEpochSec,
+            resolvedAt: nil
+        )
+        records.append(rec)
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
+        }
+        return .success(rec)
+    }
+
+    func promotePendingAdd(id: String, owner: String) -> Result<ScheduledWakeRecord, WakeScheduleError> {
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = records.firstIndex(where: { $0.id == id && $0.owner == owner && $0.status == .pendingAdd }) else {
+            return .failure(.notFound)
+        }
+        let previous = records
+        records[idx].status = .scheduled
+        records[idx].reason = nil
+        let updated = records[idx]
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
+        }
+        return .success(updated)
+    }
+
+    @discardableResult
+    func removePendingAdd(id: String, owner: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard records.contains(where: { $0.id == id && $0.owner == owner && $0.status == .pendingAdd }) else { return false }
+        let previous = records
+        records.removeAll { $0.id == id && $0.owner == owner && $0.status == .pendingAdd }
+        guard saveLocked() else {
+            records = previous
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func updatePendingReason(id: String, owner: String, reason: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = records.firstIndex(where: { $0.id == id && $0.owner == owner && ($0.status == .pendingAdd || $0.status == .pendingCancel) }) else {
+            return false
+        }
+        let previous = records
+        records[idx].reason = reason
+        guard saveLocked() else {
+            records = previous
+            return false
+        }
+        return true
+    }
+
+    /// Direct validated add helper (used by tests); shares the exact overflow-guarded validation & rollback transaction.
     func addValidatedRecord(targetEpochSec: Int64, holdSec: Int, label: String, owner: String, nowEpochSec: Int64) -> Result<ScheduledWakeRecord, WakeScheduleError> {
         lock.lock(); defer { lock.unlock() }
-        let delta = targetEpochSec - nowEpochSec
-        if delta < Self.minHorizonSec { return .failure(.horizonTooShort) }
-        if delta > Self.maxHorizonSec { return .failure(.horizonTooLong) }
+        if let err = Self.validateHorizon(targetEpochSec: targetEpochSec, nowEpochSec: nowEpochSec) { return .failure(err) }
+        guard Self.persistedEpochRange.contains(targetEpochSec) else { return .failure(.invalidTimestamp) }
         if holdSec < Self.minHoldSec || holdSec > Self.maxHoldSec { return .failure(.invalidHoldDuration) }
-        let activeCount = records.filter { $0.status == .scheduled && $0.owner == owner }.count
-        if activeCount >= Self.maxActivePerUID { return .failure(.quotaExceeded) }
+        let ownerActive = records.filter { $0.owner == owner && Self.countsTowardQuota($0.status) }
+        if ownerActive.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .failure(.duplicateTarget) }
+        if ownerActive.count >= Self.maxActivePerUID { return .failure(.quotaExceeded) }
+        let previous = records
         let rec = ScheduledWakeRecord(
             id: Self.mintWakeID(),
             targetEpochSec: targetEpochSec,
@@ -5105,71 +5716,200 @@ final class ScheduledWakeStore {
         )
         records.append(rec)
         guard saveLocked() else {
-            records.removeAll { $0.id == rec.id }
+            records = previous
             return .failure(.persistenceFailed)
         }
         return .success(rec)
     }
 
-    func markCancelled(id: String, owner: String, nowEpochSec: Int64) -> ScheduledWakeRecord? {
+    /// Persists `.pendingCancel` BEFORE invoking OS cancellation, immediately excluding the record from due evaluation.
+    func markPendingCancel(id: String, owner: String, reason: String? = "cancelling") -> Result<ScheduledWakeRecord, WakeScheduleError> {
         lock.lock(); defer { lock.unlock() }
-        guard let idx = records.firstIndex(where: { $0.id == id && $0.owner == owner && $0.status == .scheduled }) else { return nil }
+        guard let idx = records.firstIndex(where: {
+            $0.id == id && $0.owner == owner && ($0.status == .scheduled || $0.status == .pendingAdd || $0.status == .pendingCancel)
+        }) else {
+            return .failure(.notFound)
+        }
+        let previous = records
+        records[idx].status = .pendingCancel
+        records[idx].reason = reason
+        let updated = records[idx]
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
+        }
+        return .success(updated)
+    }
+
+    /// Persists all cancellable records for `owner` as `.pendingCancel` BEFORE invoking OS cancellation.
+    func markAllPendingCancel(owner: String) -> Result<[ScheduledWakeRecord], WakeScheduleError> {
+        lock.lock(); defer { lock.unlock() }
+        let previous = records
+        var marked: [ScheduledWakeRecord] = []
+        var mutated = false
+        for idx in records.indices where records[idx].owner == owner {
+            if records[idx].status == .scheduled || records[idx].status == .pendingAdd {
+                records[idx].status = .pendingCancel
+                records[idx].reason = "cancelling"
+                mutated = true
+                marked.append(records[idx])
+            } else if records[idx].status == .pendingCancel {
+                marked.append(records[idx])
+            }
+        }
+        if mutated {
+            guard saveLocked() else {
+                records = previous
+                return .failure(.persistenceFailed)
+            }
+        }
+        return .success(marked)
+    }
+
+    func markCancelled(id: String, owner: String, reason: String = "user_cancelled", nowEpochSec: Int64) -> Result<ScheduledWakeRecord, WakeScheduleError> {
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = records.firstIndex(where: {
+            $0.id == id && $0.owner == owner && ($0.status == .pendingCancel || $0.status == .scheduled || $0.status == .pendingAdd)
+        }) else {
+            return .failure(.notFound)
+        }
+        let previous = records
         records[idx].status = .cancelled
-        records[idx].reason = "user_cancelled"
+        records[idx].reason = reason
         records[idx].resolvedAt = nowEpochSec
         let updated = records[idx]
-        _ = saveLocked()
-        return updated
-    }
-
-    func markAllCancelled(owner: String, nowEpochSec: Int64) -> [ScheduledWakeRecord] {
-        lock.lock(); defer { lock.unlock() }
-        var cancelled: [ScheduledWakeRecord] = []
-        for idx in records.indices where records[idx].owner == owner && records[idx].status == .scheduled {
-            records[idx].status = .cancelled
-            records[idx].reason = "user_cancelled"
-            records[idx].resolvedAt = nowEpochSec
-            cancelled.append(records[idx])
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
         }
-        if !cancelled.isEmpty { _ = saveLocked() }
-        return cancelled
+        return .success(updated)
     }
 
-    /// Atomically marks overdue `.scheduled` records past `+90s` as `.missed` and returns IDs eligible inside `[-5s, +90s]`.
-    func partitionDueRecords(nowEpochSec: Int64, owner: String, excluding inFlight: Set<String>) -> (missed: [ScheduledWakeRecord], eligible: [ScheduledWakeRecord]) {
+    /// Reconciles `.pendingAdd`, `.pendingCancel`, `.scheduled`, and `.reserved` records against exact OS identity on startup/reload.
+    /// Returns the set of `.scheduled` record IDs confirmed present in OS inventory.
+    func reconcileWithOSInventory(owner: String, osEvents: [OSScheduledPowerEvent], nowEpochSec: Int64) -> (confirmedIDs: Set<String>, persisted: Bool) {
         lock.lock(); defer { lock.unlock() }
+        let previous = records
+        var mutated = false
+        var confirmed: Set<String> = []
+
+        for idx in records.indices where records[idx].owner == owner {
+            let rec = records[idx]
+            let present = osEvents.contains { Self.matchesOSIdentity($0, epoch: rec.targetEpochSec, owner: rec.owner) }
+            switch rec.status {
+            case .pendingAdd:
+                if present {
+                    records[idx].status = .scheduled
+                    records[idx].reason = nil
+                    confirmed.insert(rec.id)
+                    mutated = true
+                } else {
+                    records[idx].status = .cancelled
+                    records[idx].reason = "interrupted_add"
+                    records[idx].resolvedAt = nowEpochSec
+                    mutated = true
+                }
+            case .pendingCancel:
+                if !present {
+                    records[idx].status = .cancelled
+                    records[idx].reason = "user_cancelled"
+                    records[idx].resolvedAt = nowEpochSec
+                    mutated = true
+                }
+            case .scheduled:
+                if present {
+                    confirmed.insert(rec.id)
+                }
+            case .reserved, .fired, .missed, .declined, .cancelled:
+                break
+            }
+        }
+        if mutated {
+            guard saveLocked() else {
+                records = previous
+                // Return only IDs that were already `.scheduled` and OS-present prior to rollback
+                let fallback = Set(records.filter { r in
+                    r.owner == owner && r.status == .scheduled && osEvents.contains { Self.matchesOSIdentity($0, epoch: r.targetEpochSec, owner: r.owner) }
+                }.map(\.id))
+                return (fallback, false)
+            }
+        }
+        return (confirmed, true)
+    }
+
+    /// Atomically marks overdue `.scheduled` records past `+90s` as `.missed` and returns `.scheduled` records inside `[-5s, +90s]`.
+    /// Never evaluates `.pendingAdd`, `.pendingCancel`, or `.reserved` records.
+    func partitionDueRecords(nowWallSec: TimeInterval, owner: String, excluding inFlight: Set<String>) -> Result<(missed: [ScheduledWakeRecord], eligible: [ScheduledWakeRecord]), WakeScheduleError> {
+        lock.lock(); defer { lock.unlock() }
+        let previous = records
+        let nowSec = Int64(floor(nowWallSec))
         var missed: [ScheduledWakeRecord] = []
         var eligible: [ScheduledWakeRecord] = []
         var mutated = false
         for idx in records.indices where records[idx].status == .scheduled && records[idx].owner == owner {
             let rec = records[idx]
             if inFlight.contains(rec.id) { continue }
-            if nowEpochSec > rec.targetEpochSec + Self.windowLateSec {
+            guard Self.persistedEpochRange.contains(rec.targetEpochSec) else { continue }
+            let earlyBound = Double(rec.targetEpochSec - Self.windowEarlySec)
+            let lateBound = Double(rec.targetEpochSec + Self.windowLateSec)
+            if nowWallSec > lateBound {
                 records[idx].status = .missed
                 records[idx].reason = "missed_window"
-                records[idx].resolvedAt = nowEpochSec
+                records[idx].resolvedAt = nowSec
                 missed.append(records[idx])
                 mutated = true
-            } else if nowEpochSec >= rec.targetEpochSec - Self.windowEarlySec && nowEpochSec <= rec.targetEpochSec + Self.windowLateSec {
+            } else if nowWallSec >= earlyBound && nowWallSec <= lateBound {
                 eligible.append(rec)
             }
         }
-        if mutated { _ = saveLocked() }
-        return (missed, eligible)
+        if mutated {
+            guard saveLocked() else {
+                records = previous
+                return .failure(.persistenceFailed)
+            }
+        }
+        return .success((missed, eligible))
     }
 
-    /// Atomically consumes a single `.scheduled` record into `.fired` or `.declined` BEFORE acting.
-    /// Returns the updated record if it transitioned from `.scheduled`, or `nil` if already consumed.
-    func consumeRecord(id: String, owner: String, status: ScheduledWakeStatus, reason: String?, nowEpochSec: Int64) -> ScheduledWakeRecord? {
-        guard status == .fired || status == .declined || status == .missed else { return nil }
+    /// Atomically reserves a `.scheduled` record into `.reserved` on disk BEFORE creating watchdog or bridge.
+    /// Once persisted as `.reserved`, the record stays consumed across crash/restart.
+    func reserveRecord(id: String, owner: String, nowEpochSec: Int64) -> Result<ScheduledWakeRecord, WakeScheduleError> {
         lock.lock(); defer { lock.unlock() }
-        guard let idx = records.firstIndex(where: { $0.id == id && $0.owner == owner && $0.status == .scheduled }) else { return nil }
+        guard let idx = records.firstIndex(where: { $0.id == id && $0.owner == owner && $0.status == .scheduled }) else {
+            return .failure(.notFound)
+        }
+        let previous = records
+        records[idx].status = .reserved
+        records[idx].reason = nil
+        records[idx].resolvedAt = nowEpochSec
+        let updated = records[idx]
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
+        }
+        return .success(updated)
+    }
+
+    /// Finalizes a `.reserved` (or `.scheduled`) record into a terminal outcome (`.fired`, `.declined`, `.missed`).
+    /// On persistence failure, rolls back in-memory state so the durable `.reserved` claim remains intact.
+    func finalizeRecord(id: String, owner: String, fromReservedOnly: Bool = true, status: ScheduledWakeStatus, reason: String?, nowEpochSec: Int64) -> Result<ScheduledWakeRecord, WakeScheduleError> {
+        guard status == .fired || status == .declined || status == .missed else { return .failure(.notFound) }
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = records.firstIndex(where: {
+            $0.id == id && $0.owner == owner && (fromReservedOnly ? $0.status == .reserved : ($0.status == .reserved || $0.status == .scheduled))
+        }) else {
+            return .failure(.notFound)
+        }
+        let previous = records
         records[idx].status = status
         records[idx].reason = reason
         records[idx].resolvedAt = nowEpochSec
         let updated = records[idx]
-        guard saveLocked() else { return nil }
-        return updated
+        guard saveLocked() else {
+            records = previous
+            return .failure(.persistenceFailed)
+        }
+        return .success(updated)
     }
 
     func earliestScheduledTarget(forOwner owner: String) -> Int64? {
@@ -5178,14 +5918,23 @@ final class ScheduledWakeStore {
     }
 }
 
-/// Coordinates scheduled hardware wake storage, single-consume `[-5s, +90s]` window evaluation,
-/// fail-closed pre-enable gates (AC, battery, thermal, rule, watchdog, OS-bounded bridge assertion),
+/// Coordinates scheduled hardware wake storage, durable pending-add/cancel/reserve transactions,
+/// single-consume `[-5s, +90s]` fractional-wall-time evaluation, fail-closed pre-enable gates
+/// (AC, battery, thermal, rule, watchdog, record-scoped OS-bounded bridge assertion),
 /// and continuous post-enable AC-scope enforcement.
 final class ScheduledWakeCoordinator {
+    enum WakeAdmissionResult: Equatable {
+        case accepted
+        case declined(String)
+        case missed(String)
+    }
+
     enum EvaluationOutcome: Equatable {
+        case reserved(ScheduledWakeRecord)
         case fired(ScheduledWakeRecord)
         case declined(ScheduledWakeRecord, reason: String)
         case missed(ScheduledWakeRecord)
+        case persistenceFailed(String)
     }
 
     let store: ScheduledWakeStore
@@ -5193,7 +5942,8 @@ final class ScheduledWakeCoordinator {
     let bridge: DarkWakeBridgeAssertion
     let owner: String
 
-    var nowEpochSec: () -> Int64
+    var nowWallSec: () -> TimeInterval
+    var nowEpochSec: () -> Int64 { { Int64(floor(self.nowWallSec())) } }
     var isConfirmedOnAC: () -> Bool
     var providingPowerSource: () -> String?
     var batteryReading: () -> BatteryReading?
@@ -5202,17 +5952,22 @@ final class ScheduledWakeCoordinator {
     var ruleAvailable: () -> Bool
     var armWatchdog: () -> Bool
     var isAppBusyOrPaused: () -> Bool
-    /// Invoked ONLY after `.fired` has been atomically persisted and all pre-enable gates passed.
-    /// Must invoke `onComplete(enableSucceeded)` when `setSleepDisabled(true)` finishes (or synchronously if already on).
-    var onWakeHoldAdmitted: ((ScheduledWakeRecord, @escaping (Bool) -> Void) -> Void)?
+    var dispatchMain: (@escaping () -> Void) -> Void
+
+    /// Invoked ONLY after `.reserved` has been durably persisted and all pre-enable gates passed.
+    /// Must invoke `onComplete(.accepted | .declined(reason) | .missed(reason))` when admission/enable settles.
+    var onWakeHoldAdmitted: ((ScheduledWakeRecord, @escaping (WakeAdmissionResult) -> Void) -> Void)?
     var onWakeHoldExpired: ((ScheduledWakeRecord) -> Void)?
     var onWakeHoldRevoked: ((String) -> Void)?
 
     private let lock = NSLock()
     private var inFlightIDs: Set<String> = []
+    private var trustedRecordIDs: Set<String> = []
     private var wakeWallTimer: DispatchSourceTimer?
     private var holdTimer: DispatchSourceTimer?
     private var activeHoldRecordID: String?
+    private var evaluationGeneration: UInt64 = 0
+    private var isStopped = false
     private let timerQueue = DispatchQueue(label: "staylid.wake.coordinator")
 
     init(
@@ -5220,21 +5975,29 @@ final class ScheduledWakeCoordinator {
         backend: WakeSchedulerBackend = InteractiveWakeSchedulerBackend(),
         bridge: DarkWakeBridgeAssertion = DarkWakeBridgeAssertion(),
         owner: String = ScheduledWakeStore.ownerForUID(),
-        nowEpochSec: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970) },
+        nowWallSec: (() -> TimeInterval)? = nil,
+        nowEpochSec: (() -> Int64)? = nil,
         isConfirmedOnAC: @escaping () -> Bool = { Power.isConfirmedOnAC },
         providingPowerSource: @escaping () -> String? = { Power.providingPowerSource },
         batteryReading: @escaping () -> BatteryReading? = { Power.battery() },
         batteryThreshold: @escaping () -> Int = { 20 },
-        thermalLevel: @escaping () -> ThermalLevel = { Power.thermalLevel },
+        thermalLevel: @escaping () -> ThermalLevel = { Power.wakeThermalLevel },
         ruleAvailable: @escaping () -> Bool = { Privileged.anyRuleAvailable },
         armWatchdog: @escaping () -> Bool = { false },
-        isAppBusyOrPaused: @escaping () -> Bool = { false }
+        isAppBusyOrPaused: @escaping () -> Bool = { false },
+        dispatchMain: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }
     ) {
         self.store = store
         self.backend = backend
         self.bridge = bridge
         self.owner = owner
-        self.nowEpochSec = nowEpochSec
+        if let wall = nowWallSec {
+            self.nowWallSec = wall
+        } else if let epoch = nowEpochSec {
+            self.nowWallSec = { TimeInterval(epoch()) }
+        } else {
+            self.nowWallSec = { Date().timeIntervalSince1970 }
+        }
         self.isConfirmedOnAC = isConfirmedOnAC
         self.providingPowerSource = providingPowerSource
         self.batteryReading = batteryReading
@@ -5243,83 +6006,257 @@ final class ScheduledWakeCoordinator {
         self.ruleAvailable = ruleAvailable
         self.armWatchdog = armWatchdog
         self.isAppBusyOrPaused = isAppBusyOrPaused
+        self.dispatchMain = dispatchMain
+    }
+
+    var currentActiveHoldRecordID: String? {
+        lock.lock(); defer { lock.unlock() }; return activeHoldRecordID
+    }
+
+    func isCurrentActiveWake(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !isStopped && activeHoldRecordID == id
+    }
+
+    @discardableResult
+    func reconcileWithOSInventory() -> Bool {
+        guard let snap = backend.copyScheduledPowerEventsSnapshot() else { return false }
+        let res = store.reconcileWithOSInventory(owner: owner, osEvents: snap.events, nowEpochSec: nowEpochSec())
+        lock.lock()
+        trustedRecordIDs.formUnion(res.confirmedIDs)
+        // Remove any IDs that are no longer `.scheduled` in the store
+        let scheduledIDs = Set(store.activeScheduledRecords(forOwner: owner).map(\.id))
+        trustedRecordIDs.formIntersection(scheduledIDs)
+        lock.unlock()
+        return res.persisted
+    }
+
+    private static func mapBackendError(_ err: WakeSchedulerBackendError) -> WakeScheduleError {
+        switch err {
+        case .cancelled: return .backendCancelled
+        case .quotaExceeded: return .quotaExceeded
+        case .osQuotaExceeded: return .osQuotaExceeded
+        case .duplicateTarget: return .duplicateTarget
+        case .invalidHorizon: return .invalidTimestamp
+        case .failed(let msg): return .backendFailed(msg)
+        }
     }
 
     func scheduleWake(targetEpochSec: Int64, holdSec: Int, label: String) -> Result<ScheduledWakeRecord, WakeScheduleError> {
         let now = nowEpochSec()
-        if let err = store.validateAdd(targetEpochSec: targetEpochSec, holdSec: holdSec, owner: owner, nowEpochSec: now) {
+        // Pre-validate locally & persist `.pendingAdd` BEFORE invoking the privileged scheduler.
+        if let snap = backend.copyScheduledPowerEventsSnapshot() {
+            if snap.rawCount + 1 >= ScheduledWakeStore.maxTotalOSEvents {
+                return .failure(.osQuotaExceeded)
+            }
+            if snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) {
+                return .failure(.duplicateTarget)
+            }
+        }
+        let pendingRec: ScheduledWakeRecord
+        switch store.createPendingAdd(targetEpochSec: targetEpochSec, holdSec: holdSec, label: label, owner: owner, nowEpochSec: now) {
+        case .failure(let err):
             return .failure(err)
+        case .success(let rec):
+            pendingRec = rec
         }
-        if let osEvents = backend.copyScheduledPowerEvents(), osEvents.count >= ScheduledWakeStore.maxTotalOSEvents {
-            return .failure(.osQuotaExceeded)
-        }
+
         switch backend.scheduleWake(targetEpochSec: targetEpochSec, owner: owner) {
-        case .failure(.cancelled):
-            return .failure(.backendCancelled)
-        case .failure(.failed(let msg)):
-            return .failure(.backendFailed(msg))
+        case .failure(let bErr):
+            let mapped = Self.mapBackendError(bErr)
+            // Only remove `.pendingAdd` if OS inventory confirms exact identity is absent.
+            if let snap = backend.copyScheduledPowerEventsSnapshot(),
+               !snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) {
+                _ = store.removePendingAdd(id: pendingRec.id, owner: owner)
+            } else {
+                _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: mapped.wireCode)
+            }
+            return .failure(mapped)
         case .success:
             break
         }
-        let res = store.addValidatedRecord(targetEpochSec: targetEpochSec, holdSec: holdSec, label: label, owner: owner, nowEpochSec: now)
-        if case .failure = res {
-            _ = backend.cancelWake(targetEpochSec: targetEpochSec, owner: owner)
-            return res
+
+        // Confirm exact OS identity when OS snapshot is readable before promoting to `.scheduled`.
+        if let snap = backend.copyScheduledPowerEventsSnapshot(),
+           !snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) {
+            _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: "os_confirmation_missing")
+            return .failure(.backendFailed("os_confirmation_missing"))
         }
-        rearmWallTimer()
-        return res
+
+        switch store.promotePendingAdd(id: pendingRec.id, owner: owner) {
+        case .failure(let err):
+            // Leave `.pendingAdd` durably on disk so restart reconciliation tracks the live OS event.
+            return .failure(err)
+        case .success(let scheduled):
+            lock.lock()
+            trustedRecordIDs.insert(scheduled.id)
+            lock.unlock()
+            rearmWallTimer()
+            return .success(scheduled)
+        }
     }
 
     func cancelWake(id: String) -> Result<ScheduledWakeRecord, WakeScheduleError> {
-        guard let target = store.activeScheduledRecords(forOwner: owner).first(where: { $0.id == id }) else {
-            return .failure(.notFound)
+        // 1. Cancelling the currently active consumed hold revokes local hold + inherited owners without OS cancel.
+        lock.lock()
+        let isActiveHold = (activeHoldRecordID == id)
+        if isActiveHold {
+            holdTimer?.cancel(); holdTimer = nil
+            activeHoldRecordID = nil
         }
-        switch backend.cancelWake(targetEpochSec: target.targetEpochSec, owner: owner) {
-        case .failure(.cancelled):
-            return .failure(.backendCancelled)
-        case .failure(.failed(let msg)):
-            return .failure(.backendFailed(msg))
-        case .success:
-            break
-        }
-        guard let updated = store.markCancelled(id: id, owner: owner, nowEpochSec: nowEpochSec()) else {
-            return .failure(.notFound)
-        }
-        rearmWallTimer()
-        return .success(updated)
-    }
-
-    func cancelAllWakes() -> Result<[ScheduledWakeRecord], WakeScheduleError> {
-        let active = store.activeScheduledRecords(forOwner: owner)
-        var epochsToCancel: [Int64] = active.map(\.targetEpochSec)
-        if let osEvents = backend.copyScheduledPowerEvents() {
-            for ev in osEvents where ev.owner == owner {
-                if !epochsToCancel.contains(where: { abs($0 - ev.timeEpochSec) <= 1 }) {
-                    epochsToCancel.append(ev.timeEpochSec)
-                }
+        lock.unlock()
+        if isActiveHold {
+            bridge.release(forWakeID: id)
+            dispatchMain { [weak self] in self?.onWakeHoldRevoked?("user_cancelled") }
+            if let rec = store.record(id: id, owner: owner) {
+                return .success(rec)
             }
+            return .failure(.notFound)
         }
-        for epoch in epochsToCancel {
-            switch backend.cancelWake(targetEpochSec: epoch, owner: owner) {
-            case .failure(.cancelled):
-                return .failure(.backendCancelled)
-            case .failure(.failed(let msg)):
-                return .failure(.backendFailed(msg))
+
+        // 2. Persist `.pendingCancel` BEFORE invoking OS cancellation, immediately excluding record from due evaluation.
+        let pendingTarget: ScheduledWakeRecord
+        switch store.markPendingCancel(id: id, owner: owner, reason: "cancelling") {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let rec):
+            pendingTarget = rec
+        }
+        lock.lock()
+        trustedRecordIDs.remove(id)
+        lock.unlock()
+
+        // If OS inventory already confirms exact identity is absent, skip redundant OS cancel.
+        let needOSCancel: Bool = {
+            guard let snap = backend.copyScheduledPowerEventsSnapshot() else { return true }
+            return snap.events.contains { ScheduledWakeStore.matchesOSIdentity($0, epoch: pendingTarget.targetEpochSec, owner: owner) }
+        }()
+
+        if needOSCancel {
+            switch backend.cancelWake(targetEpochSec: pendingTarget.targetEpochSec, owner: owner) {
+            case .failure(let bErr):
+                let mapped = Self.mapBackendError(bErr)
+                _ = store.updatePendingReason(id: id, owner: owner, reason: mapped.wireCode)
+                return .failure(mapped)
             case .success:
                 break
             }
         }
-        let cancelled = store.markAllCancelled(owner: owner, nowEpochSec: nowEpochSec())
+
+        switch store.markCancelled(id: id, owner: owner, reason: "user_cancelled", nowEpochSec: nowEpochSec()) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let updated):
+            rearmWallTimer()
+            return .success(updated)
+        }
+    }
+
+    func cancelAllWakes() -> Result<[ScheduledWakeRecord], WakeScheduleError> {
+        // 1. Revoke any active consumed local hold without calling OS cancel for that consumed event.
+        lock.lock()
+        let activeID = activeHoldRecordID
+        if activeID != nil {
+            holdTimer?.cancel(); holdTimer = nil
+            activeHoldRecordID = nil
+        }
+        lock.unlock()
+        if let aid = activeID {
+            bridge.release(forWakeID: aid)
+            dispatchMain { [weak self] in self?.onWakeHoldRevoked?("user_cancelled") }
+        }
+
+        // 2. Require readable OS inventory so uninstall/cancel-all never reports false absence.
+        guard let initialSnap = backend.copyScheduledPowerEventsSnapshot() else {
+            return .failure(.osInventoryUnavailable)
+        }
+
+        // 3. Persist `.pendingCancel` for all local cancellable records BEFORE invoking any OS cancellation.
+        let localPending: [ScheduledWakeRecord]
+        switch store.markAllPendingCancel(owner: owner) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let list):
+            localPending = list
+        }
+        lock.lock()
+        for r in localPending { trustedRecordIDs.remove(r.id) }
+        lock.unlock()
+
+        var cancelledRecords: [ScheduledWakeRecord] = []
+        var processedEpochs: Set<Int64> = []
+        let ownedType = kIOPMAutoWakeOrPowerOn as String
+
+        // 4. Cancel each local pending record and persist each result BEFORE moving to the next item.
+        for (idx, rec) in localPending.enumerated() {
+            let osPresent = initialSnap.events.contains { ScheduledWakeStore.matchesOSIdentity($0, epoch: rec.targetEpochSec, owner: owner) }
+            if osPresent && !processedEpochs.contains(rec.targetEpochSec) {
+                switch backend.cancelWake(targetEpochSec: rec.targetEpochSec, owner: owner) {
+                case .failure(let bErr):
+                    let mapped = Self.mapBackendError(bErr)
+                    _ = store.updatePendingReason(id: rec.id, owner: owner, reason: mapped.wireCode)
+                    rearmWallTimer()
+                    if !cancelledRecords.isEmpty {
+                        let remainingIDs = localPending[idx...].map(\.id)
+                        return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: remainingIDs, reason: mapped.wireCode))
+                    }
+                    return .failure(mapped)
+                case .success:
+                    processedEpochs.insert(rec.targetEpochSec)
+                }
+            }
+            switch store.markCancelled(id: rec.id, owner: owner, reason: "user_cancelled", nowEpochSec: nowEpochSec()) {
+            case .failure(let err):
+                rearmWallTimer()
+                if !cancelledRecords.isEmpty {
+                    let remainingIDs = localPending[idx...].map(\.id)
+                    return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: remainingIDs, reason: err.wireCode))
+                }
+                return .failure(err)
+            case .success(let updated):
+                cancelledRecords.append(updated)
+            }
+        }
+
+        // 5. Cancel any orphaned OS events belonging to this UID & exact type (not tracked in local journal).
+        let orphanEpochs = Set(initialSnap.events.filter { $0.owner == owner && $0.type == ownedType }.map(\.timeEpochSec))
+            .subtracting(processedEpochs)
+            .sorted()
+        for epoch in orphanEpochs {
+            switch backend.cancelWake(targetEpochSec: epoch, owner: owner) {
+            case .failure(let bErr):
+                let mapped = Self.mapBackendError(bErr)
+                rearmWallTimer()
+                if !cancelledRecords.isEmpty {
+                    return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: ["os-\(epoch)"], reason: mapped.wireCode))
+                }
+                return .failure(mapped)
+            case .success:
+                processedEpochs.insert(epoch)
+            }
+        }
+
+        // 6. Confirm absence of all owned wake events in OS inventory before reporting success.
+        guard let postSnap = backend.copyScheduledPowerEventsSnapshot() else {
+            rearmWallTimer()
+            return .failure(.osInventoryUnavailable)
+        }
+        let stillPresent = postSnap.events.contains { $0.owner == owner && $0.type == ownedType }
+        if stillPresent {
+            rearmWallTimer()
+            return .failure(.backendFailed("os_absence_unconfirmed"))
+        }
+
         rearmWallTimer()
-        return .success(cancelled)
+        return .success(cancelledRecords)
     }
 
     func reconciledJSONObjects() -> [[String: Any]] {
-        let osEvents = backend.copyScheduledPowerEvents()
+        let osEvents = backend.copyScheduledPowerEventsSnapshot()?.events
         let records = store.allRecords().filter { $0.owner == owner }
         return records.map { rec in
             let present: Bool? = osEvents.map { list in
-                list.contains { $0.owner == rec.owner && abs($0.timeEpochSec - rec.targetEpochSec) <= 1 }
+                list.contains { ScheduledWakeStore.matchesOSIdentity($0, epoch: rec.targetEpochSec, owner: rec.owner) }
             }
             return rec.toJSONObject(osPresent: present)
         }
@@ -5333,14 +6270,14 @@ final class ScheduledWakeCoordinator {
     }
 
     func listPlainText() -> String {
-        let osEvents = backend.copyScheduledPowerEvents()
+        let osEvents = backend.copyScheduledPowerEventsSnapshot()?.events
         let records = store.allRecords().filter { $0.owner == owner }
         if records.isEmpty { return "OK wakes=0" }
         let items = records.map { r -> String in
             let iso = ScheduledWakeStore.formatISO8601UTC(r.targetEpochSec)
             let osTag: String = {
                 guard let list = osEvents else { return "" }
-                let present = list.contains { $0.owner == r.owner && abs($0.timeEpochSec - r.targetEpochSec) <= 1 }
+                let present = list.contains { ScheduledWakeStore.matchesOSIdentity($0, epoch: r.targetEpochSec, owner: r.owner) }
                 return ",os=\(present ? 1 : 0)"
             }()
             let reasonTag = r.reason.map { ",reason=\($0)" } ?? ""
@@ -5349,15 +6286,32 @@ final class ScheduledWakeCoordinator {
         return "OK wakes=\(records.count) \(items)"
     }
 
-    /// Evaluates due scheduled wakes within `[-5s, +90s]`. Safe against concurrent / duplicate triggers.
+    /// Evaluates due scheduled wakes within `[-5s, +90s]` using fractional wall time.
+    /// Safe against concurrent / duplicate triggers, post-stop calls, and untrusted local journal edits.
     @discardableResult
     func evaluateDueWakes() -> [EvaluationOutcome] {
-        let now = nowEpochSec()
         lock.lock()
+        guard !isStopped else { lock.unlock(); return [] }
         let currentInFlight = inFlightIDs
-        let partitioned = store.partitionDueRecords(nowEpochSec: now, owner: owner, excluding: currentInFlight)
-        let claimed = partitioned.eligible
-        for r in claimed { inFlightIDs.insert(r.id) }
+        lock.unlock()
+
+        let startWall = nowWallSec()
+        let partitioned: (missed: [ScheduledWakeRecord], eligible: [ScheduledWakeRecord])
+        switch store.partitionDueRecords(nowWallSec: startWall, owner: owner, excluding: currentInFlight) {
+        case .failure:
+            Log.write("⚠️ Scheduled wake evaluation skipped: journal persistence failure")
+            return []
+        case .success(let p):
+            partitioned = p
+        }
+
+        var claimed: [ScheduledWakeRecord] = []
+        lock.lock()
+        guard !isStopped else { lock.unlock(); return [] }
+        for r in partitioned.eligible where !inFlightIDs.contains(r.id) {
+            inFlightIDs.insert(r.id)
+            claimed.append(r)
+        }
         lock.unlock()
 
         var outcomes: [EvaluationOutcome] = partitioned.missed.map { .missed($0) }
@@ -5366,7 +6320,7 @@ final class ScheduledWakeCoordinator {
         }
 
         for rec in claimed {
-            let outcome = processClaimedWake(rec, nowEpochSec: now)
+            let outcome = processClaimedWake(rec)
             lock.lock()
             inFlightIDs.remove(rec.id)
             lock.unlock()
@@ -5382,124 +6336,216 @@ final class ScheduledWakeCoordinator {
         return "unknown_power_source"
     }
 
-    private func processClaimedWake(_ rec: ScheduledWakeRecord, nowEpochSec now: Int64) -> EvaluationOutcome? {
+    private func isRecordTrusted(_ rec: ScheduledWakeRecord) -> Bool {
+        lock.lock()
+        let alreadyTrusted = trustedRecordIDs.contains(rec.id)
+        lock.unlock()
+        if alreadyTrusted { return true }
+        // Attempt one-time reconciliation against OS inventory in case the app restarted before evaluation.
+        if let snap = backend.copyScheduledPowerEventsSnapshot(),
+           snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: rec.targetEpochSec, owner: rec.owner) }) {
+            lock.lock()
+            trustedRecordIDs.insert(rec.id)
+            lock.unlock()
+            return true
+        }
+        return false
+    }
+
+    private func processClaimedWake(_ rec: ScheduledWakeRecord) -> EvaluationOutcome? {
+        lock.lock()
+        let stoppedNow = isStopped
+        lock.unlock()
+        guard !stoppedNow else { return nil }
+
+        // 1. Fresh fractional wall-time window check immediately BEFORE durable claim.
+        let claimWall = nowWallSec()
+        let claimNow = Int64(floor(claimWall))
+        let earlyBound = Double(rec.targetEpochSec - ScheduledWakeStore.windowEarlySec)
+        let lateBound = Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec)
+        guard claimWall >= earlyBound, claimWall <= lateBound else {
+            guard claimWall > lateBound else { return nil }
+            if case .success(let missed) = store.finalizeRecord(id: rec.id, owner: owner, fromReservedOnly: false, status: .missed, reason: "missed_window", nowEpochSec: claimNow) {
+                return .missed(missed)
+            }
+            return nil
+        }
+
+        // 2. Trusted provenance check: a syntactically valid locally edited JSON entry without trusted transaction / OS confirmation cannot fire.
+        guard isRecordTrusted(rec) else {
+            if case .success(let declined) = store.finalizeRecord(id: rec.id, owner: owner, fromReservedOnly: false, status: .declined, reason: "unverified_record", nowEpochSec: claimNow) {
+                Log.write("🛡️ Declined unverified scheduled wake \(rec.id) (\(rec.label))")
+                return .declined(declined, reason: "unverified_record")
+            }
+            return nil
+        }
+
+        // 3. Durable once-only `.reserved` claim BEFORE creating watchdog or bridge.
+        guard case .success(let reserved) = store.reserveRecord(id: rec.id, owner: owner, nowEpochSec: claimNow) else {
+            return nil
+        }
+        lock.lock()
+        trustedRecordIDs.remove(rec.id)
+        lock.unlock()
+
+        func finalizeOutcome(status: ScheduledWakeStatus, reason: String?) -> EvaluationOutcome {
+            let ts = nowEpochSec()
+            switch store.finalizeRecord(id: rec.id, owner: owner, fromReservedOnly: true, status: status, reason: reason, nowEpochSec: ts) {
+            case .success(let updated):
+                switch status {
+                case .fired: return .fired(updated)
+                case .missed: return .missed(updated)
+                case .declined: return .declined(updated, reason: reason ?? "declined")
+                default: return .declined(updated, reason: reason ?? "declined")
+                }
+            case .failure:
+                Log.write("⚠️ Failed to persist terminal wake status \(status.rawValue) for \(rec.id); durable .reserved claim retained")
+                return .persistenceFailed(rec.id)
+            }
+        }
+
+        // 4. Reject if another wake hold or bridge assertion is already live.
+        lock.lock()
+        let busyWithOtherWake = (activeHoldRecordID != nil && activeHoldRecordID != rec.id) || isStopped
+        lock.unlock()
+        if busyWithOtherWake || (bridge.isHeld && bridge.currentOwnerWakeID != rec.id) {
+            return finalizeOutcome(status: .declined, reason: "app_busy_or_paused")
+        }
+
         // Gate 1: Positive AC confirmation (rejects nil/unknown power source AND battery)
         guard isConfirmedOnAC() else {
             let reason = declineReasonForACLoss()
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
         // Gate 2: Readable battery when threshold > 0
         if batteryThreshold() > 0 && batteryReading() == nil {
             let reason = "battery_unavailable"
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🔋 Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🔋 Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
         // Gate 3: Thermal state must be .nominal or .fair
         let therm = thermalLevel()
         if therm.rawValue > ThermalLevel.fair.rawValue {
             let reason = "thermal_\(therm)"
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🌡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🌡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
         // Gate 4: Sudoers rule available
         guard ruleAvailable() else {
             let reason = "missing_rule"
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🛡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🛡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
-        // Gate 5: App not busy or safety-paused
+        // Gate 5: App not busy, paused, or already holding a wake
         guard !isAppBusyOrPaused() else {
-            let reason = "app_busy_or_paused"
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            return finalizeOutcome(status: .declined, reason: "app_busy_or_paused")
         }
         // Gate 6: Watchdog arm confirmation (refuse unattended SleepDisabled without crash recovery)
         guard armWatchdog() else {
             let reason = "watchdog_unavailable"
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🛡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🛡️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
-        // Gate 7: OS-bounded DarkWake bridge assertion (10s NetworkClientActive, AC-only)
-        guard bridge.acquire(timeoutSeconds: DarkWakeBridgeAssertion.defaultTimeoutSeconds) else {
+        // Gate 7: Record-scoped OS-bounded DarkWake bridge assertion (10s NetworkClientActive, AC-only)
+        guard bridge.acquire(forWakeID: rec.id, timeoutSeconds: DarkWakeBridgeAssertion.defaultTimeoutSeconds) else {
             let reason = isConfirmedOnAC() ? "bridge_assertion_failed" : declineReasonForACLoss()
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("⚠️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("⚠️ Declined scheduled wake \(rec.id) (\(rec.label)): \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
-        // Gate 8: Final positive AC recheck immediately before committing `.fired`
+        // Gate 8: Final fresh window + positive AC recheck immediately before AppStore admission
+        let preAdmitWall = nowWallSec()
+        guard preAdmitWall <= lateBound else {
+            bridge.release(forWakeID: rec.id)
+            return finalizeOutcome(status: .missed, reason: "missed_window")
+        }
         guard isConfirmedOnAC() else {
-            bridge.release()
+            bridge.release(forWakeID: rec.id)
             let reason = declineReasonForACLoss()
-            if let declined = store.consumeRecord(id: rec.id, owner: owner, status: .declined, reason: reason, nowEpochSec: now) {
-                Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)) before enable: \(reason)")
-                return .declined(declined, reason: reason)
-            }
-            return nil
+            Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)) before enable: \(reason)")
+            return finalizeOutcome(status: .declined, reason: reason)
         }
-        // Atomically persist `.fired` BEFORE invoking setSleepDisabled(true)
-        guard let fired = store.consumeRecord(id: rec.id, owner: owner, status: .fired, reason: nil, nowEpochSec: now) else {
-            bridge.release()
-            return nil
-        }
-        Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(fired.holdSec)s)")
 
         guard let admit = onWakeHoldAdmitted else {
-            bridge.release()
-            return .fired(fired)
+            bridge.release(forWakeID: rec.id)
+            return finalizeOutcome(status: .declined, reason: "no_admission_handler")
         }
 
-        admit(fired) { [weak self] enableOK in
-            guard let self = self else { return }
-            // Deterministic release on every completion path (success, error, abort)
-            self.bridge.release()
-            guard enableOK else { return }
-            // Continuous AC-scope check immediately AFTER setSleepDisabled(true)
-            guard self.isConfirmedOnAC() else {
-                self.cancelActiveHoldTimer()
-                self.onWakeHoldRevoked?("ac_lost_during_enable")
-                return
-            }
-            self.armHoldTimer(for: fired)
+        lock.lock()
+        guard !isStopped, activeHoldRecordID == nil else {
+            lock.unlock()
+            bridge.release(forWakeID: rec.id)
+            return finalizeOutcome(status: .declined, reason: "app_busy_or_paused")
         }
-        return .fired(fired)
+        activeHoldRecordID = rec.id
+        lock.unlock()
+
+        var syncOutcome: EvaluationOutcome = .reserved(reserved)
+        admit(reserved) { [weak self] result in
+            guard let self = self else { return }
+            // Deterministic record-scoped bridge release on every completion path
+            self.bridge.release(forWakeID: rec.id)
+            switch result {
+            case .accepted:
+                self.lock.lock()
+                let stillCurrent = !self.isStopped && self.activeHoldRecordID == rec.id
+                self.lock.unlock()
+                guard stillCurrent else {
+                    _ = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "cancelled_during_enable", nowEpochSec: self.nowEpochSec())
+                    syncOutcome = .declined(reserved, reason: "cancelled_during_enable")
+                    return
+                }
+                guard self.isConfirmedOnAC() else {
+                    self.invalidateActiveHold(forID: rec.id)
+                    let dec = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "ac_lost_during_enable", nowEpochSec: self.nowEpochSec())
+                    if case .success(let d) = dec { syncOutcome = .declined(d, reason: "ac_lost_during_enable") }
+                    self.dispatchMain { [weak self] in self?.onWakeHoldRevoked?("ac_lost_during_enable") }
+                    return
+                }
+                switch self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .fired, reason: nil, nowEpochSec: self.nowEpochSec()) {
+                case .success(let fired):
+                    Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(fired.holdSec)s)")
+                    self.armHoldTimer(for: fired)
+                    syncOutcome = .fired(fired)
+                case .failure:
+                    Log.write("⚠️ Failed to persist .fired outcome for \(rec.id); retaining durable .reserved claim and revoking hold")
+                    self.invalidateActiveHold(forID: rec.id)
+                    self.dispatchMain { [weak self] in self?.onWakeHoldRevoked?("persistence_failed") }
+                    syncOutcome = .persistenceFailed(rec.id)
+                }
+            case .missed(let reason):
+                self.invalidateActiveHold(forID: rec.id)
+                if case .success(let m) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .missed, reason: reason, nowEpochSec: self.nowEpochSec()) {
+                    syncOutcome = .missed(m)
+                } else {
+                    syncOutcome = .persistenceFailed(rec.id)
+                }
+            case .declined(let reason):
+                self.invalidateActiveHold(forID: rec.id)
+                if case .success(let d) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: reason, nowEpochSec: self.nowEpochSec()) {
+                    syncOutcome = .declined(d, reason: reason)
+                } else {
+                    syncOutcome = .persistenceFailed(rec.id)
+                }
+            }
+        }
+        return syncOutcome
     }
 
     private func armHoldTimer(for record: ScheduledWakeRecord) {
         lock.lock()
+        guard !isStopped, activeHoldRecordID == record.id else {
+            lock.unlock()
+            return
+        }
         holdTimer?.cancel(); holdTimer = nil
-        activeHoldRecordID = record.id
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
         t.schedule(deadline: .now() + .seconds(record.holdSec), leeway: .milliseconds(250))
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
-            self.lock.lock()
-            let matches = (self.activeHoldRecordID == record.id)
-            if matches {
-                self.holdTimer?.cancel(); self.holdTimer = nil; self.activeHoldRecordID = nil
-            }
-            self.lock.unlock()
-            if matches {
-                DispatchQueue.main.async { self.onWakeHoldExpired?(record) }
+            // Retain record ID until main-queue expiry handler verifies it against current activeHoldRecordID.
+            self.dispatchMain { [weak self] in
+                self?.handleHoldTimerExpiredOnMain(record: record)
             }
         }
         holdTimer = t
@@ -5507,28 +6553,58 @@ final class ScheduledWakeCoordinator {
         t.resume()
     }
 
-    func cancelActiveHoldTimer() {
+    /// Invoked on main queue when a hold timer fires. Verifies record.id against the current admitted
+    /// activeHoldRecordID, clears it, and delivers onWakeHoldExpired; stale IDs are a complete no-op.
+    func handleHoldTimerExpiredOnMain(record: ScheduledWakeRecord) {
         lock.lock()
+        guard !isStopped, activeHoldRecordID == record.id else {
+            lock.unlock()
+            return
+        }
         holdTimer?.cancel(); holdTimer = nil
         activeHoldRecordID = nil
         lock.unlock()
-        bridge.release()
+        onWakeHoldExpired?(record)
+    }
+
+    func invalidateActiveHold(forID id: String? = nil) {
+        lock.lock()
+        if let id = id, activeHoldRecordID != id {
+            lock.unlock()
+            return
+        }
+        let prev = activeHoldRecordID
+        holdTimer?.cancel(); holdTimer = nil
+        activeHoldRecordID = nil
+        lock.unlock()
+        if let prev = prev { bridge.release(forWakeID: prev) }
+    }
+
+    func cancelActiveHoldTimer() {
+        invalidateActiveHold(forID: nil)
     }
 
     func rearmWallTimer() {
         lock.lock()
         wakeWallTimer?.cancel(); wakeWallTimer = nil
-        guard let earliest = store.earliestScheduledTarget(forOwner: owner) else {
+        guard !isStopped, let earliest = store.earliestScheduledTarget(forOwner: owner) else {
             lock.unlock()
             return
         }
-        let now = nowEpochSec()
-        let delaySec = max(0.05, Double(earliest - now))
+        let gen = evaluationGeneration
+        let delaySec = max(0.05, Double(earliest) - nowWallSec())
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
         t.schedule(wallDeadline: .now() + delaySec, leeway: .milliseconds(250))
         t.setEventHandler { [weak self] in
             guard let self = self else { return }
-            DispatchQueue.main.async { _ = self.evaluateDueWakes() }
+            self.dispatchMain { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                let valid = !self.isStopped && self.evaluationGeneration == gen
+                self.lock.unlock()
+                guard valid else { return }
+                _ = self.evaluateDueWakes()
+            }
         }
         wakeWallTimer = t
         lock.unlock()
@@ -5537,6 +6613,8 @@ final class ScheduledWakeCoordinator {
 
     func stop() {
         lock.lock()
+        isStopped = true
+        evaluationGeneration &+= 1
         wakeWallTimer?.cancel(); wakeWallTimer = nil
         holdTimer?.cancel(); holdTimer = nil
         activeHoldRecordID = nil
@@ -5800,10 +6878,12 @@ final class AppStore: NSObject, ObservableObject {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let clock = TickClock(), backlight = Backlight(), lidWatcher = LidWatcher(), powerWatcher = PowerSourceWatcher(), hotKey = GlobalHotKey(), defaults = UserDefaults.standard
     weak var surface: StatusPanelController?; private(set) var panelVisible = false; var now = Date()
-    private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), manualEnable = ManualEnableGate(), watchdog = WatchdogController()
+    private let workQueue = DispatchQueue(label: "staylid.work"), loginQueue = DispatchQueue(label: "staylid.login", qos: .userInitiated), wakeAdminQueue = DispatchQueue(label: "staylid.wake.admin", qos: .userInitiated), manualEnable = ManualEnableGate(), watchdog = WatchdogController()
     private let manualDimMonitor = ManualDimMonitor(), cliServer = CLIServer()
     private let systemPowerMonitor = SystemPowerWakeMonitor(), wakeCoordinator = ScheduledWakeCoordinator()
-    private var pendingWakeEnableCallbacks: [(Bool) -> Void] = []
+    private var pendingWakeEnable: (record: ScheduledWakeRecord, callback: (ScheduledWakeCoordinator.WakeAdmissionResult) -> Void)? = nil
+    private var pendingWakeAbortOutcome: ScheduledWakeCoordinator.WakeAdmissionResult? = nil
+    private var watchdogDisarmGen: UInt64 = 0
     private var idleAssertion: IOPMAssertionID = 0, displayAssertion: IOPMAssertionID = 0, uiTimer: Timer?, syncTimer: Timer?, deadlineTimer: DispatchSourceTimer?, scheduleTimer: DispatchSourceTimer?, debounceWork: DispatchWorkItem?, retryWork: DispatchWorkItem?, disableRetryWork: DispatchWorkItem?
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
@@ -5844,31 +6924,61 @@ final class AppStore: NSObject, ObservableObject {
         cleanupLegacyTmp()
         lidWatcher.onChange = { [weak self] c, openToClosed in self?.dispatch(.lidChanged(closed: c, clamshellCausesSleep: Power.clamshellCausesSleep, openToClosed: openToClosed)) }
         lidWatcher.onTick = { [weak self] in self?.dispatch(.lidTick(lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep)) }
-        powerWatcher.onChange = { [weak self] in self?.dispatch(.batteryChanged(Power.battery(), ruleAvailable: Privileged.anyRuleAvailable, confirmedAC: Power.isConfirmedOnAC)) }
+        powerWatcher.onChange = { [weak self] in
+            let snap = Power.powerSnapshot()
+            self?.dispatch(.batteryChanged(snap.battery, ruleAvailable: Privileged.anyRuleAvailable, confirmedAC: snap.confirmedAC))
+        }
+        watchdog.onUnexpectedExit = { [weak self] in
+            guard let s = self, s.state.hasAcScopedWakeOwnership else { return }
+            Log.write("🛡️ Watchdog exited during AC-scoped wake hold; revoking immediately")
+            s.dispatch(.wakeHoldRevoked)
+        }
         hotKey.onTrigger = { [weak self] in DispatchQueue.main.async { guard let s = self, s.hotkeyRegistered, Alerts.modalDepth == 0 else { return }; s.toggleFromUser() } }
         hotkeyRegistered = hotKey.register(shortcut)
         if let btn = statusItem.button { btn.target = self; btn.action = #selector(statusBarClicked(_:)); btn.sendAction(on: [.leftMouseDown, .rightMouseDown]); btn.imagePosition = .imageLeading; btn.imageHugsTitle = true }
-        dispatch(.launch(sleepDisabled: Power.sleepDisabled, backlightDimmed: backlight.isDimmed, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, battery: Power.battery(), thermal: Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable, confirmedAC: Power.isConfirmedOnAC))
+        let launchPower = Power.powerSnapshot()
+        dispatch(.launch(sleepDisabled: Power.sleepDisabled, backlightDimmed: backlight.isDimmed, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, battery: launchPower.battery, thermal: Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable, confirmedAC: launchPower.confirmedAC))
         evaluateScheduleNow()
         wakeCoordinator.batteryThreshold = { [weak self] in self?.state.batteryThreshold ?? 20 }
-        wakeCoordinator.armWatchdog = { [weak self] in self?.watchdog.arm() ?? false }
+        wakeCoordinator.armWatchdog = { [weak self] in
+            guard let s = self else { return false }
+            s.watchdogDisarmGen &+= 1
+            return s.watchdog.arm()
+        }
         wakeCoordinator.isAppBusyOrPaused = { [weak self] in
             guard let s = self else { return true }
-            return s.state.isPaused || s.state.terminating || s.state.uninstalled || (s.state.isBusy && !s.state.isEnabling)
+            return s.state.isPaused || s.state.terminating || s.state.uninstalled || s.state.isBusy || s.state.wakeHoldActive
         }
-        wakeCoordinator.onWakeHoldAdmitted = { [weak self] _, onComplete in
+        wakeCoordinator.onWakeHoldAdmitted = { [weak self] rec, onComplete in
             let run = { [weak self] in
-                guard let s = self else { onComplete(false); return }
-                s.dispatch(.powerConfirmationChanged(confirmedAC: Power.isConfirmedOnAC))
-                let wasOn = s.state.isOn && !s.state.isBusy
-                if !wasOn { s.pendingWakeEnableCallbacks.append(onComplete) }
+                guard let s = self else { onComplete(.declined("app_gone")); return }
+                guard s.wakeCoordinator.isCurrentActiveWake(rec.id) else {
+                    onComplete(.declined("cancelled_before_admission"))
+                    return
+                }
+                let wallNow = s.wakeCoordinator.nowWallSec()
+                guard wallNow <= Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec) else {
+                    onComplete(.missed("missed_window"))
+                    return
+                }
+                guard !s.state.isBusy, !s.state.wakeHoldActive, !s.state.isPaused, !s.state.terminating, !s.state.uninstalled else {
+                    onComplete(.declined("app_busy_or_paused"))
+                    return
+                }
+                let wasOn = s.state.isOn
+                if !wasOn {
+                    s.pendingWakeAbortOutcome = nil
+                    s.pendingWakeEnable = (rec, onComplete)
+                }
                 s.dispatch(.wakeHoldStarted(ruleAvailable: Privileged.anyRuleAvailable, watchdogArmed: s.watchdog.isArmed))
                 if wasOn {
-                    onComplete(s.state.wakeHoldActive && s.state.isOn)
+                    onComplete((s.state.wakeHoldActive && s.state.isOn) ? .accepted : .declined("admission_rejected"))
                 } else if !s.state.isEnabling {
-                    let cbs = s.pendingWakeEnableCallbacks
-                    s.pendingWakeEnableCallbacks.removeAll()
-                    for cb in cbs { cb(s.state.wakeHoldActive && s.state.isOn) }
+                    let pending = s.pendingWakeEnable
+                    s.pendingWakeEnable = nil
+                    s.pendingWakeAbortOutcome = nil
+                    let res: ScheduledWakeCoordinator.WakeAdmissionResult = (s.state.wakeHoldActive && s.state.isOn) ? .accepted : .declined("admission_rejected")
+                    pending?.callback(res)
                 }
             }
             if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
@@ -5883,15 +6993,13 @@ final class AppStore: NSObject, ObservableObject {
         }
         cliServer.defaultLingerSeconds = TimeInterval(cliDefaultLingerSeconds)
         if Self.cliServerEnabled {
-            _ = systemPowerMonitor.start()
-            wakeCoordinator.rearmWallTimer()
-            cliServer.onLeasesChanged = { [weak self] labels, generation, releaseDisposition, lingerDeadlineMono in
+            cliServer.onLeasesChanged = { [weak self] labels, generation, acScopedCount, releaseDisposition, lingerDeadlineMono in
                 guard let s = self else { return }
                 s.cliLeaseLabels = labels
                 s.appliedCliLeaseGeneration = generation
                 let grantLinger = (releaseDisposition == .explicitClean || releaseDisposition == .legacyCompatEOF) && lingerDeadlineMono != nil
                 s.dispatch(
-                    .cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: grantLinger, lingerSeconds: 0, acScopedCount: s.cliServer.acScopedLeaseCount()),
+                    .cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: grantLinger, lingerSeconds: 0, acScopedCount: acScopedCount),
                     lingerDeadlineMono: grantLinger ? lingerDeadlineMono : nil
                 )
             }
@@ -5899,7 +7007,16 @@ final class AppStore: NSObject, ObservableObject {
                 guard let s = self else { reply("ERR gone"); return }
                 s.handleCLICommand(line, reply: reply)
             }
-            _ = cliServer.start()
+            if cliServer.start() {
+                wakeCoordinator.store.load()
+                _ = wakeCoordinator.reconcileWithOSInventory()
+                if !systemPowerMonitor.start() {
+                    Log.write("⚠️ SystemPowerWakeMonitor registration failed; wake evaluation degraded to wall-timer path")
+                }
+                wakeCoordinator.rearmWallTimer()
+            } else {
+                Log.write("⚠️ CLIServer single-instance lock unavailable; skipping wake monitor and wake timer startup")
+            }
         }
         refreshStatusBar()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.refreshLoginStatusAsync() }
@@ -5909,13 +7026,19 @@ final class AppStore: NSObject, ObservableObject {
                 guard let s = self else { return }
                 s.scheduleTimer?.cancel(); s.scheduleTimer = nil
                 s.cliServer.reapExpiredLeases()
-                s.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: Power.battery(), thermal: Power.thermalLevel, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable, scheduleWindowID: .some(s.state.schedule.activeWindowID(at: Date())), confirmedAC: Power.isConfirmedOnAC))
+                let snap = Power.powerSnapshot()
+                let therm = s.state.hasAcScopedWakeOwnership ? Power.wakeThermalLevel : Power.thermalLevel
+                s.dispatch(.wake(sleepDisabled: Power.sleepDisabledReading, battery: snap.battery, thermal: therm, lidClosed: Power.lidClosed, ruleAvailable: Privileged.anyRuleAvailable, scheduleWindowID: .some(s.state.schedule.activeWindowID(at: Date())), confirmedAC: snap.confirmedAC))
                 _ = s.wakeCoordinator.evaluateDueWakes()
             },
             ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
             ws.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.workQueue.sync {}; self?.dispatch(.powerOffRequested(beforeCleanupSleepDisabled: Power.sleepDisabledReading)) },
             nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.displayWake(lidClosed: Power.lidClosed)) },
-            nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.dispatch(.thermalChanged(Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable)) },
+            nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let s = self else { return }
+                let therm = s.state.hasAcScopedWakeOwnership ? Power.wakeThermalLevel : Power.thermalLevel
+                s.dispatch(.thermalChanged(therm, ruleAvailable: Privileged.anyRuleAvailable))
+            },
             nc.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in guard let s = self else { return }; s.reconcileTimersAndWatchers(); if s.state.deadline != nil { s.dispatch(.timerTick) }; if s.state.cliLingerDeadline != nil { s.dispatch(.cliLingerTick) }; s.evaluateScheduleNow(); s.wakeCoordinator.rearmWallTimer(); _ = s.wakeCoordinator.evaluateDueWakes() },
             nc.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in self?.evaluateScheduleNow() },
         ]
@@ -6035,6 +7158,9 @@ final class AppStore: NSObject, ObservableObject {
         disableReason: OffReason?,
         requireWatchdog: Bool = false,
         requireConfirmedAC: Bool = false,
+        wakeAdmissionCheck: (() -> ScheduledWakeCoordinator.WakeAdmissionResult?)? = nil,
+        postEnableScopeCheck: (() -> Bool)? = nil,
+        onWakePreEnableAbort: ((ScheduledWakeCoordinator.WakeAdmissionResult) -> Void)? = nil,
         cliServer: CLIServer,
         workQueue: DispatchQueue,
         acquireEffectOwner: @escaping () -> AnyObject?,
@@ -6042,8 +7168,8 @@ final class AppStore: NSObject, ObservableObject {
         isConfirmedOnAC: @escaping () -> Bool = { Power.isConfirmedOnAC },
         performSetSleepDisabled: @escaping (Bool) -> (ok: Bool, confirmedEnabled: Bool),
         ruleAvailable: @escaping () -> Bool,
-        onCommittedAutomaticDisable: @escaping (_ post: (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64), _ ok: Bool, _ confirmed: Bool, _ ruleAvailable: Bool) -> Void,
-        onSkippedAutomaticDisable: @escaping (_ latest: (labels: [String], generation: UInt64), _ ruleAvailable: Bool) -> Void,
+        onCommittedAutomaticDisable: @escaping (_ post: (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64, acScopedCount: Int), _ ok: Bool, _ confirmed: Bool, _ ruleAvailable: Bool) -> Void,
+        onSkippedAutomaticDisable: @escaping (_ latest: (labels: [String], generation: UInt64, acScopedCount: Int), _ ruleAvailable: Bool) -> Void,
         onDirectCompleted: @escaping (_ on: Bool, _ ok: Bool, _ confirmed: Bool) -> Void
     ) {
         let isAutomaticNonSafetyDisable = !on && (disableReason == .cli || disableReason == .timer || disableReason == .schedule || disableReason == .lidOpened || disableReason == .wakeHold)
@@ -6052,15 +7178,29 @@ final class AppStore: NSObject, ObservableObject {
             guard let effectOwner = acquireEffectOwner() else { return }
             defer { withExtendedLifetime(effectOwner) {} }
             if on {
+                if let abortRes = wakeAdmissionCheck?() {
+                    Log.write("🔌 Refused AC-scoped SleepDisabled enable before privileged call: \(abortRes)")
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(abortRes)
+                        onDirectCompleted(true, false, true)
+                    }
+                    return
+                }
                 let armed = armWatchdog()
                 if requireWatchdog && !armed {
                     Log.write("🛡️ Refused unattended SleepDisabled enable: watchdog arming failed")
-                    DispatchQueue.main.async { onDirectCompleted(true, false, false) }
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(.declined("watchdog_unavailable"))
+                        onDirectCompleted(true, false, true)
+                    }
                     return
                 }
                 if requireConfirmedAC && !isConfirmedOnAC() {
                     Log.write("🔌 Refused AC-scoped SleepDisabled enable: AC power not confirmed before enable")
-                    DispatchQueue.main.async { onDirectCompleted(true, false, false) }
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(.declined("ac_lost_before_enable"))
+                        onDirectCompleted(true, false, true)
+                    }
                     return
                 }
             }
@@ -6082,13 +7222,35 @@ final class AppStore: NSObject, ObservableObject {
                 }
             }
             let res = performSetSleepDisabled(on)
-            if on && res.ok && requireConfirmedAC && !isConfirmedOnAC() {
-                Log.write("🔌 AC power lost during AC-scoped SleepDisabled enable; rolling back immediately")
-                let rb = performSetSleepDisabled(false)
-                DispatchQueue.main.async {
-                    onDirectCompleted(true, false, rb.confirmedEnabled)
+            if on && requireConfirmedAC {
+                let scopeOK = isConfirmedOnAC() && (postEnableScopeCheck?() ?? true)
+                if res.ok && !scopeOK {
+                    Log.write("🔌 AC power or admission lost during AC-scoped SleepDisabled enable; rolling back immediately")
+                    let rb = performSetSleepDisabled(false)
+                    let rbConfirmed = rb.ok || rb.confirmedEnabled
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(.declined("ac_lost_during_enable"))
+                        onDirectCompleted(true, false, rbConfirmed)
+                    }
+                    return
                 }
-                return
+                if !res.ok {
+                    if !res.confirmedEnabled {
+                        Log.write("⚠️ AC-scoped SleepDisabled enable failed without confirmed normal sleep; attempting rollback")
+                        let rb = performSetSleepDisabled(false)
+                        let rbConfirmed = rb.ok || rb.confirmedEnabled
+                        DispatchQueue.main.async {
+                            onWakePreEnableAbort?(.declined("enable_failed"))
+                            onDirectCompleted(true, false, rbConfirmed)
+                        }
+                        return
+                    }
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(.declined("enable_failed"))
+                        onDirectCompleted(true, false, true)
+                    }
+                    return
+                }
             }
             DispatchQueue.main.async {
                 onDirectCompleted(on, res.ok, res.confirmedEnabled)
@@ -6099,23 +7261,37 @@ final class AppStore: NSObject, ObservableObject {
     func dispatch(_ event: StayLidEvent, sampleHardware: Bool = true, lingerDeadlineMono: TimeInterval? = nil) {
         switch event { case .wake, .systemSync, .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .powerOffRequested, .powerOffGraceElapsed, .exitCleanup, .uninstallCommit: sleepSyncVer &+= 1; default: break }
         let nowDate = Date(); now = nowDate; var next = state
-        if sampleHardware && !next.uninstalled {
-            switch event {
-            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed, .exitCleanup, .powerOffRequested, .uninstallCommit:
-                next.battery = Power.battery(); next.thermal = Power.thermalLevel; next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep; next.ruleAvailable = Privileged.anyRuleAvailable; next.confirmedAC = Power.isConfirmedOnAC && (next.battery?.onBattery != true)
-            case .cliLeaseChanged(let count, _, _, _, _) where count > 0 && !next.isOn && !next.isBusy:
-                next.battery = Power.battery(); next.thermal = Power.thermalLevel; next.confirmedAC = Power.isConfirmedOnAC && (next.battery?.onBattery != true)
-            case .wakeHoldStarted:
-                next.battery = Power.battery(); next.thermal = Power.thermalLevel; next.confirmedAC = Power.isConfirmedOnAC && (next.battery?.onBattery != true)
-            case .lidDebounceFired, .wake, .displayWake: next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep
-            case .thermalChanged: next.battery = Power.battery(); next.confirmedAC = Power.isConfirmedOnAC && (next.battery?.onBattery != true)
-            case .batteryChanged: next.thermal = Power.thermalLevel
-            default: break
-            }
-        }
         let priorOp = state.op
         let wasWakeHoldActive = state.wakeHoldActive
         let monoNow = MonotonicClock.continuousNowSeconds()
+        let nowEpoch = nowDate.timeIntervalSince1970
+        var fx: [StayLidEffect] = []
+
+        // All hardware sampling flows through reducer-owned transitions (zero direct confirmedAC writes).
+        if sampleHardware && !next.uninstalled {
+            let useWakeThermal = next.hasAcScopedWakeOwnership || { if case .wakeHoldStarted = event { return true }; return false }()
+            let sampledThermal = useWakeThermal ? Power.wakeThermalLevel : Power.thermalLevel
+            switch event {
+            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed:
+                let snap = Power.powerSnapshot()
+                fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: snap.battery, thermal: sampledThermal, confirmedAC: snap.confirmedAC, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, ruleAvailable: Privileged.anyRuleAvailable), now: nowEpoch, lingerNow: monoNow))
+            case .cliLeaseChanged(let count, _, _, _, _) where count > 0 && !next.isOn && !next.isBusy:
+                let snap = Power.powerSnapshot()
+                fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: snap.battery, thermal: sampledThermal, confirmedAC: snap.confirmedAC, lidClosed: next.lidClosed, clamshellCausesSleep: next.clamshellCausesSleep, ruleAvailable: next.ruleAvailable), now: nowEpoch, lingerNow: monoNow))
+            case .wakeHoldStarted:
+                let snap = Power.powerSnapshot()
+                fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: snap.battery, thermal: Power.wakeThermalLevel, confirmedAC: snap.confirmedAC, lidClosed: next.lidClosed, clamshellCausesSleep: next.clamshellCausesSleep, ruleAvailable: next.ruleAvailable), now: nowEpoch, lingerNow: monoNow))
+            case .thermalChanged(let lvl, let rule):
+                let snap = Power.powerSnapshot()
+                fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: snap.battery, thermal: lvl, confirmedAC: snap.confirmedAC, lidClosed: next.lidClosed, clamshellCausesSleep: next.clamshellCausesSleep, ruleAvailable: rule), now: nowEpoch, lingerNow: monoNow))
+            case .batteryChanged:
+                fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: next.battery, thermal: sampledThermal, confirmedAC: next.confirmedAC, lidClosed: next.lidClosed, clamshellCausesSleep: next.clamshellCausesSleep, ruleAvailable: next.ruleAvailable), now: nowEpoch, lingerNow: monoNow))
+            case .lidDebounceFired, .wake, .displayWake:
+                next.lidClosed = Power.lidClosed; next.clamshellCausesSleep = Power.clamshellCausesSleep
+            default: break
+            }
+        }
+
         let effectiveEvent: StayLidEvent
         if case .cliLeaseChanged(let count, let ruleAvailable, let cleanFinalRelease, _, let acScopedCount) = event,
            let deadline = lingerDeadlineMono {
@@ -6134,25 +7310,36 @@ final class AppStore: NSObject, ObservableObject {
         } else {
             effectiveEvent = event
         }
-        let fx = StayLidCore.reduce(&next, event: effectiveEvent, now: nowDate.timeIntervalSince1970, lingerNow: monoNow)
+        fx.append(contentsOf: StayLidCore.reduce(&next, event: effectiveEvent, now: nowEpoch, lingerNow: monoNow))
         if !next.canDimNow { next.pendingDimAt = nil }
         if next != state { state = next }
-        if wasWakeHoldActive && !state.wakeHoldActive {
+        if state.isOn || state.isEnabling { watchdogDisarmGen &+= 1 }
+        if (wasWakeHoldActive && !state.wakeHoldActive) || { if case .requestDisable = event { return true }; return false }() {
             wakeCoordinator.cancelActiveHoldTimer()
         }
         switch event {
-        case .enableCompleted(let ok):
-            if !pendingWakeEnableCallbacks.isEmpty {
-                let cbs = pendingWakeEnableCallbacks
-                pendingWakeEnableCallbacks.removeAll()
-                let succeeded = ok && state.isOn && state.wakeHoldActive
-                for cb in cbs { cb(succeeded) }
+        case .enableCompleted(let ok, _):
+            if let pending = pendingWakeEnable {
+                pendingWakeEnable = nil
+                let abortRes = pendingWakeAbortOutcome
+                pendingWakeAbortOutcome = nil
+                if ok && state.isOn && state.wakeHoldActive {
+                    pending.callback(.accepted)
+                } else {
+                    pending.callback(abortRes ?? .declined("enable_failed"))
+                }
+            }
+        case .requestDisable, .wakeHoldRevoked, .wakeHoldEnded:
+            if !state.isEnabling, let pending = pendingWakeEnable {
+                pendingWakeEnable = nil
+                pendingWakeAbortOutcome = nil
+                pending.callback(.declined("cancelled"))
             }
         case .exitCleanup, .powerOffRequested, .uninstallCommit:
-            if !pendingWakeEnableCallbacks.isEmpty {
-                let cbs = pendingWakeEnableCallbacks
-                pendingWakeEnableCallbacks.removeAll()
-                for cb in cbs { cb(false) }
+            if let pending = pendingWakeEnable {
+                pendingWakeEnable = nil
+                pendingWakeAbortOutcome = nil
+                pending.callback(.declined("terminating"))
             }
         default: break
         }
@@ -6169,7 +7356,8 @@ final class AppStore: NSObject, ObservableObject {
             }
             return false
         }()
-        cliServer.syncAppOwnership(
+        let shouldEvictAcScoped = fx.contains(.dropAcScopedWakeLeases)
+        let ownershipSnap = cliServer.syncAppOwnership(
             isAwake: state.isOn && !state.isBusy,
             hasNonCLIOwner: state.userHeld || state.scheduleHeldWindowID != nil || state.wakeHoldActive,
             isLingering: state.isCliLingering,
@@ -6177,10 +7365,16 @@ final class AppStore: NSObject, ObservableObject {
             isBusy: state.isBusy,
             isExpiringUserTimerOnly: isExpiringUserTimerOnly,
             wakeHoldActive: state.wakeHoldActive,
-            hasNonWakeNonCLIOwner: state.userHeld || state.scheduleHeldWindowID != nil
+            hasNonWakeNonCLIOwner: state.userHeld || state.scheduleHeldWindowID != nil,
+            lingerAcScoped: state.cliLingerAcScoped,
+            evictAcScopedLeases: shouldEvictAcScoped
         )
+        if shouldEvictAcScoped && ownershipSnap.generation >= appliedCliLeaseGeneration {
+            cliLeaseLabels = ownershipSnap.labels
+            appliedCliLeaseGeneration = ownershipSnap.generation
+        }
         reconcileTimersAndWatchers()
-        for effect in fx { execute(effect, allowPausedOwnersSleep: allowPausedOwnersSleep) }
+        for effect in fx where effect != .dropAcScopedWakeLeases { execute(effect, allowPausedOwnersSleep: allowPausedOwnersSleep) }
         if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true, generation: appliedCliLeaseGeneration) }
         else if !state.isBusy && state.isPaused { cliServer.resolvePendingLeases(awake: false, generation: appliedCliLeaseGeneration) }
         applyNotificationOff()
@@ -6192,7 +7386,8 @@ final class AppStore: NSObject, ObservableObject {
             evaluateScheduleNow()
         }
         let rule = Privileged.anyRuleAvailable
-        dispatch(.batteryChanged(Power.battery(), ruleAvailable: rule, confirmedAC: Power.isConfirmedOnAC))
+        let snap = Power.powerSnapshot()
+        dispatch(.batteryChanged(snap.battery, ruleAvailable: rule, confirmedAC: snap.confirmedAC))
         if let dl = state.deadline, Date().timeIntervalSince1970 >= dl { dispatch(.timerTick) }
         if let ldl = state.cliLingerDeadline, MonotonicClock.continuousNowSeconds() >= ldl { dispatch(.cliLingerTick) }
         if let fast = Power.sleepDisabledFast { dispatch(.systemSync(sleepDisabled: fast, ruleAvailable: rule), sampleHardware: false) }
@@ -6257,10 +7452,14 @@ final class AppStore: NSObject, ObservableObject {
             workQueue.async { [weak self] in _ = self?.watchdog.arm() }
         } else if state.uninstalled {
             workQueue.sync { self.watchdog.disarm() }
-        } else if !state.terminating && !state.isOn && !state.isEnabling {
+        } else if !state.terminating && !state.isOn && !state.isEnabling && wakeCoordinator.currentActiveHoldRecordID == nil {
+            let disarmGen = watchdogDisarmGen
             workQueue.async { [weak self] in
-                guard let s = self, s.watchdog.hasWriter, Power.sleepConfirmedEnabled else { return }
-                s.watchdog.disarm()
+                guard let s = self, s.watchdog.hasWriter, s.wakeCoordinator.currentActiveHoldRecordID == nil, Power.sleepConfirmedEnabled else { return }
+                let stillSafe: Bool = DispatchQueue.main.sync {
+                    s.watchdogDisarmGen == disarmGen && !s.state.isOn && !s.state.isEnabling && !s.state.terminating && s.wakeCoordinator.currentActiveHoldRecordID == nil
+                }
+                if stillSafe { s.watchdog.disarm() }
             }
         }
         deadlineTimer?.cancel(); deadlineTimer = nil
@@ -6310,20 +7509,50 @@ final class AppStore: NSObject, ObservableObject {
         case .persistState: persistState()
         case .setSleepDisabled(let on):
             let disableReason: OffReason? = { if case .disabling(let r, _) = state.op { return r }; return nil }()
-            let isWakeHoldEnable = on && state.wakeHoldActive && !state.userHeld && state.scheduleHeldWindowID == nil && state.cliLeaseCount == 0
+            let isWakeHoldEnable: Bool = {
+                guard on, case .enabling(_, _, _, _, _, _, let wakeScoped) = state.op else { return false }
+                return wakeScoped
+            }()
+            let capturedWakeRecord = isWakeHoldEnable ? pendingWakeEnable?.record : nil
+            let capturedThreshold = state.batteryThreshold
+            let wakePreCheck: (() -> ScheduledWakeCoordinator.WakeAdmissionResult?)? = isWakeHoldEnable ? { [weak self] in
+                guard let self = self, let rec = capturedWakeRecord else { return .declined("cancelled_before_enable") }
+                guard self.wakeCoordinator.isCurrentActiveWake(rec.id) else { return .declined("cancelled_before_enable") }
+                if self.wakeCoordinator.nowWallSec() > Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec) {
+                    return .missed("missed_window")
+                }
+                let snap = Power.powerSnapshot()
+                guard snap.confirmedAC else { return .declined("ac_lost_before_enable") }
+                if capturedThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
+                let therm = Power.wakeThermalLevel
+                if therm.rawValue > ThermalLevel.fair.rawValue { return .declined("thermal_\(therm)") }
+                return nil
+            } : nil
+            let postScopeCheck: (() -> Bool)? = isWakeHoldEnable ? { [weak self] in
+                guard let self = self, let rec = capturedWakeRecord else { return false }
+                guard self.wakeCoordinator.isCurrentActiveWake(rec.id) else { return false }
+                let snap = Power.powerSnapshot()
+                guard snap.confirmedAC else { return false }
+                if capturedThreshold > 0 && snap.battery == nil { return false }
+                return Power.wakeThermalLevel != .critical
+            } : nil
             Self.executeSetSleepDisabledEffect(
                 on: on,
                 disableReason: disableReason,
                 requireWatchdog: isWakeHoldEnable,
                 requireConfirmedAC: isWakeHoldEnable,
+                wakeAdmissionCheck: wakePreCheck,
+                postEnableScopeCheck: postScopeCheck,
+                onWakePreEnableAbort: isWakeHoldEnable ? { [weak self] abortRes in
+                    self?.pendingWakeAbortOutcome = abortRes
+                } : nil,
                 cliServer: cliServer,
                 workQueue: workQueue,
                 acquireEffectOwner: { [weak self] in self },
                 armWatchdog: { [weak self] in self?.watchdog.arm() ?? false },
                 performSetSleepDisabled: { flag in
-                    let ok = Privileged.setSleepDisabled(flag)
-                    let confirmed = !flag && Power.sleepConfirmedEnabled
-                    return (ok, confirmed)
+                    let r = Privileged.setSleepDisabledWithOutcome(flag)
+                    return (r.ok, r.sleepConfirmedEnabled)
                 },
                 ruleAvailable: { Privileged.anyRuleAvailable },
                 onCommittedAutomaticDisable: { [weak self] post, ok, confirmed, ruleAvail in
@@ -6331,19 +7560,21 @@ final class AppStore: NSObject, ObservableObject {
                     if post.activeCount > 0 && post.leaseGeneration > self.appliedCliLeaseGeneration {
                         self.cliLeaseLabels = post.labels
                         self.appliedCliLeaseGeneration = post.leaseGeneration
-                        self.dispatch(.cliLeaseChanged(count: post.activeCount, ruleAvailable: ruleAvail, cleanFinalRelease: false, lingerSeconds: 0, acScopedCount: self.cliServer.acScopedLeaseCount()), sampleHardware: false)
+                        self.dispatch(.cliLeaseChanged(count: post.activeCount, ruleAvailable: ruleAvail, cleanFinalRelease: false, lingerSeconds: 0, acScopedCount: post.acScopedCount), sampleHardware: false)
                     }
                     self.dispatch(.disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
                 },
                 onSkippedAutomaticDisable: { [weak self] latest, ruleAvail in
                     guard let self = self else { return }
-                    self.cliLeaseLabels = latest.labels
-                    self.appliedCliLeaseGeneration = latest.generation
-                    self.dispatch(.disableSkippedDueToAdmission(activeCliLeaseCount: latest.labels.count, ruleAvailable: ruleAvail))
+                    if latest.generation >= self.appliedCliLeaseGeneration {
+                        self.cliLeaseLabels = latest.labels
+                        self.appliedCliLeaseGeneration = latest.generation
+                    }
+                    self.dispatch(.disableSkippedDueToAdmission(activeCliLeaseCount: latest.labels.count, ruleAvailable: ruleAvail, acScopedCount: latest.acScopedCount))
                 },
                 onDirectCompleted: { [weak self] flag, ok, confirmed in
                     guard let self = self else { return }
-                    self.dispatch(flag ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
+                    self.dispatch(flag ? .enableCompleted(ok: ok, rollbackConfirmed: confirmed) : .disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
                     if flag && ok && self.state.unplugReminderEnabled {
                         self.requestNotificationAuthIfNeeded()
                     }
@@ -6553,10 +7784,15 @@ final class AppStore: NSObject, ObservableObject {
             var epochVal: Int64? = nil
             var holdVal: Int = ScheduledWakeStore.defaultHoldSec
             var wantJSON = false
+            var seen = Set<String>()
             for tok in metaPart.split(separator: " ") {
                 let kv = tok.split(separator: "=", maxSplits: 1)
                 guard kv.count == 2 else { reply("ERR usage"); return }
                 let k = String(kv[0]), v = String(kv[1])
+                guard seen.insert(k).inserted, (k != "json" && k != "all") || v == "1" else {
+                    reply("ERR usage")
+                    return
+                }
                 switch k {
                 case "epoch":
                     guard let e = Int64(v) else { reply("ERR invalid_timestamp"); return }
@@ -6594,10 +7830,15 @@ final class AppStore: NSObject, ObservableObject {
         if line.hasPrefix("WAKE_CANCEL ") {
             let rest = String(line.dropFirst("WAKE_CANCEL ".count)).trimmingCharacters(in: .whitespaces)
             var idVal: String? = nil, cancelAll = false, wantJSON = false
+            var seen = Set<String>()
             for tok in rest.split(separator: " ") {
                 let kv = tok.split(separator: "=", maxSplits: 1)
                 guard kv.count == 2 else { reply("ERR usage"); return }
                 let k = String(kv[0]), v = String(kv[1])
+                guard seen.insert(k).inserted, (k != "json" && k != "all") || v == "1" else {
+                    reply("ERR usage")
+                    return
+                }
                 switch k {
                 case "id":
                     guard ScheduledWakeStore.isValidWakeID(v) else { reply("ERR usage"); return }
@@ -6610,6 +7851,7 @@ final class AppStore: NSObject, ObservableObject {
                     reply("ERR usage"); return
                 }
             }
+            guard cancelAll != (idVal != nil) else { reply("ERR usage"); return }
             if cancelAll {
                 switch coordinator.cancelAllWakes() {
                 case .success(let cancelled):
@@ -6669,8 +7911,14 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
         switch cmd {
-        case "WAKE_LIST", "WAKE_ADD", "WAKE_CANCEL":
+        case "WAKE_LIST":
             Self.handleWakeWireCommand(line, coordinator: wakeCoordinator, reply: reply)
+        case "WAKE_ADD", "WAKE_CANCEL":
+            // Route interactive wake authorization off the main power-policy queue so AC loss & expiry never stall.
+            wakeAdminQueue.async { [weak self] in
+                guard let s = self else { reply("ERR gone"); return }
+                Self.handleWakeWireCommand(line, coordinator: s.wakeCoordinator, reply: reply)
+            }
         case "STATUS":
             if parts.count == 2 && parts[1].uppercased() == "JSON" {
                 let snap = cliServer.snapshotStatusLeases()
@@ -6696,7 +7944,6 @@ final class AppStore: NSObject, ObservableObject {
             let extra = (rem > 0 ? " timer=\(StayLidCore.formatCompactBadge(TimeInterval(rem)))" : "")
                 + (lingerRem > 0 ? " linger=\(StayLidCore.formatCompactBadge(TimeInterval(lingerRem)))" : "")
                 + (state.autoOffOnLidOpen ? " until_open=1" : "")
-                + (state.wakeHoldActive ? " wake_hold=1" : "")
                 + (cliLeaseLabels.isEmpty ? "" : " leases=\(cliLeaseLabels.count)(\(cliLeaseLabels.joined(separator: ",")))")
             reply("OK status=\(phase) battery=\(bat)\(extra)")
         case "ON":
@@ -6866,6 +8113,10 @@ final class AppStore: NSObject, ObservableObject {
         if Privileged.legacyRulePresent { msg += L("\n\nThe legacy nosleep-mac rule (/etc/sudoers.d/nosleep) will also be removed. If nosleep-mac v1.6 or older is still used on this Mac, it will need to be authorized again.", "\n\n同时会删除旧版 nosleep-mac 的免密配置（/etc/sudoers.d/nosleep）。如果这台 Mac 上还在使用 nosleep-mac v1.6 或更早版本，需要重新授权。") }
         let (resp, restoreTimers) = Alerts.ask(L("Uninstall StayLid?", "确认卸载 StayLid？"), msg, buttons: [L("Uninstall", "确认卸载"), L("Cancel", "取消")], style: .critical, checkbox: allNever ? (L("Also restore macOS default sleep timers", "同时恢复 macOS 默认睡眠时间"), Privileged.legacyRulePresent) : nil)
         guard resp == .alertFirstButtonReturn else { return }
+        if case .failure(let error) = wakeCoordinator.cancelAllWakes() {
+            Alerts.ask(L("Uninstall Failed", "卸载失败"), error.wireCode)
+            return
+        }
         workQueue.sync {}; let fm = FileManager.default
         if fm.fileExists(atPath: Privileged.rulePath) || Privileged.legacyRulePresent || !Power.sleepConfirmedEnabled || restoreTimers {
             if let err = Privileged.runAsAdmin(Privileged.uninstallScript(restoreTimers: restoreTimers), prompt: L("StayLid needs authorization to remove its sudoers rule and restore normal sleep.", "StayLid 需要管理员授权以删除免密配置并恢复系统休眠。")) { if err != "cancel" { Alerts.ask(L("Uninstall Failed", "卸载失败"), err) }; return }

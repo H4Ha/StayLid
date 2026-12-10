@@ -173,11 +173,11 @@ staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
 staylid lease release --key "agent-turn" --incarnation "<token>"
 staylid lease list --json
 
-# [实验性功能] 预约仅插电生效的硬件 RTC 唤醒（严格交互式管理员授权，绝不扩展 sudoers 权限）
+# [实验性功能] 预约硬件 RTC 唤醒，插电时才启动保活（每次操作需要管理员授权，无需扩展 sudoers）
 staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
 staylid wake --in 4h30m --hold 5m --label "nightly-build"
 staylid wake list --json
-staylid wake cancel <id | --all>
+staylid wake cancel wake-1a2b3c4d5e6f
 
 # 直接控制与结构化状态查询
 staylid status --json
@@ -274,10 +274,10 @@ staylid version
 
 休眠、定时、电量/仅插电、过热保护、主动息屏、拔电提醒、合盖锁屏、一次性开盖关、每日日程、CLI 租约所有权、会话摘要、URL 解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`）中，并在每次构建前自动校验：
 
-- **129** 项确定性回归检查（`S1`–`S129`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4 实验性仅插电定时唤醒保活与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
-- **25,000** 组固定种子随机轨迹（**949,968** 次状态转移）+ **133,648** 次纯函数与历史缺陷属性测试（`B1`–`B53`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **67** 条步进不变量（`I1`–`I67`）
+- **134** 项确定性回归检查（`S1`–`S134`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4 实验性仅插电定时唤醒保活/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
+- **25,000** 组固定种子随机轨迹（**948,235** 次状态转移）+ **133,631** 次纯函数与历史缺陷属性测试（`B1`–`B53`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **67** 条步进不变量（`I1`–`I67`）
 - 四层多核 BFS 模型检验（3A–3D）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i67)。
-- **50** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复与 `arm() -> Bool` 拒绝、`SystemPowerWakeMonitor`、OS 限时 `DarkWakeBridgeAssertion`、实验性 `staylid wake` 存储/配额/窄窗口/4 时机拔电/线协议校验、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、统一 `CLILeaseRegistry` 双过期/代际令牌/缓冲下限/崩溃绕过语义、原子 `ownershipGeneration` 关闭/休眠/`off --if-idle` 提交边界、代际绑定 `SharedPIDWatcher`（`kqueue EVFILT_PROC` + `proc_pidinfo` 身份验证）、真实进程 `staylid watch --tree` 与 `--pgid` 连续性/身份校验/复用根 PID 与复用 PGID 防护/256 上限与 `coverage_incomplete` 报告、`STATUS JSON` v1、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
+- **50** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复/就绪握手与 `arm() -> Bool` 拒绝、`SystemPowerWakeMonitor` 异步派发与停止失效、按记录绑定的 OS 限时 `DarkWakeBridgeAssertion`、实验性 `staylid wake` 默认失败关闭后端、存储/配额/窄窗口/特权提交事务、4 时机拔电与温控撤销集成及线协议校验、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、统一 `CLILeaseRegistry` 双过期/代际令牌/缓冲下限/崩溃绕过语义、原子 `ownershipGeneration` 关闭/休眠/`off --if-idle` 提交边界、代际绑定 `SharedPIDWatcher`（`kqueue EVFILT_PROC` + `proc_pidinfo` 身份验证）、真实进程 `staylid watch --tree` 与 `--pgid` 连续性/身份校验/复用根 PID 与复用 PGID 防护/256 上限与 `coverage_incomplete` 报告、`STATUS JSON` v1、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。67 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
 
@@ -287,7 +287,7 @@ staylid version
 - **看门狗适用范围**：按需拉起的 `--watchdog` 子进程会在主进程崩溃或遭遇 `kill -9` 时执行 `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` 恢复正常休眠，并尝试恢复被调暗的屏幕亮度（前提是免密规则仍然有效）。但若辅助进程同时被结束（例如 `killall -9 StayLid` 会因同名一并杀掉两者），或遇到内核崩溃、强制断电，看门狗无法生效；此时重新打开 StayLid 或执行 `sudo pmset -a disablesleep 0` 即可恢复。已保存的可恢复手动开启选择会保留，下次启动会自动继续运行（定时已过期或触发电量/温控保护时除外）。
 - **低电量强制开启行为**：低电量保护仅在 StayLid 运行期间生效；若在电量不高于阈值时手动点击「仍然开启」，本次将暂时跳过自动暂停，直到接通电源或电量回到阈值以上。
 - **私有系统框架说明**：合盖与开盖息屏依赖苹果私有框架 `DisplayServices`，可选的「合盖立即锁屏」依赖 `login.framework` 中的 `SACLockScreenImmediate`。若未来 macOS 版本变更接口，StayLid 仍会保持电脑不休眠，并在亮度接口不可用时给出提示、在锁屏接口不可用时自动隐藏该开关。
-- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过严格交互式管理员授权写入带类型的绝对 UTC `kIOPMAutoWakeOrPowerOn` 事件（零 sudoers 扩展，绝不使用 `pmset relative wake`），强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），开启 `SleepDisabled` 前必须同时满足明确接通交流电源（`kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源）、温度为 `nominal`/`fair`、看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言，并在整个 `--hold` 与继承的命令行租约期间持续校验插电状态。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在完成 `docs/VERIFICATION.md` 中 9 项真机 Apple Silicon 实测矩阵前始终标注为 `[实验性功能]`。
+- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过严格交互式管理员授权写入带类型的绝对 UTC `kIOPMAutoWakeOrPowerOn` 事件（零 sudoers 扩展，绝不使用 `pmset relative wake`；在独立且由 root 控制的特权助手安装并验证之前，默认交互后端会失败关闭），强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），开启 `SleepDisabled` 前必须同时满足明确接通交流电源（`kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源）、温度为 `nominal`/`fair`、看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言。普通系统唤醒或 Mac 已经醒着时，也可能在预约窗口内启动保活。StayLid 无法判定唤醒是否由 RTC 触发。硬件可能在电池供电时唤醒，此时 StayLid 会拒绝保活。整个 `--hold` 与继承的命令行租约期间会持续校验插电状态，并在拔电、电源未知、温控触发、保活到期、取消或撤销时立即收回继承的仅插电租约。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在具备独立 root 受控特权组件并完成 `docs/VERIFICATION.md` 中 9 项真机 Apple Silicon 实测矩阵前始终标注为 `[实验性功能]`。
 - **外接显示器合盖模式**：合盖并外接显示器时，若 macOS 已自行关闭内建屏幕，StayLid 不会干预背光亮度。
 
 ---

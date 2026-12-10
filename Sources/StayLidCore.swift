@@ -216,7 +216,7 @@ struct DailySchedule: Equatable, Hashable {
 enum DisplayPhase: Equatable { case off, turningOn, on, turningOff, pausedBattery, pausedThermal }
 
 enum PowerOp: Equatable, Hashable {
-    case enabling(safetyConsent: Bool, fromPause: PauseReason?, silentResume: Bool, attempt: Int, allowImmediateResume: Bool, thermalConsent: Bool = false)
+    case enabling(safetyConsent: Bool, fromPause: PauseReason?, silentResume: Bool, attempt: Int, allowImmediateResume: Bool, thermalConsent: Bool = false, wakeScoped: Bool = false)
     case disabling(reason: OffReason, thresholdAtStart: Int)
 }
 struct PendingRestore: Equatable, Hashable {
@@ -367,10 +367,7 @@ struct StayLidState: Equatable, Hashable {
     @inline(__always) fileprivate mutating func clearLinger() { cliLingerDeadline = nil; lidClosedSeenDuringLinger = false; cliLingerAcScoped = false }
     @inline(__always) fileprivate mutating func clearOwnerlessDisableRecovery() { ownerlessDisableFailedReason = nil; disableRetryAt = nil; disableRetryAttempt = 0 }
     @inline(__always) fileprivate func resolveConfirmedAC(explicit: Bool?, battery: BatteryReading?) -> Bool {
-        if battery?.onBattery == true { return false }
-        if let explicit = explicit { return explicit }
-        if battery == nil { return false }
-        return confirmedAC
+        explicit == true && battery?.onBattery != true
     }
     @inline(__always) fileprivate mutating func clearWakeHoldScope<S: StayLidEffectSink>(sink: inout S) -> Bool {
         let hadWakeHold = wakeHoldActive
@@ -380,15 +377,23 @@ struct StayLidState: Equatable, Hashable {
         if hadAcLeases {
             cliLeaseCount = max(0, cliLeaseCount - acScopedCliLeaseCount)
             acScopedCliLeaseCount = 0
-            sink.emit(.dropAcScopedWakeLeases)
         }
         if hadAcLinger { clearLinger() }
-        return hadWakeHold || hadAcLeases || hadAcLinger
+        let hadScope = hadWakeHold || hadAcLeases || hadAcLinger
+        if hadScope {
+            sink.emit(.dropAcScopedWakeLeases)
+        }
+        return hadScope
     }
     @inline(__always) fileprivate mutating func revokeWakeHoldAndReleaseIfLast<S: StayLidEffectSink>(reason: OffReason = .wakeHold, sink: inout S) {
         guard clearWakeHoldScope(sink: &sink) else { return }
         if !wantsAwake {
             releaseLastOwner(reason: reason, sink: &sink)
+        }
+    }
+    @inline(__always) fileprivate mutating func enforceAcScopedSafety<S: StayLidEffectSink>(sink: inout S) {
+        if hasAcScopedWakeOwnership && (thermal == .critical || !confirmedAC || (batteryThreshold > 0 && battery == nil)) {
+            revokeWakeHoldAndReleaseIfLast(reason: thermal == .critical ? .thermal : .wakeHold, sink: &sink)
         }
     }
     @inline(__always) fileprivate mutating func resetIntent<S: StayLidEffectSink>(_ notify: NotifyKind? = nil, sink: inout S) {
@@ -480,7 +485,7 @@ struct StayLidState: Equatable, Hashable {
     @inline(__always) fileprivate mutating func startEnable<S: StayLidEffectSink>(
         consent: Bool, fromPause: PauseReason?, silentResume: Bool, attempt: Int, immediate: Bool,
         dur: TimeInterval? = nil, deadline: TimeInterval? = nil, thermalConsent: Bool = false,
-        autoOffOnLidOpen: Bool = false, manualDim: Bool = false, asUser: Bool = false, now: TimeInterval, sink: inout S
+        autoOffOnLidOpen: Bool = false, manualDim: Bool = false, asUser: Bool = false, wakeScoped: Bool = false, now: TimeInterval, sink: inout S
     ) {
         guard !terminating, !isBusy, !isOn else { return }
         if let deadline = deadline { guard deadline > now else { return } } else if let dur = dur { guard dur > 0 else { return } }
@@ -490,7 +495,7 @@ struct StayLidState: Equatable, Hashable {
         pendingAutoOffOnEnable = autoOffOnLidOpen; pendingManualDimOnEnable = manualDim
         if autoOffOnLidOpen { lidClosedSeenWhileArmed = (lidClosed == true) }
         unownedEnableReason = nil
-        op = .enabling(safetyConsent: consent, fromPause: fromPause, silentResume: silentResume, attempt: attempt, allowImmediateResume: immediate, thermalConsent: thermalConsent)
+        op = .enabling(safetyConsent: consent, fromPause: fromPause, silentResume: silentResume, attempt: attempt, allowImmediateResume: immediate, thermalConsent: thermalConsent, wakeScoped: wakeScoped)
         sink.emit(.setSleepDisabled(true))
     }
     @inline(__always) fileprivate mutating func startDisable<S: StayLidEffectSink>(_ reason: OffReason, sink: inout S) {
@@ -608,13 +613,14 @@ enum StayLidEvent: Equatable {
     case setSchedule(DailySchedule, windowID: Int?), scheduleTick(windowID: Int?)
     case cliLeaseChanged(count: Int, ruleAvailable: Bool, cleanFinalRelease: Bool = false, lingerSeconds: TimeInterval = 0, acScopedCount: Int = 0)
     case cliLingerTick, cancelCliLinger, disableRetryFired(ruleAvailable: Bool)
-    case disableSkippedDueToAdmission(activeCliLeaseCount: Int? = nil, ruleAvailable: Bool? = nil)
+    case disableSkippedDueToAdmission(activeCliLeaseCount: Int? = nil, ruleAvailable: Bool? = nil, acScopedCount: Int? = nil)
     case wakeHoldStarted(ruleAvailable: Bool, watchdogArmed: Bool), wakeHoldEnded, wakeHoldRevoked, powerConfirmationChanged(confirmedAC: Bool)
+    case hardwareSampled(battery: BatteryReading?, thermal: ThermalLevel, confirmedAC: Bool, lidClosed: Bool?, clamshellCausesSleep: Bool, ruleAvailable: Bool)
     case setBatteryThreshold(Int), setThermalGuard(Bool), thermalChanged(ThermalLevel, ruleAvailable: Bool)
     case lidChanged(closed: Bool, clamshellCausesSleep: Bool, openToClosed: Bool = false), lidDebounceFired, lidTick(lidClosed: Bool?, clamshellCausesSleep: Bool)
     case backlightDimResult(ok: Bool), backlightRestoreResult(ok: Bool), assertionResult(held: Bool), displayAssertionResult(held: Bool)
     case batteryChanged(BatteryReading?, ruleAvailable: Bool, confirmedAC: Bool? = nil), systemSync(sleepDisabled: Bool?, ruleAvailable: Bool)
-    case timerTick, restoreRetryFired(ruleAvailable: Bool), enableCompleted(ok: Bool), disableCompleted(ok: Bool, sleepConfirmedEnabled: Bool)
+    case timerTick, restoreRetryFired(ruleAvailable: Bool), enableCompleted(ok: Bool, rollbackConfirmed: Bool = true), disableCompleted(ok: Bool, sleepConfirmedEnabled: Bool)
     case wake(sleepDisabled: Bool?, battery: BatteryReading?, thermal: ThermalLevel = .nominal, lidClosed: Bool?, ruleAvailable: Bool, scheduleWindowID: Int?? = nil, confirmedAC: Bool? = nil), displayWake(lidClosed: Bool?)
     case powerOffRequested(beforeCleanupSleepDisabled: Bool?), powerOffGraceElapsed(token: Int, sleepDisabled: Bool?, ruleAvailable: Bool, scheduleWindowID: Int? = nil)
     case exitCleanup(interactive: Bool, beforeCleanupSleepDisabled: Bool?), uninstallCommit(sleepConfirmedEnabled: Bool, ruleRemoved: Bool)
@@ -833,7 +839,7 @@ enum StayLidCore {
     static func parseDurationSecondsReference(_ raw: String, maxSeconds: Int = 86_400) -> Int? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !s.isEmpty, maxSeconds >= 0 else { return nil }
-        if let secs = Int(s), secs >= 0 { return min(maxSeconds, secs) }
+        if !s.hasPrefix("-"), let secs = Int(s), secs >= 0 { return min(maxSeconds, secs) }
         var total = 0, num = 0, hasDigit = false, usedUnit = false
         for ch in s {
             if let d = ch.wholeNumberValue { num = min(100_000_000, num * 10 + d); hasDigit = true }
@@ -1064,6 +1070,7 @@ enum StayLidCore {
             s.startEnable(consent: consent, fromPause: nil, silentResume: false, attempt: 0, immediate: false, dur: dur, deadline: deadline, thermalConsent: thermalConsent, autoOffOnLidOpen: autoOffOnLidOpen, manualDim: manualDim, asUser: true, now: now, sink: &sink)
         case .requestDisable:
             guard !s.terminating else { return }
+            _ = s.clearWakeHoldScope(sink: &sink)
             if s.isOn && !s.isBusy {
                 s.clearLinger(); s.clearOwnerlessDisableRecovery()
                 s.manualDimActive = false
@@ -1076,7 +1083,6 @@ enum StayLidCore {
                 s.clearTimer(); s.clearOneShot()
                 if let wid = s.currentScheduleWindowID { s.suppressedScheduleWindowID = wid }
                 s.scheduleHeldWindowID = nil
-                s.wakeHoldActive = false
                 if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
                 else { s.acScopedCliLeaseCount = 0 }
                 s.unownedEnableReason = .user
@@ -1153,7 +1159,7 @@ enum StayLidCore {
             guard !s.terminating else { return }
             let prevCount = s.cliLeaseCount
             let prevAcScoped = s.acScopedCliLeaseCount
-            let acScopedAllowed = s.confirmedAC && !s.isPaused && !(s.batteryThreshold > 0 && s.battery == nil)
+            let acScopedAllowed = s.confirmedAC && !s.isPaused && s.thermal != .critical && !(s.batteryThreshold > 0 && s.battery == nil)
             if reqAcScoped > 0 && !acScopedAllowed {
                 let keptCount = nextCount - reqAcScoped
                 s.cliLeaseCount = keptCount
@@ -1167,8 +1173,11 @@ enum StayLidCore {
                         else if s.ruleAvailable { s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink) }
                         else {
                             s.cliLeaseCount = 0; sink.emit(.dropCliLeases)
-                            if s.isPaused && !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(.missingRule, sink: &sink) }
-                            else { sink.emit(.notify(.missingRule)) }
+                            if !s.wantsAwake && !s.shouldRestoreOnLaunch {
+                                s.resetIntent(.missingRule, sink: &sink)
+                            } else {
+                                sink.emit(.notify(.missingRule))
+                            }
                         }
                     }
                 } else if prevCount > 0 {
@@ -1181,16 +1190,23 @@ enum StayLidCore {
             s.acScopedCliLeaseCount = reqAcScoped
             if nextCount > 0 {
                 s.clearLinger(); s.clearOwnerlessDisableRecovery()
-                if reqAcScoped > 0 { s.powerWatcherActive = true }
                 if !s.isOn && !s.isBusy {
                     s.runTimerTick(now: now, sink: &sink)
-                    if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) { s.holdPause(blocker, notify: s.pauseReason != blocker && (s.userHeld || s.scheduleHeldWindowID != nil), sink: &sink) }
-                    else if s.ruleAvailable { s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink) }
-                    else {
+                    if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) {
+                        s.holdPause(blocker, notify: s.pauseReason != blocker && (s.userHeld || s.scheduleHeldWindowID != nil), sink: &sink)
+                    } else if s.ruleAvailable {
+                        if reqAcScoped > 0 { s.powerWatcherActive = true }
+                        s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink)
+                    } else {
                         s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases)
-                        if s.isPaused && !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(.missingRule, sink: &sink) }
-                        else { sink.emit(.notify(.missingRule)) }
+                        if !s.wantsAwake && !s.shouldRestoreOnLaunch {
+                            s.resetIntent(.missingRule, sink: &sink)
+                        } else {
+                            sink.emit(.notify(.missingRule))
+                        }
                     }
+                } else if reqAcScoped > 0 {
+                    s.powerWatcherActive = true
                 }
             } else if prevCount > 0 {
                 let wasOnlyAcScoped = prevAcScoped > 0 && prevAcScoped == prevCount
@@ -1228,7 +1244,7 @@ enum StayLidCore {
             s.disableRetryAt = nil
             if s.wantsAwake { s.clearOwnerlessDisableRecovery(); return }
             s.startDisable(reason, sink: &sink)
-        case .disableSkippedDueToAdmission(let activeCliCount, let rule):
+        case .disableSkippedDueToAdmission(let activeCliCount, let rule, let acScopedCount):
             if let rule = rule { s.ruleAvailable = rule }
             guard case .disabling(let reason, _) = s.op else { return }
             s.op = nil
@@ -1237,11 +1253,16 @@ enum StayLidCore {
             guard !s.terminating else { return }
             if reason == .user { s.startDisable(.user, sink: &sink); return }
             if let count = activeCliCount {
-                s.cliLeaseCount = min(StayLidState.maxCliLeases, max(0, count))
-                s.acScopedCliLeaseCount = min(s.acScopedCliLeaseCount, s.cliLeaseCount)
-                if count > 0 { s.clearLinger(); s.clearOwnerlessDisableRecovery() }
+                let clampedCount = min(StayLidState.maxCliLeases, max(0, count))
+                s.cliLeaseCount = clampedCount
+                if let scoped = acScopedCount {
+                    s.acScopedCliLeaseCount = min(clampedCount, max(0, scoped))
+                } else {
+                    s.acScopedCliLeaseCount = min(s.acScopedCliLeaseCount, clampedCount)
+                }
+                if clampedCount > 0 { s.clearLinger(); s.clearOwnerlessDisableRecovery() }
             }
-            if !s.confirmedAC && s.hasAcScopedWakeOwnership {
+            if s.hasAcScopedWakeOwnership && (!s.confirmedAC || s.thermal == .critical || (s.batteryThreshold > 0 && s.battery == nil)) {
                 _ = s.clearWakeHoldScope(sink: &sink)
             }
             if s.wantsAwake {
@@ -1254,27 +1275,18 @@ enum StayLidCore {
             }
         case .wakeHoldStarted(let rule, let watchdogArmed):
             s.ruleAvailable = rule
-            guard !s.terminating, !s.uninstalled, !s.isPaused,
+            guard !s.terminating, !s.uninstalled, !s.isPaused, !s.isBusy, !s.wakeHoldActive,
                   s.confirmedAC, watchdogArmed, s.ruleAvailable,
-                  s.thermal.rawValue <= ThermalLevel.fair.rawValue,
-                  !(s.batteryThreshold > 0 && s.battery == nil),
+                  s.thermal == .nominal || s.thermal == .fair,
+                  s.batteryThreshold == 0 || s.battery != nil,
                   !s.needsLowBatteryConsent() else { return }
-            if s.isOn && !s.isBusy {
-                s.clearLinger(); s.clearOwnerlessDisableRecovery()
-                s.wakeHoldActive = true
-                s.powerWatcherActive = true
-            } else if !s.isOn && !s.isBusy {
-                s.wakeHoldActive = true
-                s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink)
-            } else if case .enabling = s.op {
-                s.wakeHoldActive = true
-                s.unownedEnableReason = nil
+            s.clearLinger(); s.clearOwnerlessDisableRecovery()
+            s.wakeHoldActive = true
+            s.powerWatcherActive = true
+            if !s.isOn {
+                s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, wakeScoped: true, now: now, sink: &sink)
             }
-        case .wakeHoldEnded:
-            guard !s.terminating, s.wakeHoldActive else { return }
-            s.wakeHoldActive = false
-            s.releaseLastOwner(reason: .wakeHold, sink: &sink)
-        case .wakeHoldRevoked:
+        case .wakeHoldEnded, .wakeHoldRevoked:
             guard !s.terminating else { return }
             s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
         case .powerConfirmationChanged(let confirmed):
@@ -1283,20 +1295,30 @@ enum StayLidCore {
             if !s.confirmedAC {
                 s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
             }
+        case .hardwareSampled(let bat, let therm, let confirmedAC, let lid, let causes, let rule):
+            guard !s.terminating else { return }
+            s.battery = bat
+            s.thermal = therm
+            s.lidClosed = lid
+            s.clamshellCausesSleep = causes
+            s.ruleAvailable = rule
+            s.confirmedAC = s.resolveConfirmedAC(explicit: confirmedAC, battery: bat)
+            if lid == true && s.manualDimActive { s.manualDimActive = false }
+            if !s.canDimNow { s.pendingDimAt = nil }
+            s.checkSafety(immediateBattery: false, now: now, sink: &sink)
+            s.enforceAcScopedSafety(sink: &sink)
+            if s.schedule.isValid { s.evaluateSchedule(windowID: s.currentScheduleWindowID, now: now, sink: &sink) }
+            s.syncDisplayAssertion(sink: &sink)
         case .setBatteryThreshold(let pct):
             guard !s.terminating else { return }
             s.batteryThreshold = clampBatteryThreshold(pct); s.batteryArmed = true; sink.emit(.persistState)
-            if s.hasAcScopedWakeOwnership && s.batteryThreshold > 0 && s.battery == nil {
-                s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
-            }
             s.checkSafety(immediateBattery: true, now: now, sink: &sink)
+            s.enforceAcScopedSafety(sink: &sink)
         case .setThermalGuard(let on): guard !s.terminating else { return }; s.thermalGuardEnabled = on; s.thermalArmed = true; sink.emit(.persistState); s.checkSafety(immediateBattery: false, now: now, sink: &sink)
         case .thermalChanged(let lvl, let rule):
             s.thermal = lvl; s.ruleAvailable = rule
-            if s.thermalGuardEnabled && lvl == .critical && s.hasAcScopedWakeOwnership && !s.isOn {
-                s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
-            }
             s.checkSafety(immediateBattery: false, now: now, sink: &sink)
+            s.enforceAcScopedSafety(sink: &sink)
         case .lidChanged(let closed, let causes, let openToClosed):
             let wasClosed = s.lidClosed == true
             s.lidClosed = closed; s.clamshellCausesSleep = causes; s.pendingDimAt = nil
@@ -1353,17 +1375,17 @@ enum StayLidCore {
             let unplugEdge = s.unplugReminderEnabled && s.isOn && !s.isBusy && !s.terminating && !s.isAcOnly && wasOnAC && nowOnBattery
             s.battery = r; s.ruleAvailable = rule
             s.confirmedAC = s.resolveConfirmedAC(explicit: explicitConfirmedAC, battery: r)
+            s.checkSafety(immediateBattery: false, now: now, sink: &sink)
             if s.hasAcScopedWakeOwnership && (!s.confirmedAC || (s.batteryThreshold > 0 && s.battery == nil)) {
                 s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
             }
-            s.checkSafety(immediateBattery: false, now: now, sink: &sink)
             if s.schedule.isValid { s.evaluateSchedule(windowID: s.currentScheduleWindowID, now: now, sink: &sink) }
             if unplugEdge, !s.isBusy, s.isOn, let pct = r?.percent { sink.emit(.notify(.unplugReminder(percent: pct))) }
         case .systemSync(let actual, let rule):
             s.ruleAvailable = rule; guard !s.isBusy, !s.terminating, let actual = actual else { return }
             if actual == s.isOn {
                 if s.isOn {
-                    if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }
+                    if !s.idleAssertionHeld && !s.isRecoveringOwnerlessDisable { sink.emit(.acquireIdleAssertion) }
                     s.checkSafety(immediateBattery: false, now: now, sink: &sink)
                     s.runCliLingerTick(now: cooldownNow, sink: &sink)
                     s.syncDisplayAssertion(sink: &sink)
@@ -1385,8 +1407,8 @@ enum StayLidCore {
         case .restoreRetryFired(let rule):
             s.ruleAvailable = rule; guard let pr = s.pendingRestore, now >= pr.at else { return }
             s.pendingRestore = nil; s.attemptRestore(attempt: pr.attempt, fromPause: pr.fromPause, silentResume: pr.silentResume, immediate: pr.immediate, now: now, sink: &sink)
-        case .enableCompleted(let ok):
-            guard case .enabling(let consent, let fromPause, let silentResume, let attempt, let immediate, let thermalConsent) = s.op else { return }
+        case .enableCompleted(let ok, let rollbackConfirmed):
+            guard case .enabling(let consent, let fromPause, let silentResume, let attempt, let immediate, let thermalConsent, let wakeScoped) = s.op else { return }
             s.op = nil
             let dur = s.pendingTimerDurationOnEnable, deadline = s.pendingTimerDeadlineOnEnable
             let wantOneShot = s.pendingAutoOffOnEnable, wantDim = s.pendingManualDimOnEnable
@@ -1403,18 +1425,45 @@ enum StayLidCore {
                 else if let dur = dur { s.deadline = now + dur; s.timerTotalDuration = dur; s.timerRetryAt = nil }
                 else if !s.userHeld || (attempt == 0 && !silentResume && s.timerExpired(at: now)) { s.clearTimer() }
                 sink.emit(.persistState)
-                if !s.wantsAwake && (unownedReason == .user || unownedReason == .lidOpened || unownedReason == .wakeHold) {
+                if !s.wantsAwake && (unownedReason == .user || unownedReason == .lidOpened || unownedReason == .wakeHold || unownedReason == .thermal) {
                     if !s.idleAssertionHeld { sink.emit(.acquireIdleAssertion) }
                     s.lidWatcherActive = true; s.powerWatcherActive = true; s.batteryArmed = true; s.thermalArmed = true
                     s.startDisable(unownedReason!, sink: &sink)
                 } else {
                     if let fp = fromPause, !silentResume { sink.emit(.notify(.autoResumed(fromPause: fp, acOnly: s.isAcOnly))) }
                     let willManualDim = wantDim && s.lidClosed != true && !s.backlightDimmed
-                    s.startProtection(consent: consent, thermalConsent: thermalConsent, skipDisplayAssertion: willManualDim, now: now, sink: &sink); s.runTimerTick(now: now, sink: &sink)
+                    s.startProtection(consent: consent, thermalConsent: thermalConsent, skipDisplayAssertion: willManualDim, now: now, sink: &sink)
+                    s.enforceAcScopedSafety(sink: &sink)
+                    s.runTimerTick(now: now, sink: &sink)
                     if wantDim && s.isOn && !s.isBusy && s.lidClosed != true && !s.backlightDimmed { s.manualDimActive = true; s.dimFailures = 0; sink.emit(.dimBacklight) }
                     else if willManualDim && !s.isBusy { s.syncDisplayAssertion(sink: &sink) }
-                    if !s.wantsAwake && !s.isBusy && s.isOn { s.startDisable(unownedReason ?? .cli, sink: &sink) }
+                    if !s.wantsAwake && !s.isBusy && s.isOn { s.startDisable(unownedReason ?? (wakeScoped ? .wakeHold : .cli), sink: &sink) }
                 }
+            } else if !rollbackConfirmed {
+                // Enable may have left SleepDisabled=1 and rollback was not confirmed.
+                // Enter ownerless disable recovery with watchdog retained; never adopt as userHeld.
+                s.clearLinger(); s.clearOwnerlessDisableRecovery()
+                _ = s.clearWakeHoldScope(sink: &sink)
+                if let wid = s.scheduleHeldWindowID {
+                    s.suppressedScheduleWindowID = wid
+                    s.scheduleHeldWindowID = nil
+                }
+                s.pendingRestore = nil
+                s.pauseReason = nil
+                s.userHeld = false; s.shouldRestoreOnLaunch = false
+                s.clearTimer(); s.clearOneShot()
+                if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
+                else { s.acScopedCliLeaseCount = 0 }
+                s.isOn = true
+                s.lidWatcherActive = true
+                s.powerWatcherActive = true
+                s.batteryArmed = true
+                s.thermalArmed = true
+                s.ownerlessDisableFailedReason = wakeScoped ? .wakeHold : (unownedReason ?? .user)
+                s.disableRetryAttempt = 1
+                s.disableRetryAt = now + StayLidState.ownerlessDisableBackoff[0]
+                sink.emit(.alert(.disableFailed))
+                sink.emit(.persistState)
             } else if attempt > 0 && attempt < StayLidState.maxRestoreAttempts {
                 s.clearLinger(); s.clearOwnerlessDisableRecovery()
                 _ = s.clearWakeHoldScope(sink: &sink)
@@ -1426,14 +1475,13 @@ enum StayLidCore {
             } else if attempt >= StayLidState.maxRestoreAttempts { s.resetIntent(.autoResumeFailed(fromPause: fromPause), sink: &sink) }
             else {
                 s.clearLinger(); s.clearOwnerlessDisableRecovery()
-                s.wakeHoldActive = false
+                _ = s.clearWakeHoldScope(sink: &sink)
                 if let wid = s.scheduleHeldWindowID {
                     s.suppressedScheduleWindowID = wid
                     s.scheduleHeldWindowID = nil
                 }
                 if !s.isOn {
                     if s.isPaused {
-                        _ = s.clearWakeHoldScope(sink: &sink)
                         if !s.shouldRestoreOnLaunch && !s.autoOffOnLidOpen { s.userHeld = false; s.clearTimer() }
                         if !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(sink: &sink) }
                     } else {
@@ -1538,9 +1586,10 @@ enum StayLidCore {
             let wakeWindowID = scheduleWindowID ?? s.currentScheduleWindowID
             s.lidClosed = lid; s.battery = bat; s.thermal = therm; s.ruleAvailable = rule; s.manualDimActive = false
             s.confirmedAC = s.resolveConfirmedAC(explicit: explicitConfirmedAC, battery: bat)
-            if s.hasAcScopedWakeOwnership && (!s.confirmedAC || (s.batteryThreshold > 0 && s.battery == nil)) {
-                s.revokeWakeHoldAndReleaseIfLast(reason: .wakeHold, sink: &sink)
+            if s.isOn && !s.isBusy && !s.terminating {
+                s.checkSafety(immediateBattery: false, now: now, sink: &sink)
             }
+            s.enforceAcScopedSafety(sink: &sink)
             if !s.canDimNow { s.pendingDimAt = nil }
             if s.backlightDimmed && lid != true { sink.emit(.restoreBacklight(wakeDisplay: true)) }
             if !adoptPausedOneShot { s.observeOneShotLid(lid, sink: &sink) }
