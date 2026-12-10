@@ -35,21 +35,21 @@ staylid run --label "one-shot" --linger 0 -- python3 quick_check.py
 ```
 
 How `staylid run` works:
-1. Acquires a reference-counted awake lease from StayLid before executing your command.
-2. Replaces itself with your command via `execvp`, preserving stdin, stdout, stderr, TTY, signals (`Ctrl-C`), and the command's exact exit code.
-3. Sends an explicit clean `RELEASE` frame when your command exits normally so StayLid enters its **CLI Cooldown (linger)** window (default **60s**, configurable via `--linger <dur>`, `STAYLID_LINGER`, or **Settings → Automation → CLI Cooldown**, max `10m` / `600s`, `--linger 0` to opt out).
-4. If the command or wrapper crashes (`SIGKILL` / abrupt socket EOF without `RELEASE`), StayLid bypasses linger immediately and releases the lease with zero grace.
+1. Acquires a reference-counted awake lease from StayLid before starting your command.
+2. Supervises your command directly, preserving `PATH` resolution, stdin, stdout, stderr, TTY, forwarded signals (`Ctrl-C` / `SIGTERM`), and the command's exact exit code (`128 + sig` on uncaught signal).
+3. Sends an explicit clean `RELEASE` frame only when the direct child exits normally (`terminationReason == .exit`) so StayLid enters its **CLI Cooldown (linger)** window (default **60s**, configurable via `--linger <dur>`, `STAYLID_LINGER`, or **Settings → Automation → CLI Cooldown**, max `10m` / `600s`, `--linger 0` to opt out).
+4. If the command is terminated by an uncaught signal, fails to execute, or the wrapper dies (`SIGKILL` / abrupt socket EOF without `RELEASE`), StayLid bypasses linger immediately and releases the lease with zero grace.
 
 > **Legacy `HOLD` compatibility:** Older v1.2 clients that open a raw `HOLD` socket without `HOLD2`/`RELEASE` framing receive a bounded compatibility grace on socket EOF (`min(60s, defaultLinger)`, or `0s` when CLI Cooldown is Off) without extending the grace floor of other overlapping leases.
 
 ### Attach to an already-running background process
 
 ```bash
-staylid watch "$PID" --label "docker-build" --linger 60s
+staylid watch "$PID" --label "docker-build"
 ```
 
 - Uses `kqueue EVFILT_PROC` (`NOTE_EXIT`) with `proc_pidinfo` start-time identity verification so PID reuse cannot hold the wrong process.
-- Blocks until `<pid>` exits, then sends a clean `RELEASE` frame (entering the configured linger window unless `--linger 0`).
+- Blocks until `<pid>` exits, then closes the lease socket directly. Because an observed arbitrary-PID exit has unknown termination cause, `staylid watch` always releases with zero linger grace.
 
 ### Why leases and linger prevent mid-session sleep
 
@@ -99,6 +99,7 @@ staylid lease list --json
   - Verifies the target PID is alive, non-zombie, same-UID, and binds its `(uid, pid, start_tvsec, start_tvusec)` identity from `proc_pidinfo` to a single generation-tagged `EVFILT_PROC` / `NOTE_EXIT` knote on StayLid's shared `kqueue`.
   - If the owning process crashes (`SIGKILL`), exits, or its PID is reused, StayLid immediately evicts the bound lease with zero linger grace.
 - **Safe replacement at capacity:** Acquiring an existing `--key` validates all parameters (including `--pid`) before mutating the existing slot; invalid replacements leave the live lease untouched.
+- **Same-UID capability-bearing views:** `staylid status --json` and `staylid lease list --json` expose active lease incarnation tokens to same-UID clients (the socket directory and socket enforce `0700`/`0600` permissions and both endpoints verify peer UID). Keep acquire JSON and incarnation tokens out of tool output and logs.
 
 ---
 
@@ -114,11 +115,11 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid on 90m` | Turn on with a timer (`30m`, `2h`, `1h30m`, or plain minutes `90`; `1`–`1440` min) | `0` `OK ...`, `1` error, `2` usage |
 | `staylid on --until-open` | Turn on in one-shot **Until Lid Reopens** mode (alias `--oneshot`) | `0` `OK ...`, `1` error, `2` usage |
 | `staylid dim` | Dim the built-in display now while staying awake (open lid only) | `0` `OK ...`, `1` error |
-| `staylid off --if-idle` | Atomically check inside `CLIServer`'s admission boundary that no CLI lease and no non-CLI owner is active; cancels linger or confirms off, or refuses with `ERR busy_leases` without disrupting running jobs | `0` off/accepted, `3` busy/held, `1` error |
+| `staylid off --if-idle` | Atomically check inside `CLIServer`'s admission boundary that no CLI lease and no non-CLI owner is active; cancels linger or confirms off, or refuses with `OK busy owners=...` (exit `3`) without disrupting running jobs | `0` off/accepted, `3` busy/held, `1` error |
 | `staylid off` | Unconditionally turn off and restore normal sleep, or clear a safety pause (does not auto-launch) | `0` `OK ...`, `1` error |
 | `staylid toggle` | Toggle StayLid on or off | `0` `OK ...`, `1` error |
-| `staylid run [--label NAME] [--linger DUR] -- <cmd> [args...]` | Hold awake lease while `<cmd>` runs | `<cmd>` exit code; `1` lease rejected; `2` usage; `126`/`127` exec error |
-| `staylid watch <pid> [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` exits (`pid > 1`) | `0` process exited, `1` watch/lease error, `2` usage |
+| `staylid run [--label NAME] [--linger DUR] -- <cmd> [args...]` | Hold awake lease while `<cmd>` runs | `<cmd>` exit code (`128 + sig` on signal); `1` lease rejected; `2` usage; `126`/`127` exec error |
+| `staylid watch <pid> [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` exits (`pid > 1`; releases with zero grace since exit cause is unknown) | `0` process exited, `1` watch/lease error, `2` usage |
 | `staylid lease acquire --key K [--label NAME] [--ttl DUR] [--max-ttl DUR] [--pid PID] [--linger DUR] [--json]` | Acquire/replace keyed session lease (`--id` alias for `--key`) | `0` acquired, `1` error, `2` usage |
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
@@ -195,78 +196,15 @@ OK status=paused:thermal battery=92%
 
 ### Critical Token Isolation Rule
 
-> **Never store a mutable lease token at a single shared file path across overlapping turns.**
-> If Turn 1 and Turn 2 overwrite the same token file, Turn 1's `Stop` hook can read Turn 2's token and cancel Turn 2 while it is still running.
->
-> Every recipe below enforces **immutable per-lease token binding**:
-> - If your harness provides a **unique per-turn ID** (e.g. an Orca worker dispatch ID), bind one lease per turn ID (`noclobber` file or in-memory variable).
-> - If your harness only provides a **session ID** without a per-turn ID (e.g. Claude Code / Codex hooks), bind **one immutable lease per `session_id`** on `SessionStart` (created once via `set -C` noclobber), **renew-only** on `PreToolUse`, and **release once** on `SessionEnd` — OR wrap individual long shell commands with `staylid run --linger 60s -- <cmd>`.
+> For each authorized turn, use an immutable turn ID and keep the returned incarnation in that turn's private context. Acquire once at turn start, renew that same key and incarnation before the sliding TTL expires, and release that pair at turn completion. If your hooks expose only a reusable session ID, wrap individual commands with `staylid run --linger 60s -- <cmd>`. Keep acquire JSON and incarnation tokens out of tool output and logs.
 
-### Recipe A: Claude Code (`~/.claude/settings.json`)
+> **Security boundary:** `staylid status --json` and `staylid lease list --json` are capability-bearing views within the same-UID boundary (the socket directory and socket enforce `0700`/`0600` permissions and both endpoints verify peer UID).
 
-One immutable lease per `session_id` (acquired once at `SessionStart`, renewed on `PreToolUse`, released once at `SessionEnd`, with sliding 15m TTL + 4h hard cap + 60s linger). Store helper scripts in `~/.local/bin/` with `chmod 700` and state files in a `0700` directory (`~/.cache/staylid-hooks/`).
+### Recipe A: Agent Harnesses & Hook Lifecycles (Claude Code, Custom Harnesses)
 
-`~/.local/bin/staylid-claude-hook`:
-```bash
-#!/bin/sh
-set -eu
-ACTION="${1:?usage: staylid-claude-hook start|renew|end}"
-STAYLID="$(command -v staylid || echo /Applications/StayLid.app/Contents/MacOS/StayLid)"
-[ -x "$STAYLID" ] || exit 0
+For each authorized turn, use an immutable turn ID and keep the returned incarnation in that turn's private context. Acquire once at turn start, renew that same key and incarnation before the sliding TTL expires, and release that pair at turn completion. If your hooks expose only a reusable session ID, wrap individual commands with `staylid run --linger 60s -- <cmd>`. Keep acquire JSON and incarnation tokens out of tool output and logs.
 
-STATE_DIR="${HOME}/.cache/staylid-hooks"
-mkdir -p -m 700 "$STATE_DIR"
-
-# Read hook JSON from stdin and sanitize session_id to valid lease key characters
-SID="$(python3 -c 'import json,re,sys; d=json.load(sys.stdin); s=re.sub(r"[^A-Za-z0-9._:-]","-",str(d.get("session_id","")))[:48]; print(s)')"
-[ -n "$SID" ] || exit 0
-
-KEY="claude-${SID}"
-TOK_FILE="${STATE_DIR}/${KEY}.tok"
-
-case "$ACTION" in
-  start)
-    # Create token file immutably (noclobber) — never overwrite an existing session token
-    [ ! -e "$TOK_FILE" ] || exit 0
-    OUT="$("$STAYLID" lease acquire --key "$KEY" --label "claude-code" --ttl 15m --max-ttl 4h --linger 60s --json 2>/dev/null)" || exit 0
-    TOK="$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("incarnation",""))')"
-    [ -n "$TOK" ] || exit 0
-    (umask 077 && set -C && printf '%s\n' "$TOK" > "$TOK_FILE") 2>/dev/null || true
-    ;;
-  renew)
-    [ -r "$TOK_FILE" ] || exit 0
-    TOK="$(cat "$TOK_FILE")"
-    [ -n "$TOK" ] || exit 0
-    "$STAYLID" lease renew --key "$KEY" --incarnation "$TOK" --ttl 15m >/dev/null 2>&1 || true
-    ;;
-  end)
-    [ -r "$TOK_FILE" ] || exit 0
-    TOK="$(cat "$TOK_FILE")"
-    rm -f "$TOK_FILE"
-    [ -n "$TOK" ] || exit 0
-    "$STAYLID" lease release --key "$KEY" --incarnation "$TOK" >/dev/null 2>&1 || true
-    ;;
-esac
-```
-
-Add to `~/.claude/settings.json`:
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "~/.local/bin/staylid-claude-hook start" }] }
-    ],
-    "PreToolUse": [
-      { "hooks": [{ "type": "command", "command": "~/.local/bin/staylid-claude-hook renew" }] }
-    ],
-    "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "~/.local/bin/staylid-claude-hook end" }] }
-    ]
-  }
-}
-```
-
-### Recipe B: Codex CLI (Command Wrapping & Session Wrapper)
+### Recipe B: Codex CLI Wrapper
 
 For individual long commands inside Codex, wrap them directly so the 60s default linger bridges between steps automatically:
 
@@ -274,38 +212,25 @@ For individual long commands inside Codex, wrap them directly so the 60s default
 staylid run --label "codex-build" --linger 60s -- cargo test --release
 ```
 
-For an entire interactive or headless Codex CLI session, anchor a keyed lease directly to the Codex process PID (`--pid "$$"` so `SIGKILL` immediately evicts the lease via `kqueue`) and keep the incarnation token strictly in process-local memory:
+For a standalone Codex CLI session wrapper (keeps the lease alive for the full supervised session without manual renewal heartbeats, and releases with zero grace on signal kill or wrapper death):
 
 ```bash
 #!/bin/sh
 set -eu
-STAYLID="$(command -v staylid || echo /Applications/StayLid.app/Contents/MacOS/StayLid)"
-KEY="codex-$$-$(date +%s)"
-OUT="$("$STAYLID" lease acquire --key "$KEY" --label "codex" --ttl 30m --max-ttl 4h --pid "$$" --linger 60s --json)"
-TOK="$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["incarnation"])')"
-trap '"$STAYLID" lease release --key "$KEY" --incarnation "$TOK" >/dev/null 2>&1 || true' EXIT INT TERM
-codex "$@"
+exec staylid run --label "codex" --linger 60s -- codex "$@"
 ```
 
 ### Recipe C: Orca Dispatched Workers & Multi-Agent Runs
 
-Orca workers each have a unique immutable dispatch/task ID (`ORCA_DISPATCH_ID` / `--dispatch-id`). Bind each worker's lease to its own dispatch key and process PID so parallel workers never collide and a crashed worker never leaks awake state:
+For a standalone Orca worker wrapper:
 
 ```bash
 #!/bin/sh
 set -eu
-STAYLID="$(command -v staylid || echo /Applications/StayLid.app/Contents/MacOS/StayLid)"
-DISPATCH_ID="${ORCA_DISPATCH_ID:-worker-$$}"
-KEY="orca-${DISPATCH_ID}"
-OUT="$("$STAYLID" lease acquire --key "$KEY" --label "$KEY" --ttl 15m --max-ttl 4h --pid "$$" --linger 60s --json)"
-TOK="$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["incarnation"])')"
-cleanup() {
-  "$STAYLID" lease release --key "$KEY" --incarnation "$TOK" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT INT TERM
-# Run long commands under the active worker lease (renew periodically for >15m steps)
-"$@"
+exec staylid run --label "orca-worker" --linger 60s -- "$@"
 ```
+
+If an Orca harness drives turns via hooks rather than wrapping the worker process directly: for each authorized turn, use an immutable turn ID and keep the returned incarnation in that turn's private context. Acquire once at turn start, renew that same key and incarnation before the sliding TTL expires, and release that pair at turn completion. If your hooks expose only a reusable session ID, wrap individual commands with `staylid run --linger 60s -- <cmd>`. Keep acquire JSON and incarnation tokens out of tool output and logs.
 
 And in cleanup scripts that only want to turn StayLid off when no sibling worker or user session is still active, always use:
 
@@ -326,7 +251,7 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1` 
 | `ERR battery_unavailable` | Direct CLI | Low-Battery Pause is enabled and there is no usable internal battery reading | Inform the user to set **Low-Battery Pause** to **Off** in **Settings → Power** |
 | `ERR thermal` | Direct CLI | Thermal guard is enabled and thermal pressure is Critical (or recovering from thermal pause at Serious) | Respect the thermal guard; wait for cooldown rather than bypassing |
 | `ERR busy` | Direct CLI | StayLid is mid-transition, showing a modal alert, uninstalling, or shutting down | Wait ~1 second and retry once, or inform the user |
-| `ERR busy_leases` | `off --if-idle` (exit `3`) | At least one active CLI lease or non-CLI owner (manual/schedule) currently holds awake state | Leave StayLid awake; another task or the user is actively using it |
+| `OK busy owners=...` | `off --if-idle` (exit `3`) | At least one active CLI lease or non-CLI owner (manual/schedule) currently holds awake state | Leave StayLid awake; another task or the user is actively using it |
 | `ERR backlight_unavailable` | Direct CLI (`dim`) | No available backlight or lid cannot be confirmed open | Skip dimming; awake protection still works normally |
 | `ERR dim_failed` | Direct CLI (`dim`) | Manual dim did not leave manual dim active with backlight dimmed | Skip dimming and report the failure if dimming was explicitly requested |
 | `ERR max_leases` | Lease acquire / `HOLD` | 32 active and pending concurrent CLI leases are already held | Check `staylid lease list --json` for stale jobs and report to the user |
@@ -335,7 +260,7 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1` 
 | `ERR invalid_key` | `lease` | Key is empty, >64 bytes, or contains characters outside `[A-Za-z0-9._:-]` | Sanitize the key before retrying |
 | `ERR invalid_ttl` / `ERR invalid_max_ttl` / `ERR invalid_linger` | `lease` / `run` / `watch` | Duration outside allowed bounds (`ttl`: 30s–1h, `max-ttl`: ttl–4h, `linger`: 0–10m) | Clamp duration to supported range |
 | `ERR bad_pid` | `lease acquire --pid` | Target PID is dead, zombie, different UID, or start time mismatched | Verify the process is alive and owned by the current user |
-| `ERR not_found` / `ERR token_mismatch` | `lease renew` | Key does not exist or incarnation token does not match the active lease | Re-acquire a fresh lease if work is still running |
+| `ERR not_found` / `ERR incarnation_mismatch` | `lease renew` | Key does not exist or incarnation token does not match the active lease | Re-acquire a fresh lease if work is still running |
 | `ERR expired` | `lease acquire` / `renew` | Lease sliding or hard TTL expired before acknowledgement or renewal | Acquire a new lease if work continues |
 | `ERR transition_retry` / `ERR timeout` | Lease acquire / `HOLD` | Enable handshake timed out while StayLid was mid-transition | Retry once after ~1 second |
 | `ERR superseded` | `lease acquire` | A concurrent `acquire` with the same `--key` superseded this pending handshake | Use the newer incarnation token |

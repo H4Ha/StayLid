@@ -649,6 +649,7 @@ final class SharedPIDWatcher {
     private(set) var evDeleteCount = 0
 
     var onProcessExited: ((ProcessIdentity, Set<LeaseRef>) -> Void)?
+    var keventDeleteOverrideForTesting: ((Int32, pid_t) -> (Int32, Int32))? = nil
     var activeWatchedPIDCount: Int { slotsByPID.count }
 
     init(queue: DispatchQueue) {
@@ -673,12 +674,28 @@ final class SharedPIDWatcher {
         return true
     }
 
-    private func deleteKnote(pid: pid_t) {
-        guard kqFD >= 0 else { return }
+    @discardableResult
+    private func deleteKnote(pid: pid_t) -> Bool {
+        guard kqFD >= 0 else { return false }
         var del = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_DELETE), fflags: 0, data: 0, udata: nil)
         var zero = timespec(tv_sec: 0, tv_nsec: 0)
-        _ = kevent(kqFD, &del, 1, nil, 0, &zero)
-        evDeleteCount += 1
+        var result: Int32
+        var err: Int32 = 0
+        if let hook = keventDeleteOverrideForTesting {
+            let r = hook(kqFD, pid)
+            result = r.0
+            err = r.1
+        } else {
+            repeat {
+                result = kevent(kqFD, &del, 1, nil, 0, &zero)
+            } while result == -1 && errno == EINTR
+            err = errno
+        }
+        if result == 0 || err == ENOENT {
+            evDeleteCount += 1
+            return true
+        }
+        return false
     }
 
     /// Attach a lease reference to a live same-UID process. Returns (liveIdentity, staleRefsToEvictIfReused).
@@ -690,14 +707,15 @@ final class SharedPIDWatcher {
 
         var retiredRefs: Set<LeaseRef> = []
         if var existing = slotsByPID[pid] {
-            if existing.identity == before && existing.knoteInstalled {
+            if existing.identity == before && existing.knoteInstalled && !existing.leaseRefs.isEmpty {
                 guard ProcessIdentity.live(pid) == before else { return nil }
                 existing.leaseRefs.insert(leaseRef)
                 slotsByPID[pid] = existing
                 return (before, [])
             }
-            // PID reused before prior exit event drained: retire stale knote & refs FIRST.
-            if existing.knoteInstalled { deleteKnote(pid: pid) }
+            // PID reused before prior exit event drained, or zero-ref tombstone from failed delete:
+            // retire stale knote & refs FIRST; refuse reuse if kernel delete fails.
+            if existing.knoteInstalled && !deleteKnote(pid: pid) { return nil }
             retiredRefs = existing.leaseRefs
             slotsByPID.removeValue(forKey: pid)
         }
@@ -716,7 +734,9 @@ final class SharedPIDWatcher {
         }
 
         guard let after = ProcessIdentity.live(pid), after == before else {
-            deleteKnote(pid: pid)
+            if !deleteKnote(pid: pid) {
+                slotsByPID[pid] = WatchedSlot(identity: before, regGen: gen, leaseRefs: [], knoteInstalled: true)
+            }
             if !retiredRefs.isEmpty { onProcessExited?(ProcessIdentity(uid: before.uid, pid: pid, birthSec: 0, birthUsec: 0), retiredRefs) }
             return nil
         }
@@ -730,8 +750,12 @@ final class SharedPIDWatcher {
         guard var slot = slotsByPID[identity.pid], slot.identity == identity else { return }
         slot.leaseRefs.remove(leaseRef)
         if slot.leaseRefs.isEmpty {
-            slotsByPID.removeValue(forKey: identity.pid)
-            if slot.knoteInstalled { deleteKnote(pid: identity.pid) }
+            if !slot.knoteInstalled || deleteKnote(pid: identity.pid) {
+                slotsByPID.removeValue(forKey: identity.pid)
+            } else {
+                // Retain zero-ref tombstone with its original generation so a later attach must retire it before EV_ADD.
+                slotsByPID[identity.pid] = slot
+            }
         } else {
             slotsByPID[identity.pid] = slot
         }
@@ -742,7 +766,9 @@ final class SharedPIDWatcher {
     func handleExitEvent(pid: pid_t, regGen: UInt64) {
         guard let slot = slotsByPID[pid], slot.regGen == regGen else { return }
         slotsByPID.removeValue(forKey: pid)
-        onProcessExited?(slot.identity, slot.leaseRefs)
+        if !slot.leaseRefs.isEmpty {
+            onProcessExited?(slot.identity, slot.leaseRefs)
+        }
     }
 
     private func drainEvents() {
@@ -766,14 +792,21 @@ final class SharedPIDWatcher {
     }
 
     func removeAll() {
-        for (pid, slot) in slotsByPID where slot.knoteInstalled {
-            deleteKnote(pid: pid)
+        for (pid, var slot) in slotsByPID {
+            if !slot.knoteInstalled || deleteKnote(pid: pid) {
+                slotsByPID.removeValue(forKey: pid)
+            } else {
+                slot.leaseRefs.removeAll()
+                slotsByPID[pid] = slot
+            }
         }
-        slotsByPID.removeAll()
     }
 
     func closeAll() {
-        removeAll()
+        for (pid, slot) in slotsByPID where slot.knoteInstalled {
+            _ = deleteKnote(pid: pid)
+        }
+        slotsByPID.removeAll()
         let src = kqSource
         kqSource = nil
         kqFD = -1
@@ -786,8 +819,15 @@ final class SharedPIDWatcher {
 final class CLIServer {
     enum DisableCommitPhase: Equatable {
         case idle
+        case idleOffReserved(gen: UInt64)
         case disablingInFlight(gen: UInt64)
         case sleepCommitted(gen: UInt64)
+    }
+
+    enum LeaseReleaseDisposition: Equatable {
+        case none
+        case explicitClean
+        case legacyCompatEOF
     }
 
     enum AutoDisableCommitDecision: Equatable {
@@ -871,6 +911,7 @@ final class CLIServer {
     private var ownershipGeneration: UInt64 = 0
     private var disableCommitPhase: DisableCommitPhase = .idle
     private var appHasNonCLIOwner = false
+    private var appIsExpiringUserTimerOnly = false
     private var appIsLingering = false
     private var appIsAwake = false
     private var appIsPaused = false
@@ -883,8 +924,8 @@ final class CLIServer {
     private var socketName: String { (socketPath as NSString).lastPathComponent }
 
     var onCommand: ((String, @escaping (String) -> Void) -> Void)?
-    /// (labels, leaseGeneration, cleanFinalRelease, lingerSeconds)
-    var onLeasesChanged: (([String], UInt64, Bool, TimeInterval) -> Void)?
+    /// (labels, leaseGeneration, releaseDisposition, remainingLingerSeconds)
+    var onLeasesChanged: (([String], UInt64, LeaseReleaseDisposition, TimeInterval) -> Void)?
 
     var defaultLingerSeconds: TimeInterval {
         get { onQueue { _defaultLingerSeconds } }
@@ -942,8 +983,9 @@ final class CLIServer {
     func evDeleteCountForTesting() -> Int { onQueue { pidWatcher.evDeleteCount } }
     func currentPIDGenerationForTesting(_ pid: pid_t) -> UInt64? { onQueue { pidWatcher.currentGeneration(for: pid) } }
     func injectPIDExitForTesting(pid: pid_t, regGen: UInt64) { onQueue { pidWatcher.handleExitEvent(pid: pid, regGen: regGen) } }
+    func setPIDDeleteOverrideForTesting(_ hook: ((Int32, pid_t) -> (Int32, Int32))?) { onQueue { pidWatcher.keventDeleteOverrideForTesting = hook } }
 
-    func syncAppOwnership(isAwake: Bool, hasNonCLIOwner: Bool, isLingering: Bool, isPaused: Bool, isBusy: Bool) {
+    func syncAppOwnership(isAwake: Bool, hasNonCLIOwner: Bool, isLingering: Bool, isPaused: Bool, isBusy: Bool, isExpiringUserTimerOnly: Bool = false) {
         onQueue {
             let gainedOwner = !appHasNonCLIOwner && hasNonCLIOwner
             appIsAwake = isAwake
@@ -951,6 +993,7 @@ final class CLIServer {
             appIsLingering = isLingering
             appIsPaused = isPaused
             appIsBusy = isBusy
+            appIsExpiringUserTimerOnly = isExpiringUserTimerOnly
             if gainedOwner { ownershipGeneration &+= 1 }
             if !isAwake && !isBusy && !isLingering { cleanGraceUntil = 0 }
         }
@@ -958,12 +1001,32 @@ final class CLIServer {
 
     func clearCleanGrace() { onQueue { cleanGraceUntil = 0 } }
 
+    func reserveIdleOff(expectedGeneration: UInt64) -> Bool {
+        onQueue {
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
+            guard disableCommitPhase == .idle, ownershipGeneration == expectedGeneration,
+                  totalActiveLeaseCountLocked() == 0, !appHasNonCLIOwner else { return false }
+            disableCommitPhase = .idleOffReserved(gen: expectedGeneration)
+            cleanGraceUntil = 0
+            return true
+        }
+    }
+
+    func leaseOwnershipSnapshot() -> (labels: [String], generation: UInt64) {
+        onQueue {
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
+            return (activeLabelsLocked(), leaseGeneration)
+        }
+    }
+
     /// Single atomic operation: validates ownership generation & absence of active/pending leases AND marks disablingInFlight.
     func tryCommitAutomaticDisable(expectedGeneration: UInt64) -> AutoDisableCommitDecision {
         onQueue {
-            _ = expireDueKeyedLeasesLocked(emitIfChanged: false)
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
             let active = totalActiveLeaseCountLocked()
-            if active > 0 || appHasNonCLIOwner || ownershipGeneration != expectedGeneration {
+            if active > 0 || (appHasNonCLIOwner && !appIsExpiringUserTimerOnly)
+                || ownershipGeneration != expectedGeneration {
+                if case .idleOffReserved = disableCommitPhase { disableCommitPhase = .idle }
                 return .skipDueToAdmission(activeCount: active, labels: activeLabelsLocked(), leaseGeneration: leaseGeneration, ownershipGeneration: ownershipGeneration)
             }
             disableCommitPhase = .disablingInFlight(gen: ownershipGeneration)
@@ -975,17 +1038,26 @@ final class CLIServer {
     func completeAutomaticDisable() -> (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64) {
         onQueue {
             if case .disablingInFlight = disableCommitPhase { disableCommitPhase = .idle }
-            _ = expireDueKeyedLeasesLocked(emitIfChanged: false)
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
             return (totalActiveLeaseCountLocked(), activeLabelsLocked(), leaseGeneration, ownershipGeneration)
         }
     }
 
     /// Single atomic operation: validates absence of active/pending leases and unchanged generation before committing pmset sleepnow.
-    func tryCommitAutomaticSleep(expectedGeneration: UInt64) -> Bool {
+    func tryCommitAutomaticSleep(expectedGeneration: UInt64, allowPausedOwners: Bool = false) -> Bool {
         onQueue {
-            _ = expireDueKeyedLeasesLocked(emitIfChanged: false)
-            if totalActiveLeaseCountLocked() > 0 || appHasNonCLIOwner || ownershipGeneration != expectedGeneration {
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
+            if ownershipGeneration != expectedGeneration {
                 return false
+            }
+            if allowPausedOwners {
+                let hasPendingAdmission = socketLeases.values.contains(where: { $0.pendingReply })
+                    || keyedLeases.values.contains(where: { $0.pendingReplyFD != nil })
+                guard appIsPaused && !hasPendingAdmission else { return false }
+            } else {
+                if totalActiveLeaseCountLocked() > 0 || appHasNonCLIOwner {
+                    return false
+                }
             }
             disableCommitPhase = .sleepCommitted(gen: ownershipGeneration)
             return true
@@ -1007,13 +1079,17 @@ final class CLIServer {
 
     func isIdleAtGeneration(_ expectedGeneration: UInt64) -> Bool {
         onQueue {
-            _ = expireDueKeyedLeasesLocked(emitIfChanged: false)
+            _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
             return totalActiveLeaseCountLocked() == 0 && !appHasNonCLIOwner && ownershipGeneration == expectedGeneration
         }
     }
 
     func reapExpiredLeases() {
         onQueue { _ = expireDueKeyedLeasesLocked(emitIfChanged: true) }
+    }
+
+    func snapshotStatusLeases() -> (leases: [LeaseSnapshot], generation: UInt64) {
+        onQueue { (snapshotLeases(), ownershipGeneration) }
     }
 
     func snapshotLeases() -> [LeaseSnapshot] {
@@ -1241,7 +1317,7 @@ final class CLIServer {
             cleanGraceUntil = 0
         }
         if emitIfChanged {
-            emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            emitLeasesChangedLocked(releaseDisposition: .none)
         }
         return true
     }
@@ -1261,7 +1337,7 @@ final class CLIServer {
             // Explicit final-crash policy: PID exit bypasses all grace.
             cleanGraceUntil = 0
         }
-        emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+        emitLeasesChangedLocked(releaseDisposition: .none)
     }
 
     private func formatKeyedAcquireReply(_ rec: KeyedLeaseRecord, now: TimeInterval) -> String {
@@ -1294,7 +1370,7 @@ final class CLIServer {
             let expiredAny = expireDueKeyedLeasesLocked(emitIfChanged: false)
             guard self.leaseGeneration == generation || expiredAny else { return }
             guard !expiredAny || self.leaseGeneration == generation + 1 else {
-                if expiredAny { emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0) }
+                if expiredAny { emitLeasesChangedLocked(releaseDisposition: .none) }
                 return
             }
             let now = nowMonoSec()
@@ -1351,7 +1427,7 @@ final class CLIServer {
                 leaseGeneration &+= 1
                 ownershipGeneration &+= 1
                 if totalActiveLeaseCountLocked() == 0 { cleanGraceUntil = 0 }
-                emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+                emitLeasesChangedLocked(releaseDisposition: .none)
             }
         }
     }
@@ -1372,16 +1448,23 @@ final class CLIServer {
         }
         pidWatcher.removeAll()
         expiryTimer?.cancel(); expiryTimer = nil
-        if notifyCallback { emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0) }
+        if notifyCallback { emitLeasesChangedLocked(releaseDisposition: .none) }
     }
 
-    private func emitLeasesChangedLocked(cleanFinalRelease: Bool, lingerSeconds: TimeInterval) {
+    private func emitLeasesChangedLocked(releaseDisposition: LeaseReleaseDisposition = .none, lingerDeadlineMono: TimeInterval? = nil) {
         let generation = leaseGeneration
         let labels = activeLabelsLocked()
         let callback = onLeasesChanged
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.onQueue({ self.leaseGeneration == generation }) else { return }
-            callback?(labels, generation, cleanFinalRelease, lingerSeconds)
+            let remaining: TimeInterval
+            if releaseDisposition != .none, let dl = lingerDeadlineMono {
+                remaining = max(0, min(StayLidState.maxCliLingerSeconds, dl - self.nowMonoSec()))
+            } else {
+                remaining = 0
+            }
+            let effectiveDisposition: LeaseReleaseDisposition = remaining > 0 ? releaseDisposition : .none
+            callback?(labels, generation, effectiveDisposition, remaining)
         }
     }
 
@@ -1414,7 +1497,7 @@ final class CLIServer {
             self.leaseGeneration &+= 1
             self.ownershipGeneration &+= 1
             if self.totalActiveLeaseCountLocked() == 0 { self.cleanGraceUntil = 0 }
-            self.emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            self.emitLeasesChangedLocked(releaseDisposition: .none)
         }
         queue.asyncAfter(deadline: .now() + Self.handshakeTimeoutSeconds, execute: item)
         return item
@@ -1429,7 +1512,7 @@ final class CLIServer {
             self.leaseGeneration &+= 1
             self.ownershipGeneration &+= 1
             if self.totalActiveLeaseCountLocked() == 0 { self.cleanGraceUntil = 0 }
-            self.emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            self.emitLeasesChangedLocked(releaseDisposition: .none)
         }
         queue.asyncAfter(deadline: .now() + Self.handshakeTimeoutSeconds, execute: item)
         return item
@@ -1445,7 +1528,7 @@ final class CLIServer {
         let now = nowMonoSec()
         if wasPending {
             if remainingCount == 0 { cleanGraceUntil = 0 }
-            emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            emitLeasesChangedLocked(releaseDisposition: .none)
             return
         }
         if !rec.isLegacyHold {
@@ -1455,23 +1538,23 @@ final class CLIServer {
                 if remainingCount == 0 {
                     let eff = min(StayLidState.maxCliLingerSeconds, max(reqLinger, max(0, cleanGraceUntil - now)))
                     cleanGraceUntil = 0
-                    emitLeasesChangedLocked(cleanFinalRelease: eff > 0, lingerSeconds: eff)
+                    emitLeasesChangedLocked(releaseDisposition: eff > 0 ? .explicitClean : .none, lingerDeadlineMono: eff > 0 ? (now + eff) : nil)
                 } else {
-                    emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+                    emitLeasesChangedLocked(releaseDisposition: .none)
                 }
             } else {
-                // Abrupt EOF on HOLD2 (crash): bypass all grace if final lease.
+                // Abrupt EOF on HOLD2 (crash/signal): bypass all grace if final lease.
                 if remainingCount == 0 { cleanGraceUntil = 0 }
-                emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+                emitLeasesChangedLocked(releaseDisposition: .none)
             }
         } else {
             // Legacy v1.2.3 HOLD EOF (unknown termination cause): bounded compatibility grace (<= 60s), never updates cleanGraceUntil.
             if remainingCount == 0 {
                 let compat = min(60.0, effectiveLingerLocked(nil))
                 cleanGraceUntil = 0
-                emitLeasesChangedLocked(cleanFinalRelease: compat > 0, lingerSeconds: compat)
+                emitLeasesChangedLocked(releaseDisposition: compat > 0 ? .legacyCompatEOF : .none, lingerDeadlineMono: compat > 0 ? (now + compat) : nil)
             } else {
-                emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+                emitLeasesChangedLocked(releaseDisposition: .none)
             }
         }
     }
@@ -1520,11 +1603,11 @@ final class CLIServer {
         }
         rsrc.setCancelHandler { close(cfd) }
         socketLeaseSources[cfd] = rsrc; rsrc.resume()
-        emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+        emitLeasesChangedLocked(releaseDisposition: .none)
     }
 
     private func handleLeaseAcquireLocked(_ line: String, fd cfd: Int32) {
-        _ = expireDueKeyedLeasesLocked(emitIfChanged: false)
+        _ = expireDueKeyedLeasesLocked(emitIfChanged: true)
         // Format: LEASE_ACQUIRE key=<k> ttl=<sec> max_ttl=<sec> linger=<sec_or_-1> [pid=<p>] [pbirth=<s.u>] [json=1] -- <label>
         let rest = String(line.dropFirst("LEASE_ACQUIRE".count)).trimmingCharacters(in: .whitespaces)
         let metaPart: String
@@ -1589,7 +1672,7 @@ final class CLIServer {
         guard resolvedMaxTTL >= ttlSec && resolvedMaxTTL <= Self.maxKeyedHardTTLSeconds else {
             _ = CLIProtocol.writeLine(fd: cfd, "ERR invalid_max_ttl"); close(cfd); return
         }
-        if expectedBirth != nil && pidVal == nil {
+        if (pidVal == nil) != (expectedBirth == nil) {
             _ = CLIProtocol.writeLine(fd: cfd, "ERR bad_pid"); close(cfd); return
         }
 
@@ -1656,7 +1739,7 @@ final class CLIServer {
         rescheduleExpiryTimerLocked()
         leaseGeneration &+= 1
         ownershipGeneration &+= 1
-        emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+        emitLeasesChangedLocked(releaseDisposition: .none)
     }
 
     private func handleLeaseRenewLocked(_ line: String, fd cfd: Int32) {
@@ -1697,18 +1780,21 @@ final class CLIServer {
             _ = CLIProtocol.writeLine(fd: cfd, "ERR incarnation_mismatch"); return
         }
         let now = nowMonoSec()
-        guard now < rec.hardExpiresAt else {
-            removeKeyedLeaseLocked(leaseKey, replyIfPending: "ERR hard_expired")
-            leaseGeneration &+= 1; ownershipGeneration &+= 1
+        guard now < rec.slidingExpiresAt && now < rec.hardExpiresAt else {
+            let error = now >= rec.hardExpiresAt ? "ERR hard_expired" : "ERR expired"
+            removeKeyedLeaseLocked(leaseKey, replyIfPending: error)
+            leaseGeneration &+= 1
+            ownershipGeneration &+= 1
             if totalActiveLeaseCountLocked() == 0 { cleanGraceUntil = 0 }
-            emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
-            _ = CLIProtocol.writeLine(fd: cfd, "ERR hard_expired"); return
+            emitLeasesChangedLocked(releaseDisposition: .none)
+            _ = CLIProtocol.writeLine(fd: cfd, error)
+            return
         }
         if let id = rec.processIdentity, ProcessIdentity.live(id.pid) != id {
             removeKeyedLeaseLocked(leaseKey, replyIfPending: "ERR bad_pid")
             leaseGeneration &+= 1; ownershipGeneration &+= 1
             if totalActiveLeaseCountLocked() == 0 { cleanGraceUntil = 0 }
-            emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            emitLeasesChangedLocked(releaseDisposition: .none)
             _ = CLIProtocol.writeLine(fd: cfd, "ERR bad_pid"); return
         }
         let ttl = ttlOverride ?? rec.slidingTTL
@@ -1768,24 +1854,29 @@ final class CLIServer {
         }
         let wasPending = rec.pendingReplyFD != nil
         let reqLinger = effectiveLingerLocked(lingerOverride ?? rec.requestedLingerSeconds)
+        let now = nowMonoSec()
+        let stillEligibleForCleanGrace: Bool = {
+            guard !wasPending, now < rec.slidingExpiresAt, now < rec.hardExpiresAt else { return false }
+            if let id = rec.processIdentity, ProcessIdentity.live(id.pid) != id { return false }
+            return true
+        }()
         removeKeyedLeaseLocked(leaseKey, replyIfPending: "ERR cancelled")
         leaseGeneration &+= 1
         ownershipGeneration &+= 1
-        let now = nowMonoSec()
         let remaining = totalActiveLeaseCountLocked()
 
-        if !wasPending {
+        if stillEligibleForCleanGrace {
             if reqLinger > 0 { cleanGraceUntil = max(cleanGraceUntil, now + reqLinger) }
             if remaining == 0 {
                 let eff = min(StayLidState.maxCliLingerSeconds, max(reqLinger, max(0, cleanGraceUntil - now)))
                 cleanGraceUntil = 0
-                emitLeasesChangedLocked(cleanFinalRelease: eff > 0, lingerSeconds: eff)
+                emitLeasesChangedLocked(releaseDisposition: eff > 0 ? .explicitClean : .none, lingerDeadlineMono: eff > 0 ? (now + eff) : nil)
             } else {
-                emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+                emitLeasesChangedLocked(releaseDisposition: .none)
             }
         } else {
             if remaining == 0 { cleanGraceUntil = 0 }
-            emitLeasesChangedLocked(cleanFinalRelease: false, lingerSeconds: 0)
+            emitLeasesChangedLocked(releaseDisposition: .none)
         }
 
         if wantJSON,
@@ -1798,6 +1889,13 @@ final class CLIServer {
     }
 
     private func handleLine(_ line: String, fd cfd: Int32) {
+        if case .idleOffReserved = disableCommitPhase {
+            if line == "HOLD" || line.hasPrefix("HOLD ") || line.hasPrefix("HOLD2 ") || line.hasPrefix("LEASE_ACQUIRE ") {
+                _ = CLIProtocol.writeLine(fd: cfd, "ERR transition_retry")
+                close(cfd)
+                return
+            }
+        }
         if line == "HOLD" || line.hasPrefix("HOLD ") {
             let rawLabel = line.count > 5 ? String(line.dropFirst(5)) : "task"
             let label = StayLidCore.sanitizeLeaseLabel(rawLabel)
@@ -2283,6 +2381,145 @@ enum CLIClient {
         return StayLidCore.parseDurationSeconds(str, maxSeconds: Int(StayLidState.maxCliLingerSeconds))
     }
 
+    private static var supervisedChildPID: sig_atomic_t = 0
+    private static var supervisedPendingSignal: sig_atomic_t = 0
+    private static let supervisedSignalHandler: @convention(c) (Int32, UnsafeMutablePointer<__siginfo>?, UnsafeMutableRawPointer?) -> Void = { sig, info, _ in
+        if (sig == SIGINT || sig == SIGQUIT), let si = info, si.pointee.si_pid == 0 {
+            return
+        }
+        let pid = CLIClient.supervisedChildPID
+        if pid > 1 {
+            _ = Darwin.kill(pid, sig)
+        } else {
+            CLIClient.supervisedPendingSignal = sig
+        }
+    }
+
+    static func resolveExecutableURL(_ command: String, pathEnv: String? = ProcessInfo.processInfo.environment["PATH"]) -> (url: URL?, errno: Int32) {
+        guard !command.isEmpty else { return (nil, ENOENT) }
+        var st = stat()
+        if command.contains("/") {
+            guard stat(command, &st) == 0 else { return (nil, errno) }
+            if (st.st_mode & S_IFMT) == S_IFDIR { return (nil, EISDIR) }
+            guard access(command, X_OK) == 0 else { return (nil, errno) }
+            return (URL(fileURLWithPath: command), 0)
+        }
+        let searchPath = pathEnv ?? "/usr/bin:/bin"
+        var firstPermissionError: Int32 = 0
+        for rawDir in searchPath.split(separator: ":", omittingEmptySubsequences: false) {
+            let dir = rawDir.isEmpty ? "." : String(rawDir)
+            let candidate = dir.hasSuffix("/") ? "\(dir)\(command)" : "\(dir)/\(command)"
+            if stat(candidate, &st) != 0 {
+                if errno == EACCES && firstPermissionError == 0 { firstPermissionError = EACCES }
+                continue
+            }
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                if firstPermissionError == 0 { firstPermissionError = EACCES }
+                continue
+            }
+            if access(candidate, X_OK) == 0 {
+                return (URL(fileURLWithPath: candidate), 0)
+            }
+            if firstPermissionError == 0 { firstPermissionError = errno }
+        }
+        return (nil, firstPermissionError != 0 ? firstPermissionError : ENOENT)
+    }
+
+    static func runSupervisedCommand(
+        cmdArgs: [String],
+        label: String,
+        lingerSec: Int,
+        socketPath: String = CLIProtocol.defaultSocketPath,
+        launchIfNeeded: Bool = true,
+        onChildStarted: ((pid_t) -> Void)? = nil
+    ) -> Int32 {
+        guard let cmdName = cmdArgs.first else { return 2 }
+        guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else {
+            fputs("Could not connect to StayLid.\n", stderr)
+            return 1
+        }
+        guard CLIProtocol.writeLine(fd: fd, "HOLD2 \(lingerSec) \(StayLidCore.sanitizeLeaseLabel(label))"),
+              CLIProtocol.readLine(fd: fd, timeoutMs: 8000)?.hasPrefix("OK LEASE ") == true else {
+            close(fd)
+            fputs("StayLid did not grant an awake lease.\n", stderr)
+            return 1
+        }
+
+        let resolved = resolveExecutableURL(cmdName)
+        guard let exeURL = resolved.url else {
+            fputs("Could not execute \(cmdName): \(String(cString: strerror(resolved.errno)))\n", stderr)
+            close(fd)
+            return resolved.errno == ENOENT ? 127 : 126
+        }
+
+        let command = Process()
+        command.executableURL = exeURL
+        command.arguments = Array(cmdArgs.dropFirst())
+
+        let forwardedSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+        var savedActions: [(Int32, sigaction)] = []
+        savedActions.reserveCapacity(forwardedSignals.count)
+        supervisedChildPID = 0
+        supervisedPendingSignal = 0
+        for sig in forwardedSignals {
+            var oldAct = sigaction()
+            var newAct = sigaction()
+            newAct.__sigaction_u.__sa_sigaction = supervisedSignalHandler
+            sigemptyset(&newAct.sa_mask)
+            newAct.sa_flags = SA_SIGINFO | SA_RESTART
+            if sigaction(sig, &newAct, &oldAct) == 0 {
+                savedActions.append((sig, oldAct))
+            }
+        }
+        defer {
+            supervisedChildPID = 0
+            supervisedPendingSignal = 0
+            for (sig, var oldAct) in savedActions {
+                _ = sigaction(sig, &oldAct, nil)
+            }
+        }
+
+        do {
+            try command.run()
+        } catch {
+            let nsErr = error as NSError
+            let posixErr: Int32
+            if nsErr.domain == NSPOSIXErrorDomain {
+                posixErr = Int32(nsErr.code)
+            } else if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileNoSuchFileError {
+                posixErr = ENOENT
+            } else {
+                posixErr = EACCES
+            }
+            fputs("Could not execute \(cmdName): \(error.localizedDescription)\n", stderr)
+            close(fd)
+            return posixErr == ENOENT ? 127 : 126
+        }
+
+        let childPID = command.processIdentifier
+        supervisedChildPID = childPID
+        let pending = supervisedPendingSignal
+        if pending != 0 {
+            supervisedPendingSignal = 0
+            _ = Darwin.kill(childPID, pending)
+        }
+        onChildStarted?(childPID)
+
+        command.waitUntilExit()
+        supervisedChildPID = 0
+        supervisedPendingSignal = 0
+
+        if command.terminationReason == .exit {
+            _ = CLIProtocol.writeLine(fd: fd, "RELEASE")
+            _ = CLIProtocol.readLine(fd: fd, timeoutMs: 1000)
+            close(fd)
+            return command.terminationStatus
+        }
+        close(fd)
+        let sig = command.terminationStatus
+        return sig > 0 ? (128 + sig) : 1
+    }
+
     private static func usage() -> String {
         """
         StayLid CLI — Keep your MacBook running safely with the lid closed
@@ -2294,7 +2531,7 @@ enum CLIClient {
           staylid toggle                                           Toggle StayLid on/off
           staylid dim                                              Dim built-in display now while staying awake
           staylid run [--label NAME] [--linger DUR|0] -- <cmd>     Hold awake while <cmd> runs, then release
-          staylid watch <pid> [--label NAME] [--linger DUR|0]      Hold awake until <pid> exits, then release
+          staylid watch <pid> [--label NAME] [--linger DUR|0]      Hold awake until <pid> exits (0s grace; unknown exit cause)
           staylid lease acquire [--key|--id ID] [--label NAME]     Acquire incarnation-scoped dual-expiry lease
                                 [--ttl DUR] [--max-ttl DUR]
                                 [--pid PID] [--linger DUR|0]
@@ -2566,10 +2803,6 @@ enum CLIClient {
             }
             close(STDOUT_FILENO)
             let ended = watcher.wait()
-            if ended {
-                _ = CLIProtocol.writeLine(fd: fd, "RELEASE")
-                _ = CLIProtocol.readLine(fd: fd, timeoutMs: 1000)
-            }
             close(fd)
             exit(ended ? 0 : 1)
         case "watch":
@@ -2594,11 +2827,8 @@ enum CLIClient {
                   let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
                 close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
             }
+            // Arbitrary PID exit has unknown termination cause; close socket directly for zero-grace release.
             let ended = watcher.wait()
-            if ended {
-                _ = CLIProtocol.writeLine(fd: fd, "RELEASE")
-                _ = CLIProtocol.readLine(fd: fd, timeoutMs: 1000)
-            }
             close(fd)
             exit(ended ? 0 : 1)
         case "run":
@@ -2615,35 +2845,7 @@ enum CLIClient {
             }
             let cmdArgs = Array(args[idx...])
             let label = customLabel ?? URL(fileURLWithPath: cmdArgs[0]).lastPathComponent
-            let ready = Pipe()
-            let helper = Process()
-            guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() ?? Bundle.main.executableURL else { exit(1) }
-            helper.executableURL = executable
-            helper.arguments = ["--lease-parent", String(getpid()), String(lingerSec), label]
-            helper.standardInput = FileHandle.nullDevice
-            helper.standardOutput = ready
-            do { try helper.run() }
-            catch { fputs("Could not start StayLid lease helper.\n", stderr); exit(1) }
-
-            try? ready.fileHandleForWriting.close()
-            let acknowledgement = CLIProtocol.readLine(fd: ready.fileHandleForReading.fileDescriptor, timeoutMs: 12000)
-            try? ready.fileHandleForReading.close()
-            guard acknowledgement == "OK" else {
-                if helper.isRunning { helper.terminate() }
-                helper.waitUntilExit()
-                fputs("StayLid did not grant an awake lease.\n", stderr)
-                exit(1)
-            }
-
-            var argv = cmdArgs.map { strdup($0) }
-            guard argv.allSatisfy({ $0 != nil }) else { exit(1) }
-            argv.append(nil)
-            let error = argv.withUnsafeMutableBufferPointer { buffer -> Int32 in
-                execvp(buffer[0]!, buffer.baseAddress!)
-                return errno
-            }
-            fputs("Could not execute \(cmdArgs[0]): \(String(cString: strerror(error)))\n", stderr)
-            exit(error == ENOENT ? 127 : 126)
+            exit(runSupervisedCommand(cmdArgs: cmdArgs, label: label, lingerSec: lingerSec))
         default:
             fputs("Unknown subcommand: \(sub)\n\n\(usage())\n", stderr); exit(2)
         }
@@ -2822,7 +3024,8 @@ enum StatusJSONBuilder {
         admissionGeneration: UInt64,
         confirmedAC: Bool,
         version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0",
-        now: TimeInterval = Date().timeIntervalSince1970
+        now: TimeInterval = Date().timeIntervalSince1970,
+        lingerNow: TimeInterval? = nil
     ) -> String {
         let statusStr = state.isOn ? "active" : (state.pausedForLowBattery ? "paused:battery" : (state.pausedForThermal ? "paused:thermal" : "off"))
         let displayPhaseStr: String = {
@@ -2835,7 +3038,8 @@ enum StatusJSONBuilder {
             case .pausedThermal: return "paused_thermal"
             }
         }()
-        let lingerRem = state.cliLingerDeadline.map { max(0, Int(($0 - now).rounded(.up))) } ?? 0
+        let lingerClock = lingerNow ?? now
+        let lingerRem = state.cliLingerDeadline.map { max(0, Int(($0 - lingerClock).rounded(.up))) } ?? 0
         let timerRem: Any = state.deadline.map { max(0, Int(($0 - now).rounded(.up))) } ?? NSNull()
         let disableRecovery: Any = {
             guard let reason = state.ownerlessDisableFailedReason else { return NSNull() }
@@ -2887,17 +3091,19 @@ enum StatusJSONBuilder {
             case .critical: return "critical"
             }
         }()
+        let cliLeaseCount = leases.count
+        let wantsAwake = state.userHeld || state.scheduleHeldWindowID != nil || cliLeaseCount > 0 || state.isCliLingering
         let root: [String: Any] = [
             "schema_version": 1,
             "version": version,
             "status": statusStr,
             "display_phase": displayPhaseStr,
-            "wants_awake": state.wantsAwake,
+            "wants_awake": wantsAwake,
             "admission_generation": admissionGeneration,
             "owners": [
                 "user_held": state.userHeld,
                 "schedule_active": state.scheduleHeldWindowID != nil,
-                "cli_leases": state.cliLeaseCount,
+                "cli_leases": cliLeaseCount,
                 "cli_lingering": state.isCliLingering,
                 "wake_hold": false
             ],
@@ -3002,11 +3208,12 @@ final class AppStore: NSObject, ObservableObject {
         evaluateScheduleNow()
         cliServer.defaultLingerSeconds = TimeInterval(cliDefaultLingerSeconds)
         if Self.cliServerEnabled {
-            cliServer.onLeasesChanged = { [weak self] labels, generation, cleanFinalRelease, lingerSeconds in
+            cliServer.onLeasesChanged = { [weak self] labels, generation, releaseDisposition, lingerSeconds in
                 guard let s = self else { return }
                 s.cliLeaseLabels = labels
                 s.appliedCliLeaseGeneration = generation
-                s.dispatch(.cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: cleanFinalRelease, lingerSeconds: lingerSeconds))
+                let grantLinger = (releaseDisposition == .explicitClean || releaseDisposition == .legacyCompatEOF) && lingerSeconds > 0
+                s.dispatch(.cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: grantLinger, lingerSeconds: grantLinger ? lingerSeconds : 0))
             }
             cliServer.onCommand = { [weak self] line, reply in
                 guard let s = self else { reply("ERR gone"); return }
@@ -3103,17 +3310,34 @@ final class AppStore: NSObject, ObservableObject {
             default: break
             }
         }
-        let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970)
+        let priorOp = state.op
+        let monoNow = MonotonicClock.continuousNowSeconds()
+        let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970, lingerNow: monoNow)
         if !next.canDimNow { next.pendingDimAt = nil }
         if next != state { state = next }
+        let isExpiringUserTimerOnly: Bool
+        if case .disabling(.timer, _)? = state.op {
+            isExpiringUserTimerOnly = state.userHeld && state.scheduleHeldWindowID == nil
+        } else {
+            isExpiringUserTimerOnly = false
+        }
+        let allowPausedOwnersSleep: Bool = {
+            guard case .disableCompleted = event, state.isPaused else { return false }
+            if case .disabling(let reason, _)? = priorOp {
+                return reason == .battery || reason == .thermal
+            }
+            return false
+        }()
         cliServer.syncAppOwnership(
             isAwake: state.isOn && !state.isBusy,
             hasNonCLIOwner: state.userHeld || state.scheduleHeldWindowID != nil,
             isLingering: state.isCliLingering,
             isPaused: state.isPaused,
-            isBusy: state.isBusy
+            isBusy: state.isBusy,
+            isExpiringUserTimerOnly: isExpiringUserTimerOnly
         )
-        reconcileTimersAndWatchers(); fx.forEach(execute)
+        reconcileTimersAndWatchers()
+        for effect in fx { execute(effect, allowPausedOwnersSleep: allowPausedOwnersSleep) }
         if !state.isBusy && state.isOn { cliServer.resolvePendingLeases(awake: true, generation: appliedCliLeaseGeneration) }
         else if !state.isBusy && state.isPaused { cliServer.resolvePendingLeases(awake: false, generation: appliedCliLeaseGeneration) }
         applyNotificationOff()
@@ -3127,7 +3351,7 @@ final class AppStore: NSObject, ObservableObject {
         let rule = Privileged.anyRuleAvailable
         dispatch(.batteryChanged(Power.battery(), ruleAvailable: rule))
         if let dl = state.deadline, Date().timeIntervalSince1970 >= dl { dispatch(.timerTick) }
-        if let ldl = state.cliLingerDeadline, Date().timeIntervalSince1970 >= ldl { dispatch(.cliLingerTick) }
+        if let ldl = state.cliLingerDeadline, MonotonicClock.continuousNowSeconds() >= ldl { dispatch(.cliLingerTick) }
         if let fast = Power.sleepDisabledFast { dispatch(.systemSync(sleepDisabled: fast, ruleAvailable: rule), sampleHardware: false) }
         else if !sleepSyncInFlight {
             sleepSyncInFlight = true; let v = sleepSyncVer
@@ -3210,17 +3434,22 @@ final class AppStore: NSObject, ObservableObject {
             uiTimer?.invalidate(); uiTimer = nil
             if running {
                 let nowTs = Date().timeIntervalSince1970
-                let activeTimer: (dl: TimeInterval, isLinger: Bool)? = {
-                    if let dl = state.deadline { return (dl, false) }
-                    if let ldl = state.cliLingerDeadline { return (ldl, true) }
+                let monoNow = MonotonicClock.continuousNowSeconds()
+                let activeTimer: (rem: TimeInterval, isLinger: Bool)? = {
+                    if let dl = state.deadline { return (dl - nowTs, false) }
+                    if let ldl = state.cliLingerDeadline { return (ldl - monoNow, true) }
                     return nil
                 }()
                 if let target = activeTimer {
-                    let rem = target.dl - nowTs
+                    let rem = target.rem
                     if !(rem <= 0 && state.isBusy) {
                         let delay = StayLidCore.nextTimerWakeDelay(remaining: rem, retryRemaining: target.isLinger ? nil : state.timerRetryAt.map { $0 - nowTs }, panelVisible: false, showBadgeInMenuBar: showBadgeInMenuBar)
                         let t = DispatchSource.makeTimerSource(queue: .main)
-                        t.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(delay > 60 ? 500 : 100))
+                        if target.isLinger {
+                            t.schedule(deadline: .now() + delay, leeway: .milliseconds(delay > 60 ? 500 : 100))
+                        } else {
+                            t.schedule(wallDeadline: .now() + delay, leeway: .milliseconds(delay > 60 ? 500 : 100))
+                        }
                         t.setEventHandler { [weak self] in
                             guard let s = self else { return }
                             s.now = Date()
@@ -3233,7 +3462,7 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
     }
-    private func execute(_ fx: StayLidEffect) {
+    private func execute(_ fx: StayLidEffect, allowPausedOwnersSleep: Bool = false) {
         switch fx {
         case .persistState: persistState()
         case .setSleepDisabled(let on):
@@ -3259,14 +3488,14 @@ final class AppStore: NSObject, ObservableObject {
                             self.dispatch(.disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
                         }
                         return
-                    case .skipDueToAdmission(let activeCount, let labels, let leaseGen, _):
+                    case .skipDueToAdmission:
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self else { return }
-                            if activeCount > 0 {
-                                self.cliLeaseLabels = labels
-                                if leaseGen > self.appliedCliLeaseGeneration { self.appliedCliLeaseGeneration = leaseGen }
-                            }
-                            self.dispatch(.disableSkippedDueToAdmission(activeCliLeaseCount: activeCount, ruleAvailable: Privileged.anyRuleAvailable))
+                            let latest = self.cliServer.leaseOwnershipSnapshot()
+                            self.cliLeaseLabels = latest.labels
+                            self.appliedCliLeaseGeneration = latest.generation
+                            self.dispatch(.disableSkippedDueToAdmission(
+                                activeCliLeaseCount: latest.labels.count, ruleAvailable: Privileged.anyRuleAvailable))
                         }
                         return
                     }
@@ -3294,7 +3523,7 @@ final class AppStore: NSObject, ObservableObject {
             workQueue.async { [weak self] in
                 guard let self = self else { return }
                 guard Power.lidClosed == true, Power.clamshellCausesSleep else { return }
-                guard self.cliServer.tryCommitAutomaticSleep(expectedGeneration: expectedSleepGen) else { return }
+                guard self.cliServer.tryCommitAutomaticSleep(expectedGeneration: expectedSleepGen, allowPausedOwners: allowPausedOwnersSleep) else { return }
                 defer { self.cliServer.clearCommitPhase() }
                 run("/usr/bin/pmset", ["sleepnow"])
             }
@@ -3470,22 +3699,24 @@ final class AppStore: NSObject, ObservableObject {
         switch cmd {
         case "STATUS":
             if parts.count == 2 && parts[1].uppercased() == "JSON" {
-                let leases = cliServer.snapshotLeases()
+                let snap = cliServer.snapshotStatusLeases()
                 let json = StatusJSONBuilder.encode(
                     state: state,
-                    leases: leases,
-                    admissionGeneration: cliServer.currentOwnershipGeneration(),
+                    leases: snap.leases,
+                    admissionGeneration: snap.generation,
                     confirmedAC: Power.isConfirmedOnAC,
-                    now: Date().timeIntervalSince1970
+                    now: Date().timeIntervalSince1970,
+                    lingerNow: MonotonicClock.continuousNowSeconds()
                 )
                 reply(json)
                 return
             }
             guard parts.count == 1 else { reply("ERR usage"); return }
             let nowTs = Date().timeIntervalSince1970
+            let monoNow = MonotonicClock.continuousNowSeconds()
             let phase = state.isOn ? "active" : (state.pausedForLowBattery ? "paused:battery" : (state.pausedForThermal ? "paused:thermal" : "off"))
             let rem = state.deadline.map { max(0, Int(($0 - nowTs).rounded(.up))) } ?? 0
-            let lingerRem = state.cliLingerDeadline.map { max(0, Int(($0 - nowTs).rounded(.up))) } ?? 0
+            let lingerRem = state.cliLingerDeadline.map { max(0, Int(($0 - monoNow).rounded(.up))) } ?? 0
             let bat = state.battery.map { "\($0.percent)%" } ?? "none"
             let extra = (rem > 0 ? " timer=\(StayLidCore.formatCompactBadge(TimeInterval(rem)))" : "")
                 + (lingerRem > 0 ? " linger=\(StayLidCore.formatCompactBadge(TimeInterval(lingerRem)))" : "")
@@ -3537,13 +3768,14 @@ final class AppStore: NSObject, ObservableObject {
                 reply("OK busy owners=\(activeOwners.joined(separator: ","))")
                 return
             }
-            if state.isCliLingering {
-                cliServer.clearCleanGrace()
+            if state.isCliLingering || (state.isOn && state.isRecoveringOwnerlessDisable) {
+                guard let expectedGen, cliServer.reserveIdleOff(expectedGeneration: expectedGen) else {
+                    reply("OK busy owners=active")
+                    return
+                }
                 dispatch(.cancelCliLinger)
-                reply("OK accepted")
-            } else if state.isOn && state.isRecoveringOwnerlessDisable {
-                dispatch(.requestDisable)
-                reply("OK accepted")
+                if !state.isBusy { cliServer.clearCommitPhase() }
+                reply(state.isBusy ? "OK accepted" : "ERR busy")
             } else if !state.isOn && !state.isPaused {
                 reply("OK off")
             } else {
@@ -3721,7 +3953,7 @@ final class AppStore: NSObject, ObservableObject {
                 return r > 0 ? " " + StayLidCore.formatCompactBadge(r) : ""
             }
             if let ldl = state.cliLingerDeadline {
-                let r = ldl - now.timeIntervalSince1970
+                let r = ldl - MonotonicClock.continuousNowSeconds()
                 return r > 0 ? " " + StayLidCore.formatCompactBadge(r) : ""
             }
             return ""
@@ -4514,8 +4746,8 @@ struct HomePage: View {
                 }.padding(.horizontal, 12).frame(height: 44).accessibilityElement(children: .combine)
             } else if s.isOn, let lingerDl = s.cliLingerDeadline {
                 tileDivider
-                Ticking(clock: clock) { now in
-                    let rem = max(0, Int((lingerDl - now.timeIntervalSince1970).rounded(.up)))
+                Ticking(clock: clock) { _ in
+                    let rem = max(0, Int((lingerDl - MonotonicClock.continuousNowSeconds()).rounded(.up)))
                     HStack(spacing: 10) {
                         rowGlyph("timer", fill: Pal.awake.fill.opacity(0.14), ink: Pal.awake.ink)
                         Text(L("CLI cooldown: finishing in \(rem)s…", "命令行缓冲中：\(rem) 秒后关闭…"))

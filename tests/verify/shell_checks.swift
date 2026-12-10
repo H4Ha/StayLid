@@ -680,16 +680,16 @@ enum ShellChecks {
             sCheck("HeroModel reports display idle sleep prevention iff displayAssertionHeld is actually held (EN & ZH)", heroOK)
         }
 
-        // 19. Serialized sleep commitment, pre-disable/in-flight/pre-sleep admission races & OFF IF_IDLE boundary
+        // 19. Serialized sleep commitment, pre-disable/in-flight/pre-sleep admission races, timer expiry gate, idle-off reservation & safety-pause sleep
         do {
             let dir = NSTemporaryDirectory() + "sl19-\(getpid())-\(UUID().uuidString.prefix(6))"
             let sock = dir + "/cli.sock"
             defer { try? FileManager.default.removeItem(atPath: dir) }
             let srv = CLIServer(socketPath: sock)
             let lock = NSLock()
-            var labels: [String] = [], gen: UInt64 = 0, lastClean = false, lastLinger: TimeInterval = 0
-            srv.onLeasesChanged = { l, g, c, lin in
-                lock.lock(); labels = l; gen = g; lastClean = c; lastLinger = lin; lock.unlock()
+            var labels: [String] = [], gen: UInt64 = 0, lastDisp: CLIServer.LeaseReleaseDisposition = .none, lastLinger: TimeInterval = 0
+            srv.onLeasesChanged = { l, g, d, lin in
+                lock.lock(); labels = l; gen = g; lastDisp = d; lastLinger = lin; lock.unlock()
             }
             srv.onCommand = { line, reply in
                 if line.hasPrefix("OFF IF_IDLE ") { reply("OK off") } else { reply("ERR unknown") }
@@ -729,10 +729,12 @@ enum ShellChecks {
                     let decision = srv.tryCommitAutomaticDisable(expectedGeneration: expectedGen)
                     var skippedOK = false
                     if case .skipDueToAdmission(let cnt, let lbls, let lGen, _) = decision {
-                        let fxSkip = StayLidCore.reduce(&core, event: .disableSkippedDueToAdmission(activeCliLeaseCount: cnt, ruleAvailable: true), now: 101)
-                        srv.resolvePendingLeases(awake: true, generation: lGen)
+                        let latest = srv.leaseOwnershipSnapshot()
+                        let fxSkip = StayLidCore.reduce(&core, event: .disableSkippedDueToAdmission(activeCliLeaseCount: latest.labels.count, ruleAvailable: true), now: 101)
+                        srv.resolvePendingLeases(awake: true, generation: latest.generation)
                         let rep2 = CLIProtocol.readLine(fd: fd2, timeoutMs: 2000)
-                        skippedOK = cnt == 1 && lbls == ["task2"] && core.isOn && !core.isBusy && core.cliLeaseCount == 1
+                        skippedOK = cnt == 1 && lbls == ["task2"] && latest.generation == lGen
+                            && core.isOn && !core.isBusy && core.cliLeaseCount == 1
                             && !fxSkip.contains(.sleepNow) && !fxSkip.contains(.setSleepDisabled(false))
                             && srv.currentDisableCommitPhase() == .idle && rep2 == "OK LEASE task2"
                     }
@@ -813,25 +815,165 @@ enum ShellChecks {
                 srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: false, isLingering: false, isPaused: false, isBusy: false)
                 offIfIdleOK = rIdle == "OK off" && (rBusyCli?.hasPrefix("OK busy ") == true) && (rBusyOwner?.hasPrefix("OK busy ") == true)
             }
-            _ = (lastClean, lastLinger)
+
+            // 19e. Expiring user timer alone commits; pending CLI lease or added schedule owner vetoes it
+            var timerGateOK = false
+            if started {
+                var tCore = StayLidState(); tCore.isOn = true; tCore.userHeld = true; tCore.deadline = 100; tCore.battery = BatteryReading(onBattery: false, percent: 100)
+                let tFx = StayLidCore.reduce(&tCore, event: .timerTick, now: 100)
+                let expiringOnly: Bool = { if case .disabling(.timer, _)? = tCore.op { return tCore.userHeld && tCore.scheduleHeldWindowID == nil }; return false }()
+                srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: true, isExpiringUserTimerOnly: expiringOnly)
+                let tGen1 = srv.currentOwnershipGeneration()
+                let tCommit1 = { if case .commit = srv.tryCommitAutomaticDisable(expectedGeneration: tGen1) { return true }; return false }()
+                _ = srv.completeAutomaticDisable()
+
+                // Repeat with a pending CLI lease -> MUST skip!
+                var tSkipCli = false
+                if let fdT = CLIClient.connect(socketPath: sock) {
+                    let tGen2 = srv.currentOwnershipGeneration()
+                    _ = CLIProtocol.writeLine(fd: fdT, "HOLD2 0 timer-race")
+                    _ = waitUntil { srv.currentOwnershipGeneration() > tGen2 }
+                    if case .skipDueToAdmission(let c, _, _, _) = srv.tryCommitAutomaticDisable(expectedGeneration: tGen2) { tSkipCli = (c == 1) }
+                    close(fdT)
+                    _ = waitUntil { srv.checkIdleBoundary().activeCount == 0 }
+                }
+
+                // Repeat with added schedule owner (isExpiringUserTimerOnly == false) -> MUST skip!
+                srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: true, isExpiringUserTimerOnly: false)
+                let tGen3 = srv.currentOwnershipGeneration()
+                let tSkipSched = { if case .skipDueToAdmission = srv.tryCommitAutomaticDisable(expectedGeneration: tGen3) { return true }; return false }()
+                srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: false, isLingering: false, isPaused: false, isBusy: false)
+                timerGateOK = tFx.contains(.setSleepDisabled(false)) && expiringOnly && tCommit1 && tSkipCli && tSkipSched
+            }
+
+            // 19f. Real linger & recovery OFF IF_IDLE reservation: admission before reserve fails reserve;
+            // admission while reserved gets ERR transition_retry; admission after commit waits and succeeds; skip clears reserve
+            var reserve19fOK = false
+            if started {
+                // 1) Admission just before reservation -> reserveIdleOff fails!
+                let gPre = srv.currentOwnershipGeneration()
+                var preBlocked = false
+                if let fdPre = CLIClient.connect(socketPath: sock) {
+                    _ = CLIProtocol.writeLine(fd: fdPre, "HOLD2 0 pre-reserve")
+                    _ = waitUntil { srv.currentOwnershipGeneration() > gPre }
+                    preBlocked = !srv.reserveIdleOff(expectedGeneration: gPre) && srv.currentDisableCommitPhase() == .idle
+                    close(fdPre)
+                    _ = waitUntil { srv.checkIdleBoundary().activeCount == 0 }
+                }
+                // 2) Linger path: reserveIdleOff succeeds -> concurrent admission gets ERR transition_retry -> commit transitions to disablingInFlight -> post-commit admission waits & succeeds!
+                var lingerCore = StayLidState(); lingerCore.isOn = true; lingerCore.lidClosed = true; lingerCore.battery = BatteryReading(onBattery: false, percent: 100); lingerCore.cliLeaseCount = 1
+                _ = StayLidCore.reduce(&lingerCore, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 300, lingerNow: 300)
+                let gRes = srv.currentOwnershipGeneration()
+                let reserved = srv.reserveIdleOff(expectedGeneration: gRes)
+                let isReservedPhase = srv.currentDisableCommitPhase() == .idleOffReserved(gen: gRes)
+                let retryDuringReserve = CLIClient.sendOneShot("LEASE_ACQUIRE key=during-res ttl=60 max_ttl=300 linger=0 -- res", socketPath: sock, launchIfNeeded: false) == "ERR transition_retry"
+                let cancelFx = StayLidCore.reduce(&lingerCore, event: .cancelCliLinger, now: 301, lingerNow: 301)
+                let committedFromRes = { if case .commit = srv.tryCommitAutomaticDisable(expectedGeneration: gRes) { return true }; return false }()
+                var postCommitOK = false
+                if committedFromRes, let fdPost = CLIClient.connect(socketPath: sock) {
+                    _ = CLIProtocol.writeLine(fd: fdPost, "HOLD2 0 post-commit")
+                    _ = waitUntil { srv.currentOwnershipGeneration() > gRes }
+                    let post = srv.completeAutomaticDisable()
+                    _ = StayLidCore.reduce(&lingerCore, event: .cliLeaseChanged(count: post.activeCount, ruleAvailable: true), now: 302, lingerNow: 302)
+                    let disFx = StayLidCore.reduce(&lingerCore, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 303, lingerNow: 303)
+                    _ = StayLidCore.reduce(&lingerCore, event: .enableCompleted(ok: true), now: 304, lingerNow: 304)
+                    srv.resolvePendingLeases(awake: true, generation: post.leaseGeneration)
+                    let repPost = CLIProtocol.readLine(fd: fdPost, timeoutMs: 2000)
+                    close(fdPost)
+                    _ = waitUntil { srv.checkIdleBoundary().activeCount == 0 }
+                    postCommitOK = post.activeCount == 1 && disFx.contains(.setSleepDisabled(true)) && repPost == "OK LEASE post-commit"
+                }
+                // 3) Ownerless recovery path + skipped tryCommitAutomaticDisable clears still-reserved phase
+                var recCore = StayLidState(); recCore.isOn = true; recCore.lidClosed = true; recCore.battery = BatteryReading(onBattery: false, percent: 100); recCore.cliLeaseCount = 1
+                _ = StayLidCore.reduce(&recCore, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 400)
+                _ = StayLidCore.reduce(&recCore, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 401)
+                let gRec = srv.currentOwnershipGeneration()
+                let recReserved = srv.reserveIdleOff(expectedGeneration: gRec)
+                let recCancelFx = StayLidCore.reduce(&recCore, event: .cancelCliLinger, now: 402)
+                // Force a generation mismatch skip on tryCommitAutomaticDisable -> must clear .idleOffReserved back to .idle
+                let skippedClearsRes = { if case .skipDueToAdmission = srv.tryCommitAutomaticDisable(expectedGeneration: gRec &+ 99) { return srv.currentDisableCommitPhase() == .idle }; return false }()
+                reserve19fOK = preBlocked && reserved && isReservedPhase && retryDuringReserve
+                    && cancelFx.contains(.setSleepDisabled(false)) && committedFromRes && postCommitOK
+                    && recReserved && recCancelFx.contains(.setSleepDisabled(false)) && skippedClearsRes
+            }
+
+            // 19g. Late skip phantom owner: commit skipped -> lease removed -> removal applied -> skip applied => zero owners & resumed disable
+            var lateSkip19gOK = false
+            if started, let fdLate = CLIClient.connect(socketPath: sock) {
+                var core = StayLidState(); core.isOn = true; core.lidClosed = true; core.battery = BatteryReading(onBattery: false, percent: 100); core.cliLeaseCount = 1
+                _ = StayLidCore.reduce(&core, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 500)
+                let expectedGen = srv.currentOwnershipGeneration()
+                _ = CLIProtocol.writeLine(fd: fdLate, "HOLD2 0 transient")
+                let sawPending = waitUntil { srv.currentOwnershipGeneration() > expectedGen }
+                let dec = srv.tryCommitAutomaticDisable(expectedGeneration: expectedGen)
+                let wasSkipped = { if case .skipDueToAdmission(let cnt, _, _, _) = dec { return cnt == 1 }; return false }()
+                // Before skip callback runs on main, transient lease drops & removal is applied!
+                close(fdLate)
+                let removedOnSrv = waitUntil { srv.leaseOwnershipSnapshot().labels.isEmpty }
+                _ = StayLidCore.reduce(&core, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 501)
+                // Now late skip callback runs on main: reads fresh leaseOwnershipSnapshot (0) instead of stale (1)!
+                let fresh = srv.leaseOwnershipSnapshot()
+                let skipFx = StayLidCore.reduce(&core, event: .disableSkippedDueToAdmission(activeCliLeaseCount: fresh.labels.count, ruleAvailable: true), now: 502)
+                let resumedCli: Bool = { if case .disabling(.cli, _) = core.op { return true }; return false }()
+                lateSkip19gOK = sawPending && wasSkipped && removedOnSrv && fresh.labels.isEmpty
+                    && core.cliLeaseCount == 0 && !core.wantsAwake && resumedCli && skipFx.contains(.setSleepDisabled(false))
+            }
+
+            // 19h. Safety-pause sleep allows acknowledged owners when appIsPaused & no pending admission, rejects pending admission / ordinary sleep
+            var safetySleep19hOK = false
+            if started, let fdAck = CLIClient.connect(socketPath: sock) {
+                _ = CLIProtocol.writeLine(fd: fdAck, "HOLD2 0 ack-owner")
+                _ = waitUntil { srv.checkIdleBoundary().activeCount == 1 }
+                srv.resolvePendingLeases(awake: true, generation: srv.currentLeaseGeneration())
+                let ackRep = CLIProtocol.readLine(fd: fdAck, timeoutMs: 2000)
+                srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: true, isLingering: false, isPaused: true, isBusy: false)
+                let gPaused = srv.currentOwnershipGeneration()
+                let ordDenied = !srv.tryCommitAutomaticSleep(expectedGeneration: gPaused, allowPausedOwners: false)
+                let pausedAllowed = srv.tryCommitAutomaticSleep(expectedGeneration: gPaused, allowPausedOwners: true)
+                srv.clearCommitPhase()
+                // With a pending admission -> MUST deny even when allowPausedOwners == true!
+                var pendingDenied = false
+                if let fdPend = CLIClient.connect(socketPath: sock) {
+                    _ = CLIProtocol.writeLine(fd: fdPend, "HOLD2 0 pending-owner")
+                    _ = waitUntil { srv.currentOwnershipGeneration() > gPaused }
+                    let gWithPend = srv.currentOwnershipGeneration()
+                    pendingDenied = !srv.tryCommitAutomaticSleep(expectedGeneration: gWithPend, allowPausedOwners: true)
+                    close(fdPend)
+                    _ = waitUntil { srv.checkIdleBoundary().activeCount == 1 }
+                }
+                // With appIsPaused == false -> MUST deny even when allowPausedOwners == true!
+                srv.syncAppOwnership(isAwake: true, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: false)
+                let unpausedDenied = !srv.tryCommitAutomaticSleep(expectedGeneration: srv.currentOwnershipGeneration(), allowPausedOwners: true)
+                close(fdAck)
+                _ = waitUntil { srv.checkIdleBoundary().activeCount == 0 }
+                srv.syncAppOwnership(isAwake: false, hasNonCLIOwner: false, isLingering: false, isPaused: false, isBusy: false)
+                safetySleep19hOK = ackRep == "OK LEASE ack-owner" && ordDenied && pausedAllowed && pendingDenied && unpausedDenied
+            }
+
+            _ = (lastDisp, lastLinger)
             srv.stop()
-            sCheck("Check 19: Serialized sleep/disable commit boundary & OFF IF_IDLE handle pre-disable, in-flight, and pre-sleep admissions atomically",
-                   started && race19aOK && race19bOK && race19cOK && offIfIdleOK)
+            sCheck("Check 19: Serialized disable/sleep/OFF IF_IDLE gates, timer-expiry gate, idle-off reservation, late-skip snapshot & safety-pause sleep",
+                   started && race19aOK && race19bOK && race19cOK && offIfIdleOK && timerGateOK && reserve19fOK && lateSkip19gOK && safetySleep19hOK)
         }
 
-        // 20. CLILeaseRegistry dual expiry (sliding + immutable hard cap on monotonic clock), incarnation safety, rollback, grace floor & crash/legacy policies
+        // 20. CLILeaseRegistry dual expiry, two-sample boundary, silent-reap emit, grace floor, monotonic deadline, legacy EOF & supervised `staylid run`
         do {
             let dir = NSTemporaryDirectory() + "sl20-\(getpid())-\(UUID().uuidString.prefix(6))"
             let sock = dir + "/cli.sock"
             defer { try? FileManager.default.removeItem(atPath: dir) }
             let clockLock = NSLock()
             var monoNow: TimeInterval = 10_000
-            let srv = CLIServer(socketPath: sock, nowMonoSec: { clockLock.lock(); defer { clockLock.unlock() }; return monoNow })
+            var clockOverrides: [TimeInterval] = []
+            let srv = CLIServer(socketPath: sock, nowMonoSec: {
+                clockLock.lock(); defer { clockLock.unlock() }
+                if !clockOverrides.isEmpty { return clockOverrides.removeFirst() }
+                return monoNow
+            })
             srv.defaultLingerSeconds = 120
             let stateLock = NSLock()
-            var lastLabels: [String] = [], lastGen: UInt64 = 0, lastClean = false, lastLinger: TimeInterval = 0
-            srv.onLeasesChanged = { l, g, c, lin in
-                stateLock.lock(); lastLabels = l; lastGen = g; lastClean = c; lastLinger = lin; stateLock.unlock()
+            var lastLabels: [String] = [], lastGen: UInt64 = 0, lastDisp: CLIServer.LeaseReleaseDisposition = .none, lastLinger: TimeInterval = 0
+            srv.onLeasesChanged = { l, g, d, lin in
+                stateLock.lock(); lastLabels = l; lastGen = g; lastDisp = d; lastLinger = lin; stateLock.unlock()
             }
             let started = srv.start()
             func waitUntil(_ cond: () -> Bool, timeout: TimeInterval = 2.0) -> Bool {
@@ -874,6 +1016,28 @@ enum ShellChecks {
             let dualExpiryOK = !inc1.isEmpty && rRen1.hasPrefix("OK RENEWED") && rRen2.hasPrefix("OK RENEWED")
                 && clampedAtHardCap && (rRenAfterHard == "ERR not_found" || rRenAfterHard == "ERR hard_expired")
                 && srv.snapshotLeases().isEmpty
+
+            // 20a2. Two-sample renewal boundary (crosses slidingExpiresAt between reap sample and renew check) -> ERR expired + evicted
+            clockLock.lock(); monoNow = 15_000; clockLock.unlock()
+            let rTwo = acquireKeyed("LEASE_ACQUIRE key=two-sample ttl=60 max_ttl=300 linger=60 -- two-sample") ?? ""
+            let incTwo = parseField(rTwo, "incarnation") ?? ""
+            _ = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels == ["two-sample"] }
+            // Sample 1 (expireDueKeyedLeasesLocked): 15059 (< 15060); Sample 2 (handleLeaseRenewLocked): 15060 (>= 15060, < 15300)
+            clockLock.lock(); monoNow = 15_060; clockOverrides = [15_059, 15_060]; clockLock.unlock()
+            let rTwoRen = CLIClient.sendOneShot("LEASE_RENEW key=two-sample incarnation=\(incTwo) ttl=60", socketPath: sock, launchIfNeeded: false) ?? ""
+            let twoSampleEvicted = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .none }
+            let twoSampleRenewOK = rTwoRen == "ERR expired" && twoSampleEvicted && srv.snapshotLeases().isEmpty
+
+            // 20a3. Last lease expires -> invalid acquire still emits removal so reducer count reaches zero
+            clockLock.lock(); monoNow = 16_000; clockLock.unlock()
+            let rLastExp = acquireKeyed("LEASE_ACQUIRE key=last-exp ttl=30 max_ttl=300 linger=0 -- last-exp") ?? ""
+            let gotLastExp = rLastExp.hasPrefix("OK LEASE ") && waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels == ["last-exp"] }
+            var expCore = StayLidState(); expCore.isOn = true; expCore.cliLeaseCount = 1; expCore.battery = BatteryReading(onBattery: false, percent: 100)
+            clockLock.lock(); monoNow = 16_040; clockLock.unlock()
+            let rBadAcq = CLIClient.sendOneShot("LEASE_ACQUIRE key=bad ttl=5 max_ttl=300 linger=0 -- bad", socketPath: sock, launchIfNeeded: false) ?? ""
+            let emittedEmptyAfterBadAcq = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty }
+            _ = StayLidCore.reduce(&expCore, event: .cliLeaseChanged(count: lastLabels.count, ruleAvailable: true), now: 16_040)
+            let invalidAcqEmitsReapOK = gotLastExp && rBadAcq == "ERR invalid_ttl" && emittedEmptyAfterBadAcq && expCore.cliLeaseCount == 0
 
             // 20b. Delayed Stop (stale incarnation) is a safe no-op; renew after manual Off cannot resurrect
             let rTurn1 = acquireKeyed("LEASE_ACQUIRE key=sess-x ttl=300 max_ttl=600 linger=60 -- turn1") ?? ""
@@ -918,7 +1082,7 @@ enum ShellChecks {
             // Clean release C at t=20110 -> final lease! Must preserve remaining 110s of A's grace floor!
             clockLock.lock(); monoNow = 20_110; clockLock.unlock()
             _ = CLIClient.sendOneShot("LEASE_RELEASE key=leaseC incarnation=\(tokC)", socketPath: sock, launchIfNeeded: false)
-            let gotFloor = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastClean && abs(lastLinger - 110.0) < 0.5 }
+            let gotFloor = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .explicitClean && abs(lastLinger - 110.0) < 0.5 }
 
             // Repeat with final crash (HOLD2 abrupt EOF without RELEASE): MUST bypass all grace!
             clockLock.lock(); monoNow = 30_100; clockLock.unlock()
@@ -933,12 +1097,12 @@ enum ShellChecks {
                 _ = CLIProtocol.readLine(fd: fdCrash, timeoutMs: 2000)
                 _ = CLIClient.sendOneShot("LEASE_RELEASE key=leaseA2 incarnation=\(tokA2)", socketPath: sock, launchIfNeeded: false)
                 _ = waitUntil { srv.snapshotLeases().count == 1 }
-                stateLock.lock(); lastClean = true; lastLinger = 999; stateLock.unlock()
+                stateLock.lock(); lastDisp = .explicitClean; lastLinger = 999; stateLock.unlock()
                 close(fdCrash) // abrupt EOF without RELEASE -> crash!
-                crashBypassOK = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && !lastClean && lastLinger == 0 }
+                crashBypassOK = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .none && lastLinger == 0 }
             }
 
-            // Legacy HOLD EOF bounded compatibility grace (defaultLingerSeconds=120 -> capped at 60s; when 0 -> 0s)
+            // Legacy HOLD EOF bounded compatibility grace (distinct .legacyCompatEOF classification; capped at 60s; 0s when Off)
             var legacyCompatOK = false
             if let fdLeg = CLIClient.connect(socketPath: sock) {
                 let pg = srv.currentLeaseGeneration()
@@ -947,7 +1111,7 @@ enum ShellChecks {
                 srv.resolvePendingLeases(awake: true, generation: srv.currentLeaseGeneration())
                 _ = CLIProtocol.readLine(fd: fdLeg, timeoutMs: 2000)
                 close(fdLeg)
-                let capped60 = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastClean && lastLinger == 60 }
+                let capped60 = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .legacyCompatEOF && lastLinger == 60 }
                 srv.defaultLingerSeconds = 0
                 if let fdLeg0 = CLIClient.connect(socketPath: sock) {
                     let pg0 = srv.currentLeaseGeneration()
@@ -956,18 +1120,56 @@ enum ShellChecks {
                     srv.resolvePendingLeases(awake: true, generation: srv.currentLeaseGeneration())
                     _ = CLIProtocol.readLine(fd: fdLeg0, timeoutMs: 2000)
                     close(fdLeg0)
-                    let zeroWhenOff = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && !lastClean && lastLinger == 0 }
+                    let zeroWhenOff = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .none && lastLinger == 0 }
                     legacyCompatOK = capped60 && zeroWhenOff
                 }
             }
 
+            // 20e. Supervised `staylid run`: normal exit (0 + PATH), nonzero exit (42), exec error (127/126), signal kill (137)
+            srv.defaultLingerSeconds = 60
+            var runNormalOK = false, runNonzeroOK = false, runExecErrOK = false, runSignalOK = false
+            do {
+                func runCase(cmdArgs: [String], onChild: ((pid_t) -> Void)? = nil) -> (Int32, CLIServer.LeaseReleaseDisposition, TimeInterval) {
+                    var exitCode: Int32 = -1
+                    var done = false
+                    let prevG = srv.currentLeaseGeneration()
+                    stateLock.lock(); lastDisp = .none; lastLinger = -1; stateLock.unlock()
+                    DispatchQueue.global().async {
+                        let code = CLIClient.runSupervisedCommand(cmdArgs: cmdArgs, label: "run-test", lingerSec: 60, socketPath: sock, launchIfNeeded: false, onChildStarted: onChild)
+                        DispatchQueue.main.async { exitCode = code; done = true }
+                    }
+                    _ = waitUntil { srv.currentLeaseGeneration() > prevG }
+                    srv.resolvePendingLeases(awake: true, generation: srv.currentLeaseGeneration())
+                    _ = waitUntil { done }
+                    _ = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastLinger >= 0 }
+                    stateLock.lock(); let d = lastDisp; let l = lastLinger; stateLock.unlock()
+                    return (exitCode, d, l)
+                }
+                let r0 = runCase(cmdArgs: ["true"]) // PATH resolution + exit 0
+                runNormalOK = r0.0 == 0 && r0.1 == .explicitClean && r0.2 == 60
+                let r42 = runCase(cmdArgs: ["/bin/sh", "-c", "exit 42"])
+                runNonzeroOK = r42.0 == 42 && r42.1 == .explicitClean && r42.2 == 60
+                let r127 = runCase(cmdArgs: ["/nonexistent-staylid-cmd-\(getpid())"])
+                let nonExec = dir + "/not-exec.sh"
+                try? "#!/bin/sh\n".write(toFile: nonExec, atomically: true, encoding: .utf8)
+                chmod(nonExec, 0o600)
+                let r126 = runCase(cmdArgs: [nonExec])
+                runExecErrOK = r127.0 == 127 && r127.1 == .none && r127.2 == 0
+                    && r126.0 == 126 && r126.1 == .none && r126.2 == 0
+                let rSig = runCase(cmdArgs: ["/bin/sh", "-c", "sleep 30"], onChild: { pid in
+                    _ = Darwin.kill(pid, SIGKILL)
+                })
+                runSignalOK = rSig.0 == (128 + SIGKILL) && rSig.1 == .none && rSig.2 == 0
+            }
+
             _ = lastGen
             srv.stop()
-            sCheck("Check 20: CLILeaseRegistry enforces sliding+hard cap, incarnation-scoped stop/renew, rollback, grace floor, crash bypass & legacy EOF cap",
-                   started && dualExpiryOK && incarnationSafetyOK && rollbackOK && gotFloor && crashBypassOK && legacyCompatOK)
+            sCheck("Check 20: CLILeaseRegistry dual expiry, two-sample boundary, silent-reap emit, grace floor, legacy EOF & supervised staylid run",
+                   started && dualExpiryOK && twoSampleRenewOK && invalidAcqEmitsReapOK && incarnationSafetyOK && rollbackOK && gotFloor && crashBypassOK && legacyCompatOK
+                   && runNormalOK && runNonzeroOK && runExecErrOK && runSignalOK)
         }
 
-        // 21. Generation-safe shared kqueue PID watcher, stale-exit rejection, EV_DELETE cleanup, 32-slot validation & reaping expired during enable
+        // 21. Generation-safe shared kqueue PID watcher, checked EV_DELETE tombstone, same-slot rebind, incomplete anchor rejection, 32-slot & pending reap
         do {
             let dir = NSTemporaryDirectory() + "sl21-\(getpid())-\(UUID().uuidString.prefix(6))"
             let sock = dir + "/cli.sock"
@@ -976,9 +1178,9 @@ enum ShellChecks {
             var monoNow: TimeInterval = 50_000
             let srv = CLIServer(socketPath: sock, nowMonoSec: { clockLock.lock(); defer { clockLock.unlock() }; return monoNow })
             let stateLock = NSLock()
-            var lastLabels: [String] = [], lastClean = true, lastLinger: TimeInterval = 99
-            srv.onLeasesChanged = { l, _, c, lin in
-                stateLock.lock(); lastLabels = l; lastClean = c; lastLinger = lin; stateLock.unlock()
+            var lastLabels: [String] = [], lastDisp: CLIServer.LeaseReleaseDisposition = .explicitClean, lastLinger: TimeInterval = 99
+            srv.onLeasesChanged = { l, _, d, lin in
+                stateLock.lock(); lastLabels = l; lastDisp = d; lastLinger = lin; stateLock.unlock()
             }
             let started = srv.start()
             func waitUntil(_ cond: () -> Bool, timeout: TimeInterval = 2.0) -> Bool {
@@ -1018,7 +1220,7 @@ enum ShellChecks {
             child1.executableURL = URL(fileURLWithPath: "/bin/sh"); child1.arguments = ["-c", "cat >/dev/null"]; child1.standardInput = gate1
             let gate2 = Pipe(), child2 = Process()
             child2.executableURL = URL(fileURLWithPath: "/bin/sh"); child2.arguments = ["-c", "cat >/dev/null"]; child2.standardInput = gate2
-            var multiKeyOK = false, exitEvictOK = false, staleGenOK = false, cap32OK = false, reapDuringEnableOK = false
+            var multiKeyOK = false, exitEvictOK = false, staleGenOK = false, failedDeleteOK = false, incompleteAnchorOK = false, cap32OK = false, reapDuringEnableOK = false
             do {
                 try child1.run(); try gate1.fileHandleForReading.close()
                 try child2.run(); try gate2.fileHandleForReading.close()
@@ -1044,21 +1246,44 @@ enum ShellChecks {
                     try gate1.fileHandleForWriting.close()
                     child1.waitUntilExit()
                     let evicted = waitUntil { srv.snapshotLeases().isEmpty && srv.watchedPIDCountForTesting() == 0 }
-                    let zeroGraceOnCrash = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && !lastClean && lastLinger == 0 }
+                    let zeroGraceOnCrash = waitUntil { stateLock.lock(); defer { stateLock.unlock() }; return lastLabels.isEmpty && lastDisp == .none && lastLinger == 0 }
                     exitEvictOK = bound3 && evicted && zeroGraceOnCrash
 
-                    // 21c. Stale exit generation ignored; replacement keeps live slot
+                    // 21c. Same-numeric-slot rebind: old generation ignored, new generation evicts
                     let rk4a = acquireKeyed("LEASE_ACQUIRE key=k4 ttl=120 max_ttl=600 linger=0 pid=\(pid2) pbirth=\(id2.wireBirth) -- k4a") ?? ""
                     let tok4a = parseField(rk4a, "incarnation") ?? ""
-                    let curGen2 = srv.currentPIDGenerationForTesting(pid2) ?? 0
-                    srv.injectPIDExitForTesting(pid: pid2, regGen: curGen2 &- 1) // stale gen!
-                    let ignoredStale = srv.snapshotLeases().count == 1 && srv.watchedPIDCountForTesting() == 1
+                    let genOld = srv.currentPIDGenerationForTesting(pid2) ?? 0
+                    _ = CLIClient.sendOneShot("LEASE_RELEASE key=k4 incarnation=\(tok4a)", socketPath: sock, launchIfNeeded: false)
                     let rk4b = acquireKeyed("LEASE_ACQUIRE key=k4 ttl=120 max_ttl=600 linger=0 pid=\(pid2) pbirth=\(id2.wireBirth) -- k4b") ?? ""
                     let tok4b = parseField(rk4b, "incarnation") ?? ""
-                    let noopOld = CLIClient.sendOneShot("LEASE_RELEASE key=k4 incarnation=\(tok4a)", socketPath: sock, launchIfNeeded: false) == "OK RELEASED noop"
-                    let still4b = srv.snapshotLeases().count == 1 && srv.snapshotLeases().first?.incarnation == tok4b
-                    staleGenOK = curGen2 > 0 && ignoredStale && !tok4b.isEmpty && tok4a != tok4b && noopOld && still4b
+                    let genNew = srv.currentPIDGenerationForTesting(pid2) ?? 0
+                    srv.injectPIDExitForTesting(pid: pid2, regGen: genOld) // old gen on same numeric slot -> ignored!
+                    let ignoredOld = srv.snapshotLeases().count == 1 && srv.snapshotLeases().first?.incarnation == tok4b && srv.watchedPIDCountForTesting() == 1
+                    srv.injectPIDExitForTesting(pid: pid2, regGen: genNew) // new gen on same numeric slot -> evicts!
+                    let evictedNew = srv.snapshotLeases().isEmpty && srv.watchedPIDCountForTesting() == 0
+                    staleGenOK = genOld > 0 && genNew > genOld && !tok4b.isEmpty && tok4a != tok4b && ignoredOld && evictedNew
+
+                    // 21c2. Failed kernel EV_DELETE retains tombstone slot and prevents same-slot replacement until delete succeeds
+                    let rk5a = acquireKeyed("LEASE_ACQUIRE key=k5 ttl=120 max_ttl=600 linger=0 pid=\(pid2) pbirth=\(id2.wireBirth) -- k5a") ?? ""
+                    let tok5a = parseField(rk5a, "incarnation") ?? ""
+                    let gen5a = srv.currentPIDGenerationForTesting(pid2) ?? 0
+                    let delBeforeFail = srv.evDeleteCountForTesting()
+                    srv.setPIDDeleteOverrideForTesting { _, _ in (-1, EBADF) }
+                    _ = CLIClient.sendOneShot("LEASE_RELEASE key=k5 incarnation=\(tok5a)", socketPath: sock, launchIfNeeded: false)
+                    let tombstoneKept = srv.watchedPIDCountForTesting() == 1 && srv.currentPIDGenerationForTesting(pid2) == gen5a && srv.evDeleteCountForTesting() == delBeforeFail
+                    let refuseReplace = acquireKeyed("LEASE_ACQUIRE key=k5b ttl=120 max_ttl=600 linger=0 pid=\(pid2) pbirth=\(id2.wireBirth) -- k5b") == "ERR bad_pid"
+                    let stillTombstone = srv.snapshotLeases().isEmpty && srv.watchedPIDCountForTesting() == 1 && srv.evDeleteCountForTesting() == delBeforeFail
+                    srv.setPIDDeleteOverrideForTesting(nil)
+                    let rk5c = acquireKeyed("LEASE_ACQUIRE key=k5c ttl=120 max_ttl=600 linger=0 pid=\(pid2) pbirth=\(id2.wireBirth) -- k5c") ?? ""
+                    let gen5c = srv.currentPIDGenerationForTesting(pid2) ?? 0
+                    let recoveredAfterDelete = rk5c.hasPrefix("OK LEASE ") && gen5c > gen5a && srv.evDeleteCountForTesting() == delBeforeFail + 1
                     srv.dropAllLeases()
+                    failedDeleteOK = tombstoneKept && refuseReplace && stillTombstone && recoveredAfterDelete
+
+                    // 21c3. Incomplete anchored PID requests (missing pbirth or missing pid) rejected with ERR bad_pid
+                    let rejectPidOnly = acquireKeyed("LEASE_ACQUIRE key=inc-pid ttl=120 max_ttl=600 linger=0 pid=\(pid2) -- inc-pid") == "ERR bad_pid"
+                    let rejectBirthOnly = acquireKeyed("LEASE_ACQUIRE key=inc-birth ttl=120 max_ttl=600 linger=0 pbirth=\(id2.wireBirth) -- inc-birth") == "ERR bad_pid"
+                    incompleteAnchorOK = rejectPidOnly && rejectBirthOnly
 
                     // 21d. 32-slot capacity & invalid replacement at 32/32 leaves existing slot intact
                     var slot0Tok = ""
@@ -1098,21 +1323,21 @@ enum ShellChecks {
                 if child2.isRunning { child2.terminate(); child2.waitUntilExit() }
             }
             srv.stop()
-            sCheck("Check 21: SharedPIDWatcher enforces single-gen kqueue slots, EV_DELETE cleanup, stale-exit rejection, 32-slot validation & pending expiry reap",
-                   started && multiKeyOK && exitEvictOK && staleGenOK && cap32OK && reapDuringEnableOK)
+            sCheck("Check 21: SharedPIDWatcher enforces checked EV_DELETE tombstones, same-slot rebind, incomplete-anchor rejection, 32-slot & pending reap",
+                   started && multiKeyOK && exitEvictOK && staleGenOK && failedDeleteOK && incompleteAnchorOK && cap32OK && reapDuringEnableOK)
         }
 
-        // 22. STATUS JSON schema v1, disable_recovery visibility, CLI lease dispatch & zero sudoers expansion
+        // 22. STATUS JSON schema v1, atomic snapshot with pending admission, disable_recovery visibility, CLI dispatch & zero sudoers expansion
         do {
             var s = StayLidState()
             s.isOn = true; s.lidClosed = true; s.clamshellCausesSleep = true; s.ruleAvailable = true
             s.battery = BatteryReading(onBattery: false, percent: 94)
-            s.cliLingerDeadline = 1_796_860_842
+            s.cliLingerDeadline = 542
             s.ownerlessDisableFailedReason = nil
             let snap = CLIServer.LeaseSnapshot(kind: "keyed", key: "claude-8f3a12", incarnation: "4f9c2a1b8e7d6c5a0123456789abcdef",
                                                label: "claude-code", pid: 48210, slidingRemainingSec: 542, hardRemainingSec: 13920,
                                                lingerSec: 60, acquiredAtWall: 1_796_860_800)
-            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.3.0", now: 1_796_860_800)
+            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.3.0", now: 1_796_860_800, lingerNow: 500)
             var schemaOK = false
             if let data = json1.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1123,13 +1348,46 @@ enum ShellChecks {
                 schemaOK = (obj["schema_version"] as? Int) == 1
                     && (obj["version"] as? String) == "1.3.0"
                     && (obj["status"] as? String) == "active"
+                    && (obj["wants_awake"] as? Bool) == true
                     && (obj["admission_generation"] as? Int) == 7
+                    && (owners["cli_leases"] as? Int) == 1
                     && (owners["cli_lingering"] as? Bool) == true
                     && (obj["linger_remaining_sec"] as? Int) == 42
                     && (first["incarnation"] as? String) == "4f9c2a1b8e7d6c5a0123456789abcdef"
                     && (first["hard_remaining_sec"] as? Int) == 13920
                     && (bat["confirmed_ac"] as? Bool) == true
                     && (thm["level"] as? String) == "nominal"
+            }
+
+            // Pending admission in CLIServer while reducer state still has cliLeaseCount == 0 -> atomic snapshotStatusLeases() keeps owners.cli_leases, leases, wants_awake & admission_generation consistent!
+            var pendingStatusOK = false
+            do {
+                let dir = NSTemporaryDirectory() + "sl22-\(getpid())-\(UUID().uuidString.prefix(6))"
+                let sock = dir + "/cli.sock"
+                defer { try? FileManager.default.removeItem(atPath: dir) }
+                let srv = CLIServer(socketPath: sock)
+                if srv.start(), let fdP = CLIClient.connect(socketPath: sock) {
+                    let g0 = srv.currentOwnershipGeneration()
+                    _ = CLIProtocol.writeLine(fd: fdP, "HOLD2 0 pending-status")
+                    let dl = Date().addingTimeInterval(2.0)
+                    while Date() < dl && srv.currentOwnershipGeneration() == g0 {
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    let atomSnap = srv.snapshotStatusLeases()
+                    var idleState = StayLidState(); idleState.isOn = false; idleState.cliLeaseCount = 0
+                    let jsonPend = StatusJSONBuilder.encode(state: idleState, leases: atomSnap.leases, admissionGeneration: atomSnap.generation, confirmedAC: true, version: "1.3.0", now: 1_796_860_800, lingerNow: 500)
+                    if let data = jsonPend.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let owners = obj["owners"] as? [String: Any],
+                       let leases = obj["leases"] as? [[String: Any]] {
+                        pendingStatusOK = leases.count == 1
+                            && (owners["cli_leases"] as? Int) == 1
+                            && (obj["wants_awake"] as? Bool) == true
+                            && (obj["admission_generation"] as? Int) == Int(atomSnap.generation)
+                    }
+                    close(fdP)
+                }
+                srv.stop()
             }
 
             var sRec = StayLidState(); sRec.isOn = true; sRec.ownerlessDisableFailedReason = .cli; sRec.disableRetryAttempt = 2; sRec.disableRetryAt = 1_796_860_805
@@ -1147,8 +1405,8 @@ enum ShellChecks {
                 && CLIClient.resolveLingerArg("-1") == nil
                 && Privileged.expectedRule == "#\(getuid()) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
 
-            sCheck("Check 22: STATUS JSON schema v1, disable_recovery visibility, lease CLI dispatch & zero sudoers expansion",
-                   schemaOK && recVisibleOK && dispatchAndRuleOK)
+            sCheck("Check 22: STATUS JSON schema v1, atomic pending-admission snapshot, disable_recovery visibility & zero sudoers expansion",
+                   schemaOK && pendingStatusOK && recVisibleOK && dispatchAndRuleOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

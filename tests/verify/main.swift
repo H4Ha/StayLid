@@ -1414,6 +1414,108 @@ func runRegressionScenarios() {
             check("S117 manual Off during in-flight enable under low battery disables as .user with zero sleepNow",
                   enFx.contains(.setSleepDisabled(false)) && isUserDisable && !s.isOn && !disFx.contains(.sleepNow))
         }
+
+        // S118: cancelCliLinger works during ownerless disable recovery, and manual Off converting .disabling(.cli) to .user re-issues .user on late skip
+        do {
+            var s = StayLidState(); s.battery = ac; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 105)
+            _ = StayLidCore.reduce(&s, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 106)
+            let inRecovery = s.isOn && !s.isBusy && s.isRecoveringOwnerlessDisable && !s.wantsAwake
+            let cancelFx = StayLidCore.reduce(&s, event: .cancelCliLinger, now: 107)
+            let disablingCli: Bool = { if case .disabling(.cli, _) = s.op { return true }; return false }()
+            // Manual Off converts in-flight .disabling(.cli) -> .disabling(.user) before late skip callback arrives
+            _ = StayLidCore.reduce(&s, event: .requestDisable, now: 108)
+            let convertedUser: Bool = { if case .disabling(.user, _) = s.op { return true }; return false }()
+            let skipFx = StayLidCore.reduce(&s, event: .disableSkippedDueToAdmission(activeCliLeaseCount: 1, ruleAvailable: true), now: 109)
+            let reissuedUser: Bool = { if case .disabling(.user, _) = s.op { return true }; return false }()
+            let doneFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 110)
+            check("S118 cancelCliLinger handles ownerless recovery and manual Off converted before skip re-issues .user disable",
+                  inRecovery && cancelFx.contains(.setSleepDisabled(false)) && disablingCli && convertedUser
+                  && skipFx.contains(.setSleepDisabled(false)) && reissuedUser && !s.isOn && !doneFx.contains(.sleepNow))
+        }
+
+        // S119: disableSkippedDueToAdmission assigns activeCliLeaseCount directly (0 clears stale count and resumes disable)
+        do {
+            var s = StayLidState(); s.battery = ac; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true), now: 105)
+            // Simulate stale count = 1 while still .disabling(.cli), then latest snapshot reports 0
+            s.cliLeaseCount = 1
+            let fx = StayLidCore.reduce(&s, event: .disableSkippedDueToAdmission(activeCliLeaseCount: 0, ruleAvailable: true), now: 106)
+            let resumedCli: Bool = { if case .disabling(.cli, _) = s.op { return true }; return false }()
+            check("S119 disableSkippedDueToAdmission assigns latest count directly and resumes disable when 0",
+                  s.cliLeaseCount == 0 && !s.wantsAwake && resumedCli && fx.contains(.setSleepDisabled(false)))
+        }
+
+        // S120: Monotonic lingerNow governs linger deadline & ticks across backward wall-clock jumps and nested wake -> systemSync
+        do {
+            var s = StayLidState(); s.battery = ac; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 10_000, lingerNow: 500)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 10_000, lingerNow: 500)
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 10_010, lingerNow: 510)
+            let dlIsMono = s.cliLingerDeadline == 570
+            // Wall clock jumps backward by 1 hour, monotonic clock advances only 30s -> still lingering
+            _ = StayLidCore.reduce(&s, event: .cliLingerTick, now: 6_410, lingerNow: 540)
+            let stillLingeringAfterWallBack = s.isCliLingering && !s.isBusy
+            // Wall clock still backward, monotonic clock hits 570 -> wake -> nested systemSync expires linger cleanly!
+            let wakeFx = StayLidCore.reduce(&s, event: .wake(sleepDisabled: true, battery: ac, thermal: .nominal, lidClosed: true, ruleAvailable: true, scheduleWindowID: .some(nil)), now: 6_440, lingerNow: 570)
+            let expiredOnMonoWake = !s.isCliLingering && wakeFx.contains(.setSleepDisabled(false))
+            check("S120 monotonic lingerNow isolates linger deadlines from wall-clock jumps including nested wake->systemSync",
+                  dlIsMono && stillLingeringAfterWallBack && expiredOnMonoWake)
+        }
+
+        // S121: Repeated safety observations during ownerless disable recovery respect retry backoff and exhaustion
+        do {
+            // Thermal recovery
+            var st = StayLidState(); st.battery = ac; st.lidClosed = true; st.thermalGuardEnabled = true
+            _ = StayLidCore.reduce(&st, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
+            _ = StayLidCore.reduce(&st, event: .enableCompleted(ok: true), now: 100)
+            _ = StayLidCore.reduce(&st, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 105)
+            _ = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: 110)
+            _ = StayLidCore.reduce(&st, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 111)
+            let thmRec1 = st.ownerlessDisableFailedReason == .thermal && st.disableRetryAttempt == 1 && st.disableRetryAt == 113
+            // Repeated critical sample BEFORE retry due -> MUST NOT bypass backoff!
+            let thmEarlyFx = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: 112)
+            let thmEarlyNoop = !st.isBusy && !thmEarlyFx.contains(.setSleepDisabled(false)) && st.disableRetryAt == 113
+            // Exhaust all remaining retries
+            var t = 113.0
+            for _ in 0..<StayLidState.maxOwnerlessDisableRetries {
+                if let due = st.disableRetryAt { t = due }
+                _ = StayLidCore.reduce(&st, event: .disableRetryFired(ruleAvailable: true), now: t)
+                _ = StayLidCore.reduce(&st, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: t + 0.5)
+            }
+            let thmExhausted = st.ownerlessDisableFailedReason == .thermal && st.disableRetryAttempt == StayLidState.maxOwnerlessDisableRetries && st.disableRetryAt == nil
+            let thmAfterExhFx = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: t + 10)
+            let thmAfterExhNoop = !st.isBusy && !thmAfterExhFx.contains(.setSleepDisabled(false))
+
+            // Battery recovery
+            var sb = StayLidState(); sb.battery = ac; sb.lidClosed = true; sb.batteryThreshold = 20
+            let low = BatteryReading(onBattery: true, percent: 15)
+            _ = StayLidCore.reduce(&sb, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 200)
+            _ = StayLidCore.reduce(&sb, event: .enableCompleted(ok: true), now: 200)
+            _ = StayLidCore.reduce(&sb, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 205)
+            _ = StayLidCore.reduce(&sb, event: .batteryChanged(low, ruleAvailable: true), now: 210)
+            _ = StayLidCore.reduce(&sb, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 211)
+            let batRec1 = sb.ownerlessDisableFailedReason == .battery && sb.disableRetryAttempt == 1 && sb.disableRetryAt == 213
+            let batEarlyFx = StayLidCore.reduce(&sb, event: .batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true), now: 212)
+            let batEarlyNoop = !sb.isBusy && !batEarlyFx.contains(.setSleepDisabled(false)) && sb.disableRetryAt == 213
+            var tb = 213.0
+            for _ in 0..<StayLidState.maxOwnerlessDisableRetries {
+                if let due = sb.disableRetryAt { tb = due }
+                _ = StayLidCore.reduce(&sb, event: .disableRetryFired(ruleAvailable: true), now: tb)
+                _ = StayLidCore.reduce(&sb, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: tb + 0.5)
+            }
+            let batExhausted = sb.ownerlessDisableFailedReason == .battery && sb.disableRetryAttempt == StayLidState.maxOwnerlessDisableRetries && sb.disableRetryAt == nil
+            let batAfterExhFx = StayLidCore.reduce(&sb, event: .batteryChanged(BatteryReading(onBattery: true, percent: 12), ruleAvailable: true), now: tb + 10)
+            let batAfterExhNoop = !sb.isBusy && !batAfterExhFx.contains(.setSleepDisabled(false))
+
+            check("S121 repeated thermal/battery safety samples respect ownerless recovery retry backoff and exhaustion",
+                  thmRec1 && thmEarlyNoop && thmExhausted && thmAfterExhNoop
+                  && batRec1 && batEarlyNoop && batExhausted && batAfterExhNoop)
+        }
     }
 }
 
@@ -3188,6 +3290,7 @@ func packV130(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
     k |= (uorC & 0x3) << 25 // 25..26
     if (uorC & 0x4) != 0 { k |= 1 << 49 } // bit 49
     if s.lidClosed == true { k |= 1 << 27 }
+    if s.lidClosed == nil { k |= 1 << 59 }
     if s.backlightDimmed { k |= 1 << 28 }
     if s.idleAssertionHeld { k |= 1 << 29 }
     if s.lidWatcherActive { k |= 1 << 30 }
@@ -3261,7 +3364,7 @@ func unpackV130(_ k: UInt64, origin: TimeInterval) -> StayLidState {
     case 4: s.unownedEnableReason = .user
     default: s.unownedEnableReason = nil
     }
-    s.lidClosed = (k & (1 << 27)) != 0
+    s.lidClosed = (k & (1 << 59)) != 0 ? nil : ((k & (1 << 27)) != 0)
     s.backlightDimmed = (k & (1 << 28)) != 0
     s.idleAssertionHeld = (k & (1 << 29)) != 0
     s.lidWatcherActive = (k & (1 << 30)) != 0
@@ -3412,6 +3515,8 @@ func runV130FormalVerifier(maxStates: Int = 4_000_000) -> FormalResult {
                         if !step(.cliLingerTick, origin + 60) { break }
                         if !step(.cliLingerTick, origin + 100) { break }
                         if !step(.cancelCliLinger) { break }
+                    } else if state.isRecoveringOwnerlessDisable {
+                        if !step(.cancelCliLinger) { break }
                     }
                     if state.disableRetryAt != nil {
                         if !step(.disableRetryFired(ruleAvailable: state.ruleAvailable), origin + 5) { break }
@@ -3423,6 +3528,11 @@ func runV130FormalVerifier(maxStates: Int = 4_000_000) -> FormalResult {
                         if !step(.scheduleTick(windowID: 2)) { break }
                     }
                     if !step(.lidChanged(closed: !(state.lidClosed == true), clamshellCausesSleep: true, openToClosed: state.lidClosed == false)) { break }
+                    for lid in [nil, false, true] as [Bool?] {
+                        if !step(.lidTick(lidClosed: lid, clamshellCausesSleep: true))
+                            || !step(.displayWake(lidClosed: lid)) { break }
+                    }
+                    if ce != nil { break }
                     if !step(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable)) { break }
                     if !step(.batteryChanged(batOk, ruleAvailable: state.ruleAvailable)) { break }
                     if !step(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable)) { break }
@@ -3445,8 +3555,9 @@ func runV130FormalVerifier(maxStates: Int = 4_000_000) -> FormalResult {
                         if !step(.disableCompleted(ok: true, sleepConfirmedEnabled: true), origin) { break }
                         if !step(.disableCompleted(ok: true, sleepConfirmedEnabled: true), origin + 200) { break }
                         if !step(.disableCompleted(ok: false, sleepConfirmedEnabled: false), origin) { break }
-                        if r == .cli || r == .timer || r == .schedule || r == .lidOpened {
-                            if !step(.disableSkippedDueToAdmission(activeCliLeaseCount: 1, ruleAvailable: state.ruleAvailable), origin) { break }
+                        if r == .cli || r == .timer || r == .schedule || r == .lidOpened || r == .user {
+                            if !step(.disableSkippedDueToAdmission(activeCliLeaseCount: 0, ruleAvailable: state.ruleAvailable), origin)
+                                || !step(.disableSkippedDueToAdmission(activeCliLeaseCount: 1, ruleAvailable: state.ruleAvailable), origin) { break }
                         }
                     }
                     if state.deadline != nil { if !step(.timerTick, origin + 200) { break } }
@@ -3540,7 +3651,7 @@ let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
 print("=== StayLid v1.3.0 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S117): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print(String(format: "1. Regression Scenarios (S1–S121): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
 print(String(format: "2. Property-Based Tests (B1–B50, I1–I63): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
