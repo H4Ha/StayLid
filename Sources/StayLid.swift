@@ -629,24 +629,9 @@ struct FastJSONWriter {
     @inline(__always) mutating func field(_ k: StaticString, _ v: Bool) { key(k); bool(v) }
     @inline(__always) mutating func field(_ k: StaticString, _ v: Bool?) { key(k); if let v = v { bool(v) } else { null() } }
 
-    mutating func writeAny(_ value: Any) {
-        switch value {
-        case is NSNull: null()
-        case let b as Bool: bool(b)
-        case let i as Int: int(i)
-        case let i64 as Int64: int64(i64)
-        case let u64 as UInt64: uint64(u64)
-        case let s as String: string(s)
-        case let n as NSNumber:
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { bool(n.boolValue) } else { int64(n.int64Value) }
-        case let arr as [Any]:
-            beginArray(); for item in arr { writeAny(item) }; endArray()
-        case let dict as [String: Any]:
-            beginObject()
-            for k in dict.keys.sorted() { dynamicKey(k); writeAny(dict[k]!) }
-            endObject()
-        default: null()
-        }
+    mutating func writeSerializedJSON(_ data: Data) {
+        commaIfNeeded()
+        buf.append(contentsOf: data)
     }
 
     func finish() -> String { String(decoding: buf, as: UTF8.self) }
@@ -720,6 +705,12 @@ enum CLIProtocol {
         while end > start {
             let prev = u.index(before: end)
             if u[prev] == 0x20 || u[prev] == 0x09 { end = prev } else { break }
+        }
+        if start < end && (u[start] >= 0x80 || u[u.index(before: end)] >= 0x80) {
+            let edgeTrimmed = raw[start..<end].trimmingCharacters(in: .whitespaces)
+            if edgeTrimmed.utf8.count < u.distance(from: start, to: end) {
+                return parseWireKV(edgeTrimmed[...], allowLabel: allowLabel, rejectDuplicates: rejectDuplicates, each: each)
+            }
         }
         var metaEnd = end
         var labelStart = end
@@ -3103,11 +3094,11 @@ enum CLIClient {
         print(reply); exit(!requireOK || reply.hasPrefix("OK") ? 0 : 1)
     }
 
-    private static func runLeaseMutation(_ wire: String, launchIfNeeded: Bool, timeoutMs: Int32 = 3000, quiet: Bool, wantJSON: Bool) -> Never {
+    private static func runLeaseMutation(_ wire: String, launchIfNeeded: Bool, timeoutMs: Int32 = 3000, quiet: Bool, wantJSON: Bool, failureMessage: String = "StayLid is not running.") -> Never {
         guard let reply = sendOneShot(wire, launchIfNeeded: launchIfNeeded, timeoutMs: timeoutMs) else {
             if !quiet {
                 if wantJSON { print(#"{"error":"not_running","ok":false}"#) }
-                else { fputs(launchIfNeeded ? "Could not connect to StayLid.\n" : "StayLid is not running.\n", stderr) }
+                else { fputs("\(failureMessage)\n", stderr) }
             }
             exit(1)
         }
@@ -3176,7 +3167,7 @@ enum CLIClient {
                 pidPart = " pid=\(p) pbirth=\(live.wireBirth)"
             }
             let wire = "LEASE_ACQUIRE key=\(finalKey) ttl=\(ttlSec) max_ttl=\(maxTtlSec) linger=\(lingerSec)\(pidPart)\(jsonPart) -- \(StayLidCore.sanitizeLeaseLabel(label ?? finalKey))"
-            runLeaseMutation(wire, launchIfNeeded: !ifRunning, timeoutMs: 10000, quiet: quiet, wantJSON: wantJSON)
+            runLeaseMutation(wire, launchIfNeeded: !ifRunning, timeoutMs: 10000, quiet: quiet, wantJSON: wantJSON, failureMessage: "Could not connect to StayLid.")
         }
         guard let k = key, StayLidCore.isValidLeaseKey(k), let tok = inc, StayLidCore.isValidIncarnationToken(tok) else {
             let opt = action == "renew" ? "[--ttl <dur>]" : "[--linger <dur|0>]"
@@ -3744,9 +3735,12 @@ final class ScheduledWakeStore {
     }
 
     static func parseStrictISO8601(_ raw: String) -> Int64? {
-        if let fast = raw.utf8.withContiguousStorageIfAvailable({ parseStrictISO8601Bytes($0) }) { return fast }
-        let fallback = Array(raw.utf8)
-        return fallback.withUnsafeBufferPointer { parseStrictISO8601Bytes($0) }
+        if let result = raw.utf8.withContiguousStorageIfAvailable({ parseStrictISO8601Bytes($0) }) {
+            if let epoch = result { return epoch }
+            guard raw.utf8.contains(where: { $0 >= 0x80 }) else { return nil }
+        }
+        let bytes = Array(raw.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        return bytes.withUnsafeBufferPointer { parseStrictISO8601Bytes($0) }
     }
 
     static func isValidOwner(_ raw: String) -> Bool {
@@ -3889,7 +3883,9 @@ final class ScheduledWakeStore {
             }
             return true
         }
-        guard wrote && Darwin.fsync(fd) == 0 && Darwin.close(fd) == 0 else { return false }
+        let synced = wrote && Darwin.fsync(fd) == 0
+        let closed = Darwin.close(fd) == 0
+        guard synced && closed else { return false }
         ok = (Darwin.rename(tmpURL.path, fileURL.path) == 0)
         return ok
     }
@@ -4391,8 +4387,13 @@ final class ScheduledWakeCoordinator {
         lock.unlock()
         defer { lock.lock(); if reservingRecordID == rec.id { reservingRecordID = nil }; lock.unlock() }
 
+        func resolutionEpoch(_ wallSec: TimeInterval) -> Int64 {
+            Int64(exactly: floor(wallSec)).flatMap {
+                ScheduledWakeStore.persistedEpochRange.contains($0) ? $0 : nil
+            } ?? claimNow
+        }
         func finalizeOutcome(status: ScheduledWakeStatus, reason: String?) -> EvaluationOutcome {
-            switch store.finalizeRecord(id: rec.id, owner: owner, fromReservedOnly: true, status: status, reason: reason, nowEpochSec: nowEpochSec()) {
+            switch store.finalizeRecord(id: rec.id, owner: owner, fromReservedOnly: true, status: status, reason: reason, nowEpochSec: resolutionEpoch(nowWallSec())) {
             case .success(let u):
                 return status == .fired ? .fired(u) : (status == .missed ? .missed(u) : .declined(u, reason: reason ?? "declined"))
             case .failure:
@@ -4407,8 +4408,14 @@ final class ScheduledWakeCoordinator {
             return finalizeOutcome(status: .declined, reason: reason)
         }
         let preAdmitWall = nowWallSec()
-        if preAdmitWall > lateBound { bridge.release(forWakeID: rec.id); return finalizeOutcome(status: .missed, reason: "missed_window") }
-        if preAdmitWall < earlyBound { bridge.release(forWakeID: rec.id); return finalizeOutcome(status: .declined, reason: "before_window") }
+        guard preAdmitWall <= lateBound else {
+            bridge.release(forWakeID: rec.id)
+            return finalizeOutcome(status: .missed, reason: "missed_window")
+        }
+        guard preAdmitWall >= earlyBound else {
+            bridge.release(forWakeID: rec.id)
+            return finalizeOutcome(status: .declined, reason: "before_window")
+        }
         guard isConfirmedOnAC() else {
             bridge.release(forWakeID: rec.id); let r = declineReasonForACLoss()
             Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)) before enable: \(r)"); return finalizeOutcome(status: .declined, reason: r)
@@ -4435,17 +4442,17 @@ final class ScheduledWakeCoordinator {
             case .accepted:
                 self.lock.lock(); let stillCurrent = !self.isStopped && self.evaluationPermitted && self.activeHoldRecordID == rec.id; self.lock.unlock()
                 guard stillCurrent else {
-                    _ = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "cancelled_during_enable", nowEpochSec: self.nowEpochSec())
+                    _ = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "cancelled_during_enable", nowEpochSec: resolutionEpoch(self.nowWallSec()))
                     syncOutcome = .declined(reserved, reason: "cancelled_during_enable"); return
                 }
                 guard self.isConfirmedOnAC() else {
                     self.invalidateActiveHold(forID: rec.id)
-                    if case .success(let d) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "ac_lost_during_enable", nowEpochSec: self.nowEpochSec()) {
+                    if case .success(let d) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "ac_lost_during_enable", nowEpochSec: resolutionEpoch(self.nowWallSec())) {
                         syncOutcome = .declined(d, reason: "ac_lost_during_enable")
                     }
                     self.dispatchMain { [weak self] in self?.onWakeHoldRevoked?(rec.id, "ac_lost_during_enable") }; return
                 }
-                switch self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .fired, reason: nil, nowEpochSec: self.nowEpochSec()) {
+                switch self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .fired, reason: nil, nowEpochSec: resolutionEpoch(self.nowWallSec())) {
                 case .success(let fired):
                     Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(fired.holdSec)s)")
                     self.armHoldTimer(for: fired); syncOutcome = .fired(fired)
@@ -4457,10 +4464,10 @@ final class ScheduledWakeCoordinator {
                 }
             case .missed(let reason):
                 self.invalidateActiveHold(forID: rec.id)
-                syncOutcome = (try? self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .missed, reason: reason, nowEpochSec: self.nowEpochSec()).get()).map(EvaluationOutcome.missed) ?? .persistenceFailed(rec.id)
+                syncOutcome = (try? self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .missed, reason: reason, nowEpochSec: resolutionEpoch(self.nowWallSec())).get()).map(EvaluationOutcome.missed) ?? .persistenceFailed(rec.id)
             case .declined(let reason):
                 self.invalidateActiveHold(forID: rec.id)
-                syncOutcome = (try? self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: reason, nowEpochSec: self.nowEpochSec()).get()).map { .declined($0, reason: reason) } ?? .persistenceFailed(rec.id)
+                syncOutcome = (try? self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: reason, nowEpochSec: resolutionEpoch(self.nowWallSec())).get()).map { .declined($0, reason: reason) } ?? .persistenceFailed(rec.id)
             }
         }
         return syncOutcome
@@ -4645,6 +4652,16 @@ enum StatusJSONBuilder {
         now: TimeInterval = Date().timeIntervalSince1970,
         lingerNow: TimeInterval? = nil
     ) -> String {
+        let legacyWakes: Data?
+        if scheduledWakeRecords == nil && !scheduledWakes.isEmpty {
+            guard JSONSerialization.isValidJSONObject(scheduledWakes),
+                  let data = try? JSONSerialization.data(withJSONObject: scheduledWakes, options: [.sortedKeys]) else {
+                return #"{"error":"encode_failed","schema_version":1}"#
+            }
+            legacyWakes = data
+        } else {
+            legacyWakes = nil
+        }
         let statusStr = state.isOn ? "active" : (state.pausedForLowBattery ? "paused:battery" : (state.pausedForThermal ? "paused:thermal" : "off"))
         let displayPhaseStr: String
         switch state.displayPhase {
@@ -4653,8 +4670,13 @@ enum StatusJSONBuilder {
         }
         let thermalStr: String
         switch state.thermal { case .nominal: thermalStr = "nominal"; case .fair: thermalStr = "fair"; case .serious: thermalStr = "serious"; case .critical: thermalStr = "critical" }
-        let lingerRem = state.cliLingerDeadline.map { max(0, Int(($0 - (lingerNow ?? now)).rounded(.up))) } ?? 0
-        let timerRem = state.deadline.map { max(0, Int(($0 - now).rounded(.up))) }
+        func remainingSeconds(_ deadline: TimeInterval, since clock: TimeInterval) -> Int? {
+            let delta = (deadline - clock).rounded(.up)
+            guard delta.isFinite else { return nil }
+            return Int(exactly: max(0, delta))
+        }
+        let lingerRem = state.cliLingerDeadline.flatMap { remainingSeconds($0, since: lingerNow ?? now) } ?? 0
+        let timerRem = state.deadline.flatMap { remainingSeconds($0, since: now) }
         let wantsAwake = state.userHeld || state.scheduleHeldWindowID != nil || !leases.isEmpty || state.isCliLingering || state.wakeHoldCanKeepAwake
         let wakeCap = (scheduledWakeRecords?.count ?? scheduledWakes.count) * 220
         return FastJSONWriter.object(capacity: 512 + leases.count * 160 + wakeCap) { w in
@@ -4670,7 +4692,7 @@ enum StatusJSONBuilder {
             if let reason = state.ownerlessDisableFailedReason {
                 w.beginObject()
                 w.field("attempt", state.disableRetryAttempt); w.field("reason", reason.rawValue)
-                w.field("retry_in_sec", state.disableRetryAt.map { max(0, Int(($0 - now).rounded(.up))) })
+                w.field("retry_in_sec", state.disableRetryAt.flatMap { remainingSeconds($0, since: now) })
                 w.endObject()
             } else { w.null() }
             w.field("display_phase", displayPhaseStr)
@@ -4684,10 +4706,16 @@ enum StatusJSONBuilder {
             w.endObject()
             w.field("rule_available", state.ruleAvailable)
             w.field("safety_pause", state.pauseReason?.rawValue)
-            w.key("scheduled_wakes"); w.beginArray()
-            if let recs = scheduledWakeRecords { for item in recs { item.record.writeJSON(to: &w, osPresent: item.osPresent) } }
-            else { for obj in scheduledWakes { w.writeAny(obj) } }
-            w.endArray()
+            w.key("scheduled_wakes")
+            if let legacyWakes = legacyWakes {
+                w.writeSerializedJSON(legacyWakes)
+            } else {
+                w.beginArray()
+                if let records = scheduledWakeRecords {
+                    for item in records { item.record.writeJSON(to: &w, osPresent: item.osPresent) }
+                }
+                w.endArray()
+            }
             w.field("schema_version", 1)
             w.field("status", statusStr)
             w.key("thermal"); w.beginObject()
@@ -4921,8 +4949,8 @@ final class AppStore: NSObject, ObservableObject {
     private func checkWakeAdmissionWindow(_ rec: ScheduledWakeRecord, cancelledReason: String) -> ScheduledWakeCoordinator.WakeAdmissionResult? {
         guard wakeCoordinator.isCurrentActiveWake(rec.id) else { return .declined(cancelledReason) }
         let wallNow = wakeCoordinator.nowWallSec()
-        if wallNow > Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec) { return .missed("missed_window") }
-        if wallNow < Double(rec.targetEpochSec - ScheduledWakeStore.windowEarlySec) { return .declined("before_window") }
+        guard wallNow <= Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec) else { return .missed("missed_window") }
+        guard wallNow >= Double(rec.targetEpochSec - ScheduledWakeStore.windowEarlySec) else { return .declined("before_window") }
         return nil
     }
     private func resolvePendingWake(_ result: ScheduledWakeCoordinator.WakeAdmissionResult) {

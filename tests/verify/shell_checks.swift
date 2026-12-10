@@ -5504,8 +5504,9 @@ enum ShellChecks {
                 let len = 1 + Int(nextRand() % 40)
                 var s = ""
                 for _ in 0..<len { s.unicodeScalars.append(alphabet[Int(nextRand() % UInt64(alphabet.count))]) }
+                let number = i == 0 ? Int64.min : (i == 1 ? Int64.max : Int64(bitPattern: nextRand()))
                 let encoded = FastJSONWriter.object { w in
-                    w.field("a_num", Int64(bitPattern: nextRand()) / 2)
+                    w.field("a_num", number)
                     w.field("b_bool", (i & 1) == 0)
                     w.field("c_null", nil as String?)
                     w.field("d_str", s)
@@ -5513,14 +5514,19 @@ enum ShellChecks {
                 guard let data = encoded.data(using: .utf8),
                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                       obj["d_str"] as? String == s,
+                      (obj["a_num"] as? NSNumber)?.stringValue == String(number),
                       obj["b_bool"] as? Bool == ((i & 1) == 0),
                       obj["c_null"] is NSNull else { jsonOK = false; break }
             }
-            // Byte-for-byte parity between typed scheduledWakeRecords and dict scheduledWakes + worst-case < 64KiB proof
+            // Legacy scheduledWakes compatibility: preserve fractional numbers and fail-closed on non-JSON values
+            let fracJSON = StatusJSONBuilder.encode(state: StayLidState(), leases: [], admissionGeneration: 1, confirmedAC: false, scheduledWakes: [["v": 1.5]], now: 1_796_900_100)
+            let nanJSON = StatusJSONBuilder.encode(state: StayLidState(), leases: [], admissionGeneration: 1, confirmedAC: false, scheduledWakes: [["v": Double.nan]], now: 1_796_900_100)
+            if !fracJSON.contains("1.5") || nanJSON != #"{"error":"encode_failed","schema_version":1}"# { jsonOK = false }
+            // Parsed-object parity between typed scheduledWakeRecords and dict scheduledWakes + worst-case <= 64KiB proof
             var st = StayLidState(); st.isOn = true; st.userHeld = true; st.wakeHoldActive = true; st.confirmedAC = true
             st.battery = BatteryReading(onBattery: false, percent: 100, isCharging: false)
-            let maxLabel = String(repeating: "w", count: 32)
-            let maxReason = String(repeating: "r", count: ScheduledWakeStore.maxReasonBytes)
+            let maxLabel = String(repeating: "\"", count: 32)
+            let maxReason = String(repeating: "\\", count: ScheduledWakeStore.maxReasonBytes)
             let maxLeases: [CLIServer.LeaseSnapshot] = (0..<StayLidState.maxCliLeases).map { i in
                 CLIServer.LeaseSnapshot(kind: "keyed", key: String(repeating: "k", count: 56) + String(format: "%08d", i),
                                         incarnation: String(repeating: "a", count: 32), label: maxLabel, pid: pid_t(10000 + i),
@@ -5528,14 +5534,17 @@ enum ShellChecks {
                                         coverageIncomplete: true, acScoped: true)
             }
             let maxWakeRecs: [(record: ScheduledWakeRecord, osPresent: Bool?)] = (0..<(ScheduledWakeStore.maxLoadedActiveRecords + ScheduledWakeStore.maxHistoryRecords)).map { i in
-                (ScheduledWakeRecord(id: String(format: "wake-%012x", i), targetEpochSec: 1_796_900_000 + Int64(i * 60),
+                (ScheduledWakeRecord(id: String(repeating: "w", count: 40) + String(format: "%08d", i), targetEpochSec: 1_796_900_000 + Int64(i * 60),
                                      holdSec: 3600, label: maxLabel, owner: "io.github.h4ha.staylid.uid.501",
                                      status: i < 9 ? .scheduled : .declined, reason: maxReason,
                                      createdAt: 1_796_800_000, resolvedAt: 1_796_850_000), true)
             }
             let typedJSON = StatusJSONBuilder.encode(state: st, leases: maxLeases, admissionGeneration: 99, confirmedAC: true, scheduledWakeRecords: maxWakeRecs, now: 1_796_900_100)
             let dictJSON = StatusJSONBuilder.encode(state: st, leases: maxLeases, admissionGeneration: 99, confirmedAC: true, scheduledWakes: maxWakeRecs.map { $0.record.toJSONObject(osPresent: $0.osPresent) }, now: 1_796_900_100)
-            let maxFrameBoundOK = (typedJSON == dictJSON) && typedJSON.utf8.count < CLIProtocol.maxReplyBytes
+            let typedObject = (try? JSONSerialization.jsonObject(with: Data(typedJSON.utf8))) as? NSDictionary
+            let dictObject = (try? JSONSerialization.jsonObject(with: Data(dictJSON.utf8))) as? NSDictionary
+            let maxFrameBoundOK = typedObject != nil && typedObject == dictObject
+                && typedJSON.utf8.count <= CLIProtocol.maxReplyBytes
 
             // 3. 2,000-sample ISO-8601 format <-> parse bijectivity + invalid calendar rejection oracle
             var isoOK = true
@@ -5556,8 +5565,26 @@ enum ShellChecks {
             let badDates = ["2026-02-29T12:00:00Z", "2100-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-12-09T12:00:00", "2026-12-09T24:00:00Z", "2026-12-09T12:00:00+25:00"]
             for bd in badDates where ScheduledWakeStore.parseStrictISO8601(bd) != nil { isoOK = false }
             if ScheduledWakeStore.parseStrictISO8601("2024-02-29T23:59:59.123456Z") == nil { isoOK = false }
-            sCheck("Check 51: Wire framing 512B/1024B CRLF fuzzer, FastJSONWriter vs JSONSerialization bijectivity, <64KiB max-payload proof & 2,000-sample ISO-8601 oracle",
-                   framingOK && jsonOK && maxFrameBoundOK && isoOK)
+            if ScheduledWakeStore.parseStrictISO8601("\u{00A0}2024-02-29T23:59:59.123456Z\u{00A0}") != ScheduledWakeStore.parseStrictISO8601("2024-02-29T23:59:59Z") { isoOK = false }
+            var pairs: [String] = []
+            let validWire = CLIProtocol.parseWireKV(" key=alpha ttl=30 -- \"夜间\"\\ 🚀 "[...], allowLabel: true, rejectDuplicates: true) { key, value in
+                pairs.append("\(key)=\(value)")
+                return nil
+            }
+            var unicodePairs: [String] = []
+            let unicodeWire = CLIProtocol.parseWireKV("\u{3000}key=alpha\u{3000}"[...], allowLabel: true, rejectDuplicates: true) { key, value in
+                unicodePairs.append("\(key)=\(value)")
+                return nil
+            }
+            let malformedWire = ["=alpha", "key=", "key", "key=a key=b", "key=a --"]
+            let wireKVOK = validWire.error == nil && validWire.label == "\"夜间\"\\ 🚀"
+                && pairs == ["key=alpha", "ttl=30"]
+                && unicodeWire.error == nil && unicodePairs == ["key=alpha"]
+                && malformedWire.allSatisfy {
+                    CLIProtocol.parseWireKV($0[...], allowLabel: true, rejectDuplicates: true) { _, _ in nil }.error == "ERR usage"
+                }
+            sCheck("Check 51: Wire framing 512B/1024B CRLF fuzzer, FastJSONWriter vs JSONSerialization bijectivity, <=64KiB max-payload proof, parseWireKV & 2,000-sample ISO-8601 oracle",
+                   framingOK && jsonOK && maxFrameBoundOK && isoOK && wireKVOK)
         }
 
         // Check 52: Randomized CLIServer ownership-generation monotonicity & ProcessScopeWatcher listPIDs/self-watch invariants
@@ -5570,16 +5597,21 @@ enum ShellChecks {
             func rnd() -> UInt64 { rng &+= 0x9e3779b97f4a7c15; var z = rng; z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9; return z ^ (z >> 27) }
             var monoOK = true
             var prevOwnerGen = srv.currentOwnershipGeneration()
-            var prevLeaseGen = srv.currentLeaseGeneration()
+            let initialLeaseGen = srv.currentLeaseGeneration()
+            var previouslyOwned = false
             for _ in 0..<100 {
                 let awake = (rnd() & 1) == 1
                 let nonCli = (rnd() & 1) == 1
                 let wakeHold = (rnd() & 1) == 1
                 let evict = (rnd() & 3) == 0
                 let snap = srv.syncAppOwnership(isAwake: awake, hasNonCLIOwner: nonCli || wakeHold, isLingering: false, isPaused: !awake && (rnd() & 1) == 1, isBusy: false, wakeHoldActive: wakeHold, hasNonWakeNonCLIOwner: nonCli, evictAcScopedLeases: evict)
-                if snap.ownershipGeneration < prevOwnerGen || snap.generation < prevLeaseGen { monoOK = false; break }
-                prevOwnerGen = snap.ownershipGeneration; prevLeaseGen = snap.generation
-                if evict && snap.acScopedCount != 0 { monoOK = false; break }
+                let owned = nonCli || wakeHold
+                let expectedOwnerGen = previouslyOwned || !owned ? prevOwnerGen : prevOwnerGen &+ 1
+                if snap.ownershipGeneration != expectedOwnerGen || snap.generation != initialLeaseGen || snap.acScopedCount != 0 {
+                    monoOK = false; break
+                }
+                prevOwnerGen = snap.ownershipGeneration
+                previouslyOwned = owned
             }
             // ProcessScopeWatcher.listPIDs scratch-reuse equivalence + errno handling + self-watch exclusion
             var listOK = true
@@ -5673,7 +5705,25 @@ enum ShellChecks {
                     if reloaded.allRecords() != after { storeInvariantsOK = false; break }
                 }
             }
-            // Verify InteractiveWakeSchedulerBackend default adminRunner does not touch Alerts.dismissSurface/modalDepth off-main
+            let capURL = URL(fileURLWithPath: dir).appendingPathComponent("cap.json")
+            let capStore = ScheduledWakeStore(fileURL: capURL)
+            let capOK: Bool = {
+                guard case .success(let first) = capStore.addValidatedRecord(targetEpochSec: baseNow + 600, holdSec: 300, label: "reserved", owner: owner, nowEpochSec: baseNow),
+                      case .success = capStore.reserveRecord(id: first.id, owner: owner, nowEpochSec: baseNow) else { return false }
+                for i in 0..<8 {
+                    guard case .success = capStore.createPendingAdd(targetEpochSec: baseNow + 720 + Int64(i * 120), holdSec: 300, label: "quota", owner: owner, nowEpochSec: baseNow) else { return false }
+                }
+                let nine = capStore.allRecords()
+                guard nine.count == 9, ScheduledWakeStore(fileURL: capURL).allRecords() == nine,
+                      case .failure(.quotaExceeded) = capStore.createPendingAdd(targetEpochSec: baseNow + 1800, holdSec: 300, label: "overflow", owner: ScheduledWakeStore.ownerForUID(getuid() ^ 1), nowEpochSec: baseNow),
+                      capStore.allRecords() == nine else { return false }
+                let tenth = ScheduledWakeRecord(id: "overflow-test", targetEpochSec: baseNow + 1800, holdSec: 300, label: "overflow", owner: owner,
+                                                status: .reserved, reason: nil, createdAt: baseNow, resolvedAt: baseNow)
+                guard let invalid = try? JSONEncoder().encode(nine + [tenth]),
+                      (try? invalid.write(to: capURL, options: .atomic)) != nil else { return false }
+                return ScheduledWakeStore(fileURL: capURL).allRecords().isEmpty
+            }()
+            // Verify InteractiveWakeSchedulerBackend fails closed off-main when helper path is missing without touching Alerts
             var dismissTouched = false
             let prevDismiss = Alerts.dismissSurface
             Alerts.dismissSurface = { dismissTouched = true }
@@ -5682,14 +5732,16 @@ enum ShellChecks {
             var modalDepthWasZero = false
             DispatchQueue.global().async {
                 let backend = InteractiveWakeSchedulerBackend(executablePathProvider: { nil })
-                _ = backend.scheduleWake(targetEpochSec: baseNow + 600, owner: owner)
-                modalDepthWasZero = (Alerts.modalDepth == 0)
+                let result = backend.scheduleWake(targetEpochSec: baseNow + 600, owner: owner)
+                if case .failure(.failed("privileged_helper_unavailable")) = result {
+                    modalDepthWasZero = !Thread.isMainThread && Alerts.modalDepth == 0
+                }
                 bgDone.signal()
             }
-            _ = bgDone.wait(timeout: .now() + .seconds(2))
-            let offMainSafeOK = !dismissTouched && modalDepthWasZero
-            sCheck("Check 53: 300-step ScheduledWakeStore journal bijectivity & 9-record writer/loader cap prover + AppKit-free off-main backend check",
-                   storeInvariantsOK && offMainSafeOK)
+            let completed = bgDone.wait(timeout: .now() + .seconds(2)) == .success
+            let offMainSafeOK = completed && !dismissTouched && modalDepthWasZero
+            sCheck("Check 53: 300-step ScheduledWakeStore journal bijectivity & 9-record writer/loader cap prover + off-main missing-helper refusal",
+                   storeInvariantsOK && capOK && offMainSafeOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

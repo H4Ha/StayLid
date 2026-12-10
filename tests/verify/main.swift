@@ -313,6 +313,12 @@ func runRegressionScenarios() {
         h.s.shouldRestoreOnLaunch = true; h.s.deadline = h.now + 3; h.s.timerTotalDuration = 600; h.failNextPmset = 1
         h.relaunch(lid: false, sleep: false)
         check("S65 first restore failed and retry pending", !h.s.isOn && h.s.pendingRestore != nil && h.s.deadline != nil)
+        h.s.confirmedAC = true
+        let priorRestore = h.s.pendingRestore
+        let wakeEffects = StayLidCore.reduce(&h.s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: h.now)
+        check("S65 scheduled wake cannot replace pending user restore",
+              h.s.userHeld && h.s.pendingRestore == priorRestore && !h.s.isBusy
+              && !h.s.wakeHoldActive && !wakeEffects.contains(.setSleepDisabled(true)))
         h.now += 3.5; _ = h.send(.timerTick)
         check("S65 timer expiring in retry gap cancels restore", !h.s.isOn && h.s.pendingRestore == nil && !h.s.shouldRestoreOnLaunch && h.s.deadline == nil)
         _ = h.send(.restoreRetryFired(ruleAvailable: true)); h.advance(5)
@@ -1935,7 +1941,7 @@ struct NullSink: StayLidEffectSink {
 }
 
 @inline(__always)
-func checkEventAndEffectInvariants(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: EffectMask, now: TimeInterval) -> UInt8 {
+func checkEventAndEffectInvariants(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: EffectMask, now: TimeInterval, lingerNow: TimeInterval) -> UInt8 {
     let b = before
     let a = after
     if fx.bits != 0 {
@@ -1965,7 +1971,7 @@ func checkEventAndEffectInvariants(before: StayLidState, event: StayLidEvent, af
                         if case .disabling(.thermal, _)? = b.op { return 23 }
                     }
                 }
-                if b.cliLingerDeadline != nil && b.cliLingerDeadline! <= now && !a.userHeld && a.cliLeaseCount == 0 && a.scheduleHeldWindowID == nil && !a.wakeHoldActive { return 60 }
+                if b.cliLingerDeadline != nil && b.cliLingerDeadline! <= lingerNow && !a.userHeld && a.cliLeaseCount == 0 && a.scheduleHeldWindowID == nil && !a.wakeHoldActive { return 60 }
             }
         }
         if fx.has(EffectMask.lockScreen) {
@@ -2075,7 +2081,8 @@ func checkEventAndEffectInvariants(before: StayLidState, event: StayLidEvent, af
         }
     }
     if b.cliLingerDeadline != nil, case .disabling(let r, _)? = a.op, (r == .battery || r == .thermal), a.cliLingerDeadline != nil { return 61 }
-    if b.cliLingerDeadline == nil, let dl = a.cliLingerDeadline, dl > now + StayLidState.maxCliLingerSeconds + 1e-6 { return 79 }
+    if b.cliLingerDeadline == nil, let deadline = a.cliLingerDeadline,
+       deadline > lingerNow + StayLidState.maxCliLingerSeconds + 1e-6 { return 79 }
     return 0
 }
 
@@ -2089,6 +2096,7 @@ func checkAfterStateInvariants(_ a: StayLidState, beforeUninstalled: Bool) -> UI
     if a.dimFailures < 0 || a.dimFailures > StayLidState.maxDimFailures { return 56 }
     if let ls = a.lastSession, ls.durationSeconds < 0 { return 57 }
     if a.acScopedCliLeaseCount < 0 || a.acScopedCliLeaseCount > a.cliLeaseCount { return 65 }
+    if a.lidClosedSeenWhileArmed && !a.autoOffOnLidOpen && !a.pendingAutoOffOnEnable { return 45 }
 
     // Uninstalled branch (rare)
     if a.uninstalled {
@@ -2096,6 +2104,11 @@ func checkAfterStateInvariants(_ a: StayLidState, beforeUninstalled: Bool) -> UI
         if a.isOn && a.pauseReason != nil { return 14 }
         if a.cliLeaseCount > 0 || a.acScopedCliLeaseCount > 0 || a.wakeHoldActive || a.cliLingerDeadline != nil || a.lidClosedSeenDuringLinger || a.cliLingerAcScoped || a.ownerlessDisableFailedReason != nil || a.disableRetryAt != nil || a.disableRetryAttempt != 0 || a.manualDimActive || a.autoOffOnLidOpen || a.schedule.enabled || a.keepDisplayAwakeWhileOpen || a.displayAssertionHeld || a.lastSession != nil || a.unownedEnableReason != nil || a.pendingAutoOffOnEnable || a.pendingManualDimOnEnable || a.pendingTimerDurationOnEnable != nil || a.pendingTimerDeadlineOnEnable != nil { return 30 }
         if a.terminating && (a.isOn || a.isBusy || a.idleAssertionHeld || a.displayAssertionHeld || a.powerWatcherActive || a.lidWatcherActive || a.pendingDimAt != nil || a.pendingRestore != nil || a.timerRetryAt != nil || a.scheduleHeldWindowID != nil || a.dimFailures > 0 || a.sessionStartedAt != nil) { return 53 }
+        if a.timerRetryAt != nil && (!a.isOn || a.deadline == nil || a.terminating) { return 47 }
+        if a.pendingRestore != nil && (a.isOn || a.isBusy || a.terminating) { return 48 }
+        if a.pendingDimAt != nil && !a.canDimNow { return 49 }
+        if a.sessionStartedAt != nil && (!a.isOn || a.terminating) { return 50 }
+        if !a.terminating && a.dimFailures != 0 && !a.isOn { return 56 }
         return 0
     }
 
@@ -2161,7 +2174,7 @@ func checkAfterStateInvariants(_ a: StayLidState, beforeUninstalled: Bool) -> UI
     if a.autoOffOnLidOpen {
         if a.shouldRestoreOnLaunch { return 36 }
         if !a.userHeld { return 50 }
-    } else if a.lidClosedSeenWhileArmed && !a.pendingAutoOffOnEnable { return 45 }
+    }
     if let held = a.scheduleHeldWindowID {
         if held == a.suppressedScheduleWindowID { return 37 }
         if !a.schedule.isValid || a.currentScheduleWindowID != held || (a.schedule.acOnly && a.battery?.onBattery != false) { return 38 }
@@ -2189,9 +2202,9 @@ func checkAfterStateInvariants(_ a: StayLidState, beforeUninstalled: Bool) -> UI
 }
 
 @inline(__always)
-func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: EffectMask, now: TimeInterval) -> UInt8 {
-    let c1 = checkEventAndEffectInvariants(before: before, event: event, after: after, fx: fx, now: now)
-    if c1 != 0 { return c1 }
+func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: StayLidState, fx: EffectMask, now: TimeInterval, lingerNow: TimeInterval? = nil) -> UInt8 {
+    let code = checkEventAndEffectInvariants(before: before, event: event, after: after, fx: fx, now: now, lingerNow: lingerNow ?? now)
+    if code != 0 { return code }
     return checkAfterStateInvariants(after, beforeUninstalled: before.uninstalled)
 }
 
@@ -3307,7 +3320,12 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let wall0: TimeInterval = 1_700_000_000
         let mono0: TimeInterval = 10_000
         let lingerSec = TimeInterval(10 + rng.int(590))
-        _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: lingerSec), now: wall0, lingerNow: mono0)
+        let beforeRelease = s
+        let release = StayLidEvent.cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: lingerSec)
+        var releaseEffects = EffectMask()
+        StayLidCore.reduceInto(&s, event: release, now: wall0, lingerNow: mono0, sink: &releaseEffects)
+        let releaseCode = checkStepInvariantsCode(before: beforeRelease, event: release, after: s, fx: releaseEffects, now: wall0, lingerNow: mono0)
+        guard releaseCode == 0 else { propertyFailure = "B57 VIOLATED: \(invariantMessage(releaseCode))"; return }
         guard let dl = s.cliLingerDeadline, dl == mono0 + lingerSec else {
             propertyFailure = "B57 VIOLATED: linger deadline not anchored to monotonic clock"; return
         }
@@ -3382,6 +3400,11 @@ func runPropertyTests(traceCount: Int = 25_000) {
         guard s.confirmedAC == expected else {
             propertyFailure = "B60 VIOLATED: hardwareSampled confirmedAC=\(s.confirmedAC) expected=\(expected)"; return
         }
+        let batteryConfirmation: Bool? = rng.bool() ? explicit : nil
+        _ = StayLidCore.reduce(&s, event: .batteryChanged(bat, ruleAvailable: true, confirmedAC: batteryConfirmation), now: 5001)
+        guard s.confirmedAC == (batteryConfirmation == true && bat?.onBattery != true) else {
+            propertyFailure = "B60 VIOLATED: batteryChanged accepted unconfirmed AC"; return
+        }
         helperChecks += 1
     }
     // B61: Selective AC-scoped eviction preserves concurrent regular owners (user / schedule / regular CLI)
@@ -3390,15 +3413,16 @@ func runPropertyTests(traceCount: Int = 25_000) {
         s.isOn = true; s.lidWatcherActive = true; s.powerWatcherActive = true
         s.battery = BatteryReading(onBattery: false, percent: 100); s.confirmedAC = true
         s.thermalGuardEnabled = false; s.batteryThreshold = 20
-        s.wakeHoldActive = true; s.cliLeaseCount = 2; s.acScopedCliLeaseCount = 1
-        let regOwner = rng.int(3)
+        s.wakeHoldActive = true; s.acScopedCliLeaseCount = 1
+        let regOwner = rng.int(3); s.cliLeaseCount = regOwner == 2 ? 2 : 1
         if regOwner == 0 { s.userHeld = true }
         else if regOwner == 1 { s.schedule = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: false); s.currentScheduleWindowID = 1; s.scheduleHeldWindowID = 1 }
         // regOwner == 2 relies on the 1 regular CLI lease (cliLeaseCount 2 - acScopedCliLeaseCount 1 == 1)
         let trig = rng.int(3)
         let ev: StayLidEvent = trig == 0 ? .powerConfirmationChanged(confirmedAC: false) : (trig == 1 ? .thermalChanged(.critical, ruleAvailable: true) : .batteryChanged(nil, ruleAvailable: true, confirmedAC: false))
         let fx = StayLidCore.reduce(&s, event: ev, now: 5010)
-        guard !s.wakeHoldActive && s.acScopedCliLeaseCount == 0 && s.cliLeaseCount == 1
+        guard !s.wakeHoldActive && s.acScopedCliLeaseCount == 0 && s.cliLeaseCount == (regOwner == 2 ? 1 : 0)
+                && s.userHeld == (regOwner == 0) && s.scheduleHeldWindowID == (regOwner == 1 ? 1 : nil)
                 && s.isOn && !s.isBusy && fx.contains(.dropAcScopedWakeLeases) && !fx.contains(.setSleepDisabled(false)) else {
             propertyFailure = "B61 VIOLATED: selective AC eviction corrupted regular owner (regOwner=\(regOwner), trig=\(trig))"; return
         }
@@ -3429,7 +3453,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
         }
         helperChecks += 1
     }
-    // B63: 5,000-sample randomized DST/multi-timezone DailySchedule + deadlineForClockTime + duration + sanitizer differential oracle (parallel)
+    // B63: 5,000 multi-timezone schedule and clock-deadline differential trials, including 1,000 duration and label trials.
     do {
         let tzIDs = ["America/New_York", "Europe/London", "Australia/Sydney", "Asia/Shanghai", "UTC", "Pacific/Auckland"]
         let dstAnchors: [TimeInterval] = [

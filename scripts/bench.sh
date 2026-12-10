@@ -40,61 +40,62 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "micro" ]; then
     cat > "$TMP_DIR/main.swift" <<'EOF'
 import Foundation
 
-@inline(never) func sink(_ x: Int) { _ = x }
-
-func measure(_ name: String, iters: Int, baselineNs: Double? = nil, _ body: () -> Int) {
+func measure(_ name: String, iters: Int, _ body: () -> Int) {
     var acc = 0
     for _ in 0..<min(1000, max(10, iters / 10)) { acc &+= body() }
     let t0 = DispatchTime.now().uptimeNanoseconds
     for _ in 0..<iters { acc &+= body() }
     let t1 = DispatchTime.now().uptimeNanoseconds
-    sink(acc)
     let totalMs = Double(t1 - t0) / 1_000_000.0
     let nsPerOp = Double(t1 - t0) / Double(iters)
     let padded = name.padding(toLength: 42, withPad: " ", startingAt: 0)
-    if let base = baselineNs {
-        print("  \(padded) " + String(format: "%10.1f ns/op  (%7.2f ms / %d iters)  [%.1fx vs v1.4.0 %.1f ns]",
-                     nsPerOp, totalMs, iters, base / max(0.1, nsPerOp), base))
-    } else {
-        print("  \(padded) " + String(format: "%10.1f ns/op  (%7.2f ms / %d iters)", nsPerOp, totalMs, iters))
-    }
+    print("  \(padded) " + String(format: "%10.1f ns/op  (%7.2f ms / %d iters)", nsPerOp, totalMs, iters))
+    print("  \(name) checksum=\(acc)")
 }
 
-measure("ScheduledWakeStore.formatISO8601UTC", iters: 100_000, baselineNs: 9971.4) {
-    ScheduledWakeStore.formatISO8601UTC(1_796_900_000).utf8.count
+let pidMod = Int(ProcessInfo.processInfo.processIdentifier % 59)
+let epoch = 1_796_900_000 + Int64(pidMod)
+measure("ScheduledWakeStore.formatISO8601UTC", iters: 100_000) {
+    Int(ScheduledWakeStore.formatISO8601UTC(epoch).utf8.dropFirst(17).first ?? 0)
 }
 
-measure("ScheduledWakeStore.parseStrictISO8601", iters: 100_000, baselineNs: 553.2) {
-    Int(ScheduledWakeStore.parseStrictISO8601("2026-12-09T18:30:45+08:00") ?? 0)
+let isoSample = String(ScheduledWakeStore.formatISO8601UTC(epoch).dropLast()) + "+08:00"
+measure("ScheduledWakeStore.parseStrictISO8601", iters: 100_000) {
+    Int(ScheduledWakeStore.parseStrictISO8601(isoSample) ?? 0)
 }
 
 var st = StayLidState()
 st.isOn = true; st.userHeld = true; st.wakeHoldActive = true; st.confirmedAC = true
 st.battery = BatteryReading(onBattery: false, percent: 87, isCharging: true, minutesRemaining: 42)
-let leases: [CLIServer.LeaseSnapshot] = (0..<32).map { i in
+let wallEpoch = Double(epoch)
+let intEpoch = Int(epoch)
+let leases: [CLIServer.LeaseSnapshot] = (0..<32).map { (i: Int) -> CLIServer.LeaseSnapshot in
     CLIServer.LeaseSnapshot(kind: "keyed", key: "lease-bench-\(i)", incarnation: "0123456789abcdef0123456789abcdef",
                             label: "build-job-\(i)", pid: pid_t(1000 + i), slidingRemainingSec: 300, hardRemainingSec: 3600,
-                            lingerSec: 60, acquiredAtWall: 1_796_900_000, coverageIncomplete: false, acScoped: i % 2 == 0)
+                            lingerSec: 60, acquiredAtWall: intEpoch, coverageIncomplete: false, acScoped: i % 2 == 0)
 }
-let wakeRecords: [(record: ScheduledWakeRecord, osPresent: Bool?)] = (0..<73).map { i in
-    let r = ScheduledWakeRecord(id: String(format: "wake-%012x", i), targetEpochSec: 1_796_900_000 + Int64(i * 600),
+let wakeRecords: [(record: ScheduledWakeRecord, osPresent: Bool?)] = (0..<73).map { (i: Int) -> (record: ScheduledWakeRecord, osPresent: Bool?) in
+    let active = i < 9
+    let r = ScheduledWakeRecord(id: String(format: "wake-%012x", i), targetEpochSec: epoch + Int64(i * 600),
                                 holdSec: 300, label: "nightly-job-\(i)", owner: "io.github.h4ha.staylid.uid.501",
-                                status: i < 8 ? .scheduled : .fired, reason: i < 8 ? nil : "completed",
-                                createdAt: 1_796_800_000, resolvedAt: i < 8 ? nil : 1_796_850_000)
-    return (r, i < 8)
+                                status: active ? .scheduled : .fired, reason: active ? nil : "completed",
+                                createdAt: epoch - 100_000, resolvedAt: active ? nil : epoch - 50_000)
+    return (r, active)
 }
 
-measure("StatusJSONBuilder.encode(32L+73W, typed)", iters: 2_000, baselineNs: 2225877.6) {
-    StatusJSONBuilder.encode(state: st, leases: leases, admissionGeneration: 42, confirmedAC: true,
-                             scheduledWakeRecords: wakeRecords, now: 1_796_900_100).utf8.count
+measure("StatusJSONBuilder.encode(32L+73W, typed)", iters: 2_000) {
+    let encoded = StatusJSONBuilder.encode(state: st, leases: leases, admissionGeneration: 42, confirmedAC: true,
+                                           scheduledWakeRecords: wakeRecords, now: wallEpoch + 100)
+    return encoded.utf8.count &+ Int(encoded.utf8.last ?? 0)
 }
 
-measure("StayLidCore.parseDurationSeconds", iters: 200_000, baselineNs: 54.3) {
-    StayLidCore.parseDurationSeconds("2h30m15s") ?? 0
+let durSample = "2h30m\(10 + (pidMod % 49))s"
+measure("StayLidCore.parseDurationSeconds", iters: 200_000) {
+    StayLidCore.parseDurationSeconds(durSample) ?? 0
 }
 
 var scratch = [pid_t](repeating: 0, count: 256)
-measure("ProcessScopeWatcher.listPIDs(128, scratch)", iters: 50_000, baselineNs: 1013.1) {
+measure("ProcessScopeWatcher.listPIDs(128, scratch)", iters: 50_000) {
     let res = ProcessScopeWatcher.listPIDs(target: 42, scratch: &scratch, initialCapacity: 256) { _, buf, bytes in
         let n = min(128, Int(bytes) / MemoryLayout<pid_t>.stride)
         if let p = buf?.assumingMemoryBound(to: pid_t.self) {
@@ -102,18 +103,21 @@ measure("ProcessScopeWatcher.listPIDs(128, scratch)", iters: 50_000, baselineNs:
         }
         return Int32(n)
     }
-    if case .pids(let list) = res { return list.count }
+    if case .pids(let list) = res { return list.count &+ Int(list.last ?? 0) }
     return 0
 }
 
-let wireSample = "key=build-1 ttl=600 max_ttl=3600 linger=60 json=1 -- compile-all"[...]
+let wireSample = "key=build-\(pidMod) ttl=600 max_ttl=3600 linger=60 json=1 -- compile-all"[...]
 measure("CLIProtocol.parseWireKV(5 pairs+label)", iters: 200_000) {
     var hits = 0
-    _ = CLIProtocol.parseWireKV(wireSample, allowLabel: true, rejectDuplicates: true) { _, _ in hits &+= 1; return nil }
-    return hits
+    let res = CLIProtocol.parseWireKV(wireSample, allowLabel: true, rejectDuplicates: true) { k, v in
+        hits &+= k.utf8.count &+ v.utf8.count
+        return nil
+    }
+    return hits &+ res.label.utf8.count
 }
 EOF
-    swiftc -O \
+    swiftc -O -swift-version 5 -warnings-as-errors \
         -framework Cocoa -framework IOKit -framework Carbon -framework ServiceManagement -framework UserNotifications \
         "$ROOT/Sources/StayLidCore.swift" "$TMP_DIR/shell_lib.swift" "$TMP_DIR/main.swift" \
         -o "$TMP_DIR/bench-micro"
