@@ -1,5 +1,5 @@
 // ============================================================
-//  StayLid v1.3.0 Model-Check & Property-Based Test Engine
+//  StayLid v1.3.1 Model-Check & Property-Based Test Engine
 //  (Compiled directly with Sources/StayLidCore.swift)
 //
 //  1. Deterministic regression scenarios S1–S117 (virtual clock)
@@ -3682,7 +3682,7 @@ let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.3.0 Verification Report ===")
+print("=== StayLid v1.3.1 Verification Report ===")
 print(String(format: "1. Regression Scenarios (S1–S121): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
 print(String(format: "2. Property-Based Tests (B1–B50, I1–I63): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",

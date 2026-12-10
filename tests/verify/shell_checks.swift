@@ -1564,7 +1564,7 @@ enum ShellChecks {
             let snap = CLIServer.LeaseSnapshot(kind: "keyed", key: "claude-8f3a12", incarnation: "4f9c2a1b8e7d6c5a0123456789abcdef",
                                                label: "claude-code", pid: 48210, slidingRemainingSec: 542, hardRemainingSec: 13920,
                                                lingerSec: 60, acquiredAtWall: 1_796_860_800)
-            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.3.0", now: 1_796_860_800, lingerNow: 500)
+            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.3.1", now: 1_796_860_800, lingerNow: 500)
             var schemaOK = false
             if let data = json1.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1573,15 +1573,17 @@ enum ShellChecks {
                let bat = obj["battery"] as? [String: Any],
                let thm = obj["thermal"] as? [String: Any] {
                 schemaOK = (obj["schema_version"] as? Int) == 1
-                    && (obj["version"] as? String) == "1.3.0"
+                    && (obj["version"] as? String) == "1.3.1"
                     && (obj["status"] as? String) == "active"
                     && (obj["wants_awake"] as? Bool) == true
+                    && (obj["coverage_incomplete"] as? Bool) == false
                     && (obj["admission_generation"] as? Int) == 7
                     && (owners["cli_leases"] as? Int) == 1
                     && (owners["cli_lingering"] as? Bool) == true
                     && (obj["linger_remaining_sec"] as? Int) == 42
                     && (first["incarnation"] as? String) == "4f9c2a1b8e7d6c5a0123456789abcdef"
                     && (first["hard_remaining_sec"] as? Int) == 13920
+                    && first["coverage_incomplete"] == nil
                     && (bat["confirmed_ac"] as? Bool) == true
                     && (thm["level"] as? String) == "nominal"
             }
@@ -1602,7 +1604,7 @@ enum ShellChecks {
                     }
                     let atomSnap = srv.snapshotStatusLeases()
                     var idleState = StayLidState(); idleState.isOn = false; idleState.cliLeaseCount = 0
-                    let jsonPend = StatusJSONBuilder.encode(state: idleState, leases: atomSnap.leases, admissionGeneration: atomSnap.generation, confirmedAC: true, version: "1.3.0", now: 1_796_860_800, lingerNow: 500)
+                    let jsonPend = StatusJSONBuilder.encode(state: idleState, leases: atomSnap.leases, admissionGeneration: atomSnap.generation, confirmedAC: true, version: "1.3.1", now: 1_796_860_800, lingerNow: 500)
                     if let data = jsonPend.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let owners = obj["owners"] as? [String: Any],
@@ -1618,7 +1620,7 @@ enum ShellChecks {
             }
 
             var sRec = StayLidState(); sRec.isOn = true; sRec.ownerlessDisableFailedReason = .cli; sRec.disableRetryAttempt = 2; sRec.disableRetryAt = 1_796_860_805
-            let jsonRec = StatusJSONBuilder.encode(state: sRec, leases: [], admissionGeneration: 9, confirmedAC: false, version: "1.3.0", now: 1_796_860_800)
+            let jsonRec = StatusJSONBuilder.encode(state: sRec, leases: [], admissionGeneration: 9, confirmedAC: false, version: "1.3.1", now: 1_796_860_800)
             var recVisibleOK = false
             if let data = jsonRec.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1634,6 +1636,748 @@ enum ShellChecks {
 
             sCheck("Check 22: STATUS JSON schema v1, atomic pending-admission snapshot, disable_recovery visibility & zero sudoers expansion",
                    schemaOK && pendingStatusOK && recVisibleOK && dispatchAndRuleOK)
+        }
+
+        // 23. staylid watch CLI argument parsing & validation (--tree before/after pid, --pgid, conflict exit 2, invalid PID/PGID/linger)
+        do {
+            let pSingle = CLIClient.parseWatchArgs(["12345"])
+                == CLIClient.WatchConfig(scope: .pid(12345), label: "pid 12345", lingerRaw: nil)
+            let pTreeBefore = CLIClient.parseWatchArgs(["--tree", "12345", "--label", "build", "--linger", "60s"])
+                == CLIClient.WatchConfig(scope: .tree(12345), label: "build", lingerRaw: "60s")
+            let pTreeAfter = CLIClient.parseWatchArgs(["12345", "--tree"])
+                == CLIClient.WatchConfig(scope: .tree(12345), label: "tree 12345", lingerRaw: nil)
+            let pTreeMixed = CLIClient.parseWatchArgs(["12345", "--label", "x", "--tree", "--linger", "0"])
+                == CLIClient.WatchConfig(scope: .tree(12345), label: "x", lingerRaw: "0")
+            let pPgid = CLIClient.parseWatchArgs(["--pgid", "54321", "--label", "workers", "--linger", "30s"])
+                == CLIClient.WatchConfig(scope: .pgid(54321), label: "workers", lingerRaw: "30s")
+            let pPgidLabelFirst = CLIClient.parseWatchArgs(["--label", "grp", "--pgid", "54321"])
+                == CLIClient.WatchConfig(scope: .pgid(54321), label: "grp", lingerRaw: nil)
+
+            let rejectConflicts = CLIClient.parseWatchArgs(["--tree", "123", "--pgid", "123"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "123", "--tree"]) == nil
+                && CLIClient.parseWatchArgs(["123", "--tree", "--pgid", "456"]) == nil
+                && CLIClient.parseWatchArgs(["123", "--pgid", "456"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "456", "123"]) == nil
+            let rejectInvalid = CLIClient.parseWatchArgs([]) == nil
+                && CLIClient.parseWatchArgs(["--tree"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid"]) == nil
+                && CLIClient.parseWatchArgs(["0"]) == nil
+                && CLIClient.parseWatchArgs(["1"]) == nil
+                && CLIClient.parseWatchArgs(["-5"]) == nil
+                && CLIClient.parseWatchArgs(["--tree", "0"]) == nil
+                && CLIClient.parseWatchArgs(["--tree", "1"]) == nil
+                && CLIClient.parseWatchArgs(["--tree", "abc"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "0"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "1"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "-10"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "xyz"]) == nil
+                && CLIClient.parseWatchArgs(["123", "456"]) == nil
+                && CLIClient.parseWatchArgs(["--tree", "123", "456"]) == nil
+                && CLIClient.parseWatchArgs(["--tree", "--tree", "123"]) == nil
+                && CLIClient.parseWatchArgs(["--pgid", "123", "--pgid", "456"]) == nil
+                && CLIClient.parseWatchArgs(["123", "--label"]) == nil
+                && CLIClient.parseWatchArgs(["123", "--linger"]) == nil
+                && CLIClient.parseWatchArgs(["123", "--unknown"]) == nil
+
+            let badLingerExit2 = CLIClient.runWatch(
+                config: CLIClient.WatchConfig(scope: .tree(getpid()), label: "bad-linger", lingerRaw: "-5"),
+                socketPath: "/nonexistent/staylid.sock",
+                launchIfNeeded: false,
+                installSignalHandlers: false
+            ) == 2 && CLIClient.runWatch(
+                config: CLIClient.WatchConfig(scope: .pgid(getpgrp()), label: "bad-linger2", lingerRaw: "bogus"),
+                socketPath: "/nonexistent/staylid.sock",
+                launchIfNeeded: false,
+                installSignalHandlers: false
+            ) == 2
+
+            sCheck("Check 23: staylid watch argument parser accepts --tree/--pgid forms and rejects conflicts & invalid PID/PGID/linger with exit 2",
+                   pSingle && pTreeBefore && pTreeAfter && pTreeMixed && pPgid && pPgidLabelFirst
+                       && rejectConflicts && rejectInvalid && badLingerExit2)
+        }
+
+        // 24. Real-process --tree watching: parent-exits-early survival, grandchild chain, and zero-grace HOLD2 0 lease release
+        do {
+            let dir = NSTemporaryDirectory() + "sl24-\(getpid())-\(UUID().uuidString.prefix(6))"
+            let sock = dir + "/cli.sock"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let srv = CLIServer(socketPath: sock)
+            let stateLock = NSLock()
+            var lastLabels: [String] = []
+            var lastDisp: CLIServer.LeaseReleaseDisposition = .none
+            var lastLingerDeadline: TimeInterval? = nil
+            srv.onLeasesChanged = { labels, gen, disp, lingerDl in
+                stateLock.lock()
+                lastLabels = labels; lastDisp = disp; lastLingerDeadline = lingerDl
+                stateLock.unlock()
+                if !labels.isEmpty { srv.resolvePendingLeases(awake: true, generation: gen) }
+            }
+            let started = srv.start()
+            func waitUntil(_ timeout: TimeInterval = 5.0, _ pred: () -> Bool) -> Bool {
+                let dl = Date().addingTimeInterval(timeout)
+                while Date() < dl {
+                    if pred() { return true }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                }
+                return pred()
+            }
+
+            // 24a. Parent spawns child, parent exits early, child stays alive -> lease stays held until child exits (0s grace even with --linger 60s)
+            var parentEarlyExitOK = false
+            do {
+                let parentGate = dir + "/p24a.gate"
+                let childGate = dir + "/c24a.gate"
+                let readyFile = dir + "/r24a.txt"
+                let script = """
+                import os, subprocess, sys, time
+                child_code = "import os, time\\nwhile not os.path.exists(r'\(childGate)'): time.sleep(0.02)\\n"
+                c = subprocess.Popen([sys.executable, "-c", child_code])
+                with open(r'\(readyFile)', 'w') as f:
+                    f.write(f"{os.getpid()} {c.pid}\\n")
+                while not os.path.exists(r'\(parentGate)'):
+                    time.sleep(0.02)
+                """
+                let parent = Process()
+                parent.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                parent.arguments = ["-c", script]
+                parent.standardOutput = FileHandle.nullDevice
+                parent.standardError = FileHandle.nullDevice
+                var childPID: pid_t = 0
+                do {
+                    try parent.run()
+                    let ready = waitUntil { FileManager.default.fileExists(atPath: readyFile) }
+                    if ready, let txt = try? String(contentsOfFile: readyFile, encoding: .utf8) {
+                        let toks = txt.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+                        if toks.count == 2, let cp = Int32(toks[1]) { childPID = cp }
+                    }
+                    var leaseAcquired = false
+                    var watchResult: Int32 = -1
+                    let watchDone = DispatchSemaphore(value: 0)
+                    if started && childPID > 1 {
+                        let pPID = parent.processIdentifier
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(pPID), label: "tree-reparent", lingerRaw: "60s"),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                installSignalHandlers: false,
+                                onLeaseAcquired: {
+                                    stateLock.lock(); leaseAcquired = true; stateLock.unlock()
+                                }
+                            )
+                            stateLock.lock(); watchResult = rc; stateLock.unlock()
+                            watchDone.signal()
+                        }
+                        let gotLease = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return leaseAcquired && srv.snapshotLeases().count == 1
+                        }
+                        // Parent exits early while child stays alive!
+                        FileManager.default.createFile(atPath: parentGate, contents: Data())
+                        parent.waitUntilExit()
+                        let parentGone = waitUntil { ProcessIdentity.live(parent.processIdentifier) == nil }
+                        // Wait > 4 poll intervals to confirm reparented child keeps lease alive!
+                        let holdCheckDeadline = Date().addingTimeInterval(0.30)
+                        while Date() < holdCheckDeadline {
+                            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        }
+                        let stillHeldWhileChildAlive = srv.snapshotLeases().count == 1
+                            && watchDone.wait(timeout: .now()) == .timedOut
+                            && ProcessIdentity.live(childPID) != nil
+
+                        // Now let child exit -> watcher finishes cleanly with 0s grace!
+                        FileManager.default.createFile(atPath: childGate, contents: Data())
+                        let exitedClean = waitUntil { watchDone.wait(timeout: .now()) == .success }
+                        let leaseReleasedZeroGrace = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return srv.snapshotLeases().isEmpty && lastLabels.isEmpty && lastDisp == .none && lastLingerDeadline == nil
+                        }
+                        stateLock.lock(); let rc = watchResult; stateLock.unlock()
+                        parentEarlyExitOK = gotLease && parentGone && stillHeldWhileChildAlive && exitedClean && rc == 0 && leaseReleasedZeroGrace
+                    }
+                } catch {}
+                FileManager.default.createFile(atPath: parentGate, contents: Data())
+                FileManager.default.createFile(atPath: childGate, contents: Data())
+                if childPID > 1 { _ = Darwin.kill(childPID, SIGTERM) }
+                if parent.isRunning { parent.terminate(); parent.waitUntilExit() }
+            }
+
+            // 24b. Grandchild chain (parent -> child -> grandchild): parent & child exit early, grandchild holds lease until exit
+            var grandchildOK = false
+            do {
+                let pGate = dir + "/p24b.gate"
+                let cGate = dir + "/c24b.gate"
+                let gGate = dir + "/g24b.gate"
+                let readyFile = dir + "/r24b.txt"
+                let script = """
+                import os, subprocess, sys, time
+                gc_code = "import os, time\\nwhile not os.path.exists(r'\(gGate)'): time.sleep(0.02)\\n"
+                child_code = (
+                    "import os, subprocess, sys, time\\n"
+                    f"g = subprocess.Popen([sys.executable, '-c', {gc_code!r}])\\n"
+                    f"open(r'\(readyFile)', 'w').write(f'{{os.getppid()}} {{os.getpid()}} {{g.pid}}')\\n"
+                    "while not os.path.exists(r'\(cGate)'): time.sleep(0.02)\\n"
+                )
+                c = subprocess.Popen([sys.executable, "-c", child_code])
+                while not os.path.exists(r'\(pGate)'):
+                    time.sleep(0.02)
+                """
+                let parent = Process()
+                parent.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                parent.arguments = ["-c", script]
+                parent.standardOutput = FileHandle.nullDevice
+                parent.standardError = FileHandle.nullDevice
+                var childPID: pid_t = 0
+                var grandPID: pid_t = 0
+                do {
+                    try parent.run()
+                    let ready = waitUntil { FileManager.default.fileExists(atPath: readyFile) }
+                    if ready, let txt = try? String(contentsOfFile: readyFile, encoding: .utf8) {
+                        let toks = txt.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+                        if toks.count == 3, let cp = Int32(toks[1]), let gp = Int32(toks[2]) {
+                            childPID = cp; grandPID = gp
+                        }
+                    }
+                    var leaseAcquired = false
+                    var watchResult: Int32 = -1
+                    let watchDone = DispatchSemaphore(value: 0)
+                    if started && childPID > 1 && grandPID > 1 {
+                        let pPID = parent.processIdentifier
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(pPID), label: "tree-grandchild", lingerRaw: nil),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                installSignalHandlers: false,
+                                onLeaseAcquired: {
+                                    stateLock.lock(); leaseAcquired = true; stateLock.unlock()
+                                }
+                            )
+                            stateLock.lock(); watchResult = rc; stateLock.unlock()
+                            watchDone.signal()
+                        }
+                        let gotLease = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return leaseAcquired && srv.snapshotLeases().count == 1
+                        }
+                        // Exit parent first, then child; grandchild stays alive
+                        FileManager.default.createFile(atPath: pGate, contents: Data())
+                        parent.waitUntilExit()
+                        FileManager.default.createFile(atPath: cGate, contents: Data())
+                        let parentAndChildGone = waitUntil {
+                            ProcessIdentity.live(parent.processIdentifier) == nil && ProcessIdentity.live(childPID) == nil
+                        }
+                        let holdCheckDeadline = Date().addingTimeInterval(0.25)
+                        while Date() < holdCheckDeadline {
+                            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        }
+                        let heldForGrandchild = srv.snapshotLeases().count == 1
+                            && watchDone.wait(timeout: .now()) == .timedOut
+                            && ProcessIdentity.live(grandPID) != nil
+
+                        // Release grandchild -> lease ends cleanly with 0s grace
+                        FileManager.default.createFile(atPath: gGate, contents: Data())
+                        let finished = waitUntil { watchDone.wait(timeout: .now()) == .success }
+                        let released = waitUntil { srv.snapshotLeases().isEmpty }
+                        stateLock.lock(); let rc = watchResult; stateLock.unlock()
+                        grandchildOK = gotLease && parentAndChildGone && heldForGrandchild && finished && rc == 0 && released
+                    }
+                } catch {}
+                FileManager.default.createFile(atPath: pGate, contents: Data())
+                FileManager.default.createFile(atPath: cGate, contents: Data())
+                FileManager.default.createFile(atPath: gGate, contents: Data())
+                if childPID > 1 { _ = Darwin.kill(childPID, SIGTERM) }
+                if grandPID > 1 { _ = Darwin.kill(grandPID, SIGTERM) }
+                if parent.isRunning { parent.terminate(); parent.waitUntilExit() }
+            }
+
+            srv.stop()
+            sCheck("Check 24: Real-process --tree survives early parent exit/reparenting, tracks grandchild chain & releases with 0s grace",
+                   started && parentEarlyExitOK && grandchildOK)
+        }
+
+        // 25. --tree identity/reused-PID/cross-UID rejection, libproc buffer growth, 256-PID cap & explicit coverage_incomplete status/JSON reporting
+        do {
+            // 25a. Deterministic ProcessIdentity, mismatched-ppid, cross-UID, post-attach race & dead-root reuse rejection
+            var identitySecurityOK = false
+            do {
+                let uid = getuid()
+                let rootID = ProcessIdentity(uid: uid, pid: 1000, birthSec: 100, birthUsec: 1)
+                let rootReusedID = ProcessIdentity(uid: uid, pid: 1000, birthSec: 200, birthUsec: 9)
+                let childID = ProcessIdentity(uid: uid, pid: 1001, birthSec: 101, birthUsec: 2)
+                let unrelatedID = ProcessIdentity(uid: uid, pid: 1002, birthSec: 102, birthUsec: 3)
+                let otherUIDID = ProcessIdentity(uid: uid + 1, pid: 1003, birthSec: 103, birthUsec: 4)
+                let recycledChildID = ProcessIdentity(uid: uid, pid: 1005, birthSec: 205, birthUsec: 6)
+
+                var rootAlive = true
+                var rootRecycled = false
+                var childAlive = true
+                var raceProbeCount = 0
+                var scannedRootAfterRecycle = false
+
+                let hooks = ProcessScopeWatcher.Hooks(
+                    probeProcess: { pid in
+                        switch pid {
+                        case 1000:
+                            if rootAlive { return ProcessBSDInfo(identity: rootID, ppid: 1, pgid: 1000) }
+                            if rootRecycled { return ProcessBSDInfo(identity: rootReusedID, ppid: 1, pgid: 1000) }
+                            return nil
+                        case 1001:
+                            return childAlive ? ProcessBSDInfo(identity: childID, ppid: rootAlive ? 1000 : 1, pgid: 1000) : nil
+                        case 1002:
+                            return ProcessBSDInfo(identity: unrelatedID, ppid: 9999, pgid: 9999) // mismatched ppid!
+                        case 1003:
+                            return ProcessBSDInfo(identity: otherUIDID, ppid: 1000, pgid: 1000) // different UID!
+                        case 1004:
+                            raceProbeCount += 1
+                            // Every probe returns a fresh birthUsec so pre-attach and post-attach identities always diverge (PID recycled mid-attach!)
+                            let changingID = ProcessIdentity(uid: uid, pid: 1004, birthSec: 104, birthUsec: UInt64(raceProbeCount))
+                            return ProcessBSDInfo(identity: changingID, ppid: 1000, pgid: 1000)
+                        case 1005:
+                            return rootRecycled ? ProcessBSDInfo(identity: recycledChildID, ppid: 1000, pgid: 1000) : nil
+                        default:
+                            return nil
+                        }
+                    },
+                    listChildPIDs: { ppid in
+                        if ppid == 1000 {
+                            if rootRecycled {
+                                scannedRootAfterRecycle = true
+                                return .pids([1005])
+                            }
+                            return .pids([1001, 1002, 1003, 1004])
+                        }
+                        return .pids([])
+                    },
+                    listPgrpPIDs: { _ in .pids([]) },
+                    selfUID: { uid },
+                    registerProcKnote: { _, _, _ in 0 }
+                )
+
+                if let w = ProcessScopeWatcher(mode: .tree(1000), maxTrackedPIDs: 256, pollIntervalMs: 20, hooks: hooks) {
+                    let initialExact = w.trackedPIDs == Set([1000, 1001]) && !w.coverageIncomplete
+                    // Root dies and numeric PID 1000 is recycled by an unrelated process with child 1005!
+                    rootAlive = false
+                    rootRecycled = true
+                    w.pollOnce()
+                    let rootRetiredChildKept = w.trackedPIDs == Set([1001]) && !scannedRootAfterRecycle
+                    w.pollOnce()
+                    let neverRediscoveredRoot = w.trackedPIDs == Set([1001]) && !scannedRootAfterRecycle
+                    // Original child exits -> empty!
+                    childAlive = false
+                    w.pollOnce()
+                    let drainedCleanly = w.trackedPIDs.isEmpty && !scannedRootAfterRecycle
+                    w.close()
+                    identitySecurityOK = initialExact && rootRetiredChildKept && neverRediscoveredRoot && drainedCleanly && !w.isOpen
+                }
+            }
+
+            // 25b. Real-process 256-PID default cap check, libproc non-truncating buffer growth, cap hit & coverage_incomplete in STATUS JSON + LEASE_LIST JSON
+            var capAndStatusOK = false
+            do {
+                let defaultCap256 = ProcessScopeWatcher.defaultMaxTrackedPIDs == 256
+                let dir = NSTemporaryDirectory() + "sl25-\(getpid())-\(UUID().uuidString.prefix(6))"
+                let sock = dir + "/cli.sock"
+                defer { try? FileManager.default.removeItem(atPath: dir) }
+                let srv = CLIServer(socketPath: sock)
+                srv.onLeasesChanged = { labels, gen, _, _ in
+                    if !labels.isEmpty { srv.resolvePendingLeases(awake: true, generation: gen) }
+                }
+                let started = srv.start()
+                func waitUntil(_ timeout: TimeInterval = 5.0, _ pred: () -> Bool) -> Bool {
+                    let dl = Date().addingTimeInterval(timeout)
+                    while Date() < dl {
+                        if pred() { return true }
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                    }
+                    return pred()
+                }
+
+                let gate = dir + "/g25.gate"
+                let ready = dir + "/r25.txt"
+                let script = """
+                import os, subprocess, sys, time
+                child_code = "import os, time\\nwhile not os.path.exists(r'\(gate)'): time.sleep(0.02)\\n"
+                kids = [subprocess.Popen([sys.executable, "-c", child_code]) for _ in range(4)]
+                with open(r'\(ready)', 'w') as f:
+                    f.write(" ".join(str(k.pid) for k in kids) + "\\n")
+                while not os.path.exists(r'\(gate)'):
+                    time.sleep(0.02)
+                for k in kids:
+                    k.wait()
+                """
+                let parent = Process()
+                parent.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                parent.arguments = ["-c", script]
+                parent.standardOutput = FileHandle.nullDevice
+                parent.standardError = FileHandle.nullDevice
+                do {
+                    try parent.run()
+                    let isReady = waitUntil { FileManager.default.fileExists(atPath: ready) }
+                    // Verify buffer growth starting from capacity=1 never truncates 4 real children
+                    var bufferGrowthOK = false
+                    var overflowDetectsError = false
+                    if isReady {
+                        if case .pids(let grown) = ProcessScopeWatcher.listPIDs(target: parent.processIdentifier, initialCapacity: 1, maxCapacity: 64, using: proc_listchildpids) {
+                            bufferGrowthOK = grown.count == 4
+                        }
+                        if case .error(let err) = ProcessScopeWatcher.listPIDs(target: parent.processIdentifier, initialCapacity: 1, maxCapacity: 2, using: proc_listchildpids) {
+                            overflowDetectsError = (err == EOVERFLOW)
+                        }
+                    }
+
+                    // Run watch --tree with injectable maxTrackedPIDs = 3 against 5 real processes (1 parent + 4 children)
+                    let warnLock = NSLock()
+                    var warningMsg: String? = nil
+                    var watchRC: Int32 = -1
+                    let doneSem = DispatchSemaphore(value: 0)
+                    if started && isReady {
+                        let pPID = parent.processIdentifier
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(pPID), label: "cap-tree", lingerRaw: nil),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                maxTrackedPIDs: 3,
+                                pollIntervalMs: 40,
+                                installSignalHandlers: false,
+                                onCoverageWarning: { msg in
+                                    warnLock.lock(); warningMsg = msg; warnLock.unlock()
+                                }
+                            )
+                            warnLock.lock(); watchRC = rc; warnLock.unlock()
+                            doneSem.signal()
+                        }
+
+                        // Wait until CLIServer receives COVERAGE_INCOMPLETE over the open HOLD2 socket
+                        let serverRecordedIncomplete = waitUntil {
+                            srv.snapshotLeases().first?.coverageIncomplete == true
+                        }
+                        let snap = srv.snapshotStatusLeases()
+                        var activeState = StayLidState(); activeState.isOn = true; activeState.cliLeaseCount = snap.leases.count
+                        let statusJSON = StatusJSONBuilder.encode(state: activeState, leases: snap.leases, admissionGeneration: snap.generation, confirmedAC: true, version: "1.3.1")
+                        let listJSON = srv.leaseListJSON()
+
+                        var statusFlagOK = false
+                        if let data = statusJSON.data(using: .utf8),
+                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let leases = obj["leases"] as? [[String: Any]], let first = leases.first {
+                            statusFlagOK = (obj["coverage_incomplete"] as? Bool) == true
+                                && (first["coverage_incomplete"] as? Bool) == true
+                        }
+                        var listFlagOK = false
+                        if let data = listJSON.data(using: .utf8),
+                           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                           let first = arr.first {
+                            listFlagOK = (first["coverage_incomplete"] as? Bool) == true
+                        }
+
+                        // Release tree and confirm clean exit
+                        FileManager.default.createFile(atPath: gate, contents: Data())
+                        parent.waitUntilExit()
+                        let watchDone = waitUntil { doneSem.wait(timeout: .now()) == .success }
+                        warnLock.lock(); let wm = warningMsg; let rc = watchRC; warnLock.unlock()
+
+                        // Also confirm libproc error sets coverageIncomplete = true
+                        let uid = getuid()
+                        let errHooks = ProcessScopeWatcher.Hooks(
+                            probeProcess: { pid in pid == 2000 ? ProcessBSDInfo(identity: ProcessIdentity(uid: uid, pid: 2000, birthSec: 1, birthUsec: 1), ppid: 1, pgid: 2000) : nil },
+                            listChildPIDs: { _ in .error(EPERM) },
+                            listPgrpPIDs: { _ in .error(EPERM) },
+                            selfUID: { uid },
+                            registerProcKnote: { _, _, _ in 0 }
+                        )
+                        var errFlagOK = false
+                        if let wErr = ProcessScopeWatcher(mode: .tree(2000), hooks: errHooks) {
+                            errFlagOK = wErr.coverageIncomplete && (wErr.coverageIncompleteReason?.contains("proc_listchildpids") == true)
+                            wErr.close()
+                        }
+
+                        capAndStatusOK = defaultCap256 && bufferGrowthOK && overflowDetectsError
+                            && serverRecordedIncomplete && statusFlagOK && listFlagOK
+                            && wm != nil && watchDone && rc == 0 && errFlagOK
+                    }
+                } catch {}
+                FileManager.default.createFile(atPath: gate, contents: Data())
+                if parent.isRunning { parent.terminate(); parent.waitUntilExit() }
+                srv.stop()
+            }
+
+            sCheck("Check 25: --tree enforces ProcessIdentity/ppid/UID/reused-root guards, non-truncating libproc growth, 256-PID cap & coverage_incomplete JSON",
+                   identitySecurityOK && capAndStatusOK)
+        }
+
+        // 26. Real-process --pgid watching: fork continuity, setsid/setpgid departure drop, empty/nonexistent reject, recycled-PGID refusal & clean signal interrupt
+        do {
+            let dir = NSTemporaryDirectory() + "sl26-\(getpid())-\(UUID().uuidString.prefix(6))"
+            let sock = dir + "/cli.sock"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let srv = CLIServer(socketPath: sock)
+            let stateLock = NSLock()
+            var lastDisp: CLIServer.LeaseReleaseDisposition = .none
+            var lastLingerDeadline: TimeInterval? = nil
+            srv.onLeasesChanged = { labels, gen, disp, lingerDl in
+                stateLock.lock(); lastDisp = disp; lastLingerDeadline = lingerDl; stateLock.unlock()
+                if !labels.isEmpty { srv.resolvePendingLeases(awake: true, generation: gen) }
+            }
+            let started = srv.start()
+            func waitUntil(_ timeout: TimeInterval = 5.0, _ pred: () -> Bool) -> Bool {
+                let dl = Date().addingTimeInterval(timeout)
+                while Date() < dl {
+                    if pred() { return true }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                }
+                return pred()
+            }
+
+            // 26a. Reject empty/nonexistent PGID on attach without acquiring a lease
+            let rejectEmptyPGID = ProcessScopeWatcher(mode: .pgid(999_991)) == nil
+                && CLIClient.runWatch(
+                    config: CLIClient.WatchConfig(scope: .pgid(999_991), label: "empty-pg", lingerRaw: nil),
+                    socketPath: sock,
+                    launchIfNeeded: false,
+                    installSignalHandlers: false
+                ) == 1
+                && srv.snapshotLeases().isEmpty
+
+            // 26b. Real PGID lifecycle:
+            //   leader creates new pgrp G, forks member C1 (stays in G) and detached C2 (calls setsid() -> leaves G).
+            //   leader exits -> C1 forks C3 (in G) and C1 exits -> lease stays held for C3.
+            //   C3 exits while detached C2 is STILL ALIVE -> group G is empty -> watch exits 0 & releases lease with 0s grace!
+            var realPGIDOK = false
+            do {
+                let pGate = dir + "/p26.gate"
+                let c1ForkGate = dir + "/c1fork26.gate"
+                let c3Gate = dir + "/c326.gate"
+                let c2DetachGate = dir + "/c2detach26.gate"
+                let c2DetachedFlag = dir + "/c2detached26.txt"
+                let c2Gate = dir + "/c226.gate"
+                let readyFile = dir + "/r26.txt"
+                let c3ReadyFile = dir + "/r26c3.txt"
+
+                let script = """
+                import os, subprocess, sys, time
+                os.setpgid(0, 0)
+                pgid = os.getpgrp()
+                c2_code = (
+                    "import os, time\\n"
+                    "while not os.path.exists(r'\(c2DetachGate)'): time.sleep(0.02)\\n"
+                    "os.setsid()\\n"
+                    "open(r'\(c2DetachedFlag)', 'w').write(str(os.getpgrp()))\\n"
+                    "while not os.path.exists(r'\(c2Gate)'): time.sleep(0.02)\\n"
+                )
+                c3_code = "import os, time\\nwhile not os.path.exists(r'\(c3Gate)'): time.sleep(0.02)\\n"
+                c1_code = (
+                    "import os, subprocess, sys, time\\n"
+                    "while not os.path.exists(r'\(c1ForkGate)'): time.sleep(0.02)\\n"
+                    f"c3 = subprocess.Popen([sys.executable, '-c', {c3_code!r}])\\n"
+                    f"open(r'\(c3ReadyFile)', 'w').write(str(c3.pid))\\n"
+                )
+                c1 = subprocess.Popen([sys.executable, "-c", c1_code])
+                c2 = subprocess.Popen([sys.executable, "-c", c2_code])
+                with open(r'\(readyFile)', 'w') as f:
+                    f.write(f"{pgid} {c1.pid} {c2.pid}\\n")
+                while not os.path.exists(r'\(pGate)'):
+                    time.sleep(0.02)
+                """
+                let leader = Process()
+                leader.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                leader.arguments = ["-c", script]
+                leader.standardOutput = FileHandle.nullDevice
+                leader.standardError = FileHandle.nullDevice
+                var targetPGID: pid_t = 0
+                var c1PID: pid_t = 0
+                var c2PID: pid_t = 0
+                var c3PID: pid_t = 0
+                do {
+                    try leader.run()
+                    let ready = waitUntil { FileManager.default.fileExists(atPath: readyFile) }
+                    if ready, let txt = try? String(contentsOfFile: readyFile, encoding: .utf8) {
+                        let toks = txt.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+                        if toks.count == 3, let pg = Int32(toks[0]), let p1 = Int32(toks[1]), let p2 = Int32(toks[2]) {
+                            targetPGID = pg; c1PID = p1; c2PID = p2
+                        }
+                    }
+                    var leaseAcquired = false
+                    var watchRC: Int32 = -1
+                    let doneSem = DispatchSemaphore(value: 0)
+                    if started && targetPGID > 1 && c1PID > 1 && c2PID > 1 {
+                        let pg = targetPGID
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .pgid(pg), label: "pgid-live", lingerRaw: "60s"),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                installSignalHandlers: false,
+                                onLeaseAcquired: {
+                                    stateLock.lock(); leaseAcquired = true; stateLock.unlock()
+                                }
+                            )
+                            stateLock.lock(); watchRC = rc; stateLock.unlock()
+                            doneSem.signal()
+                        }
+                        let gotLease = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return leaseAcquired && srv.snapshotLeases().count == 1
+                        }
+                        // Now trigger C2 (already tracked in PGID!) to call setsid() and leave the group
+                        FileManager.default.createFile(atPath: c2DetachGate, contents: Data())
+                        let c2Detached = waitUntil { FileManager.default.fileExists(atPath: c2DetachedFlag) }
+                        // Leader exits while C1 remains in PGID
+                        FileManager.default.createFile(atPath: pGate, contents: Data())
+                        leader.waitUntilExit()
+                        let leaderGone = waitUntil { ProcessIdentity.live(leader.processIdentifier) == nil }
+                        let heldForC1 = srv.snapshotLeases().count == 1 && doneSem.wait(timeout: .now()) == .timedOut
+
+                        // C1 forks C3 in the same PGID and C1 immediately exits
+                        FileManager.default.createFile(atPath: c1ForkGate, contents: Data())
+                        let c3Ready = waitUntil { FileManager.default.fileExists(atPath: c3ReadyFile) }
+                        if c3Ready, let s3 = try? String(contentsOfFile: c3ReadyFile, encoding: .utf8),
+                           let p3 = Int32(s3.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            c3PID = p3
+                        }
+                        let c1Gone = waitUntil { ProcessIdentity.live(c1PID) == nil }
+                        let holdDeadline = Date().addingTimeInterval(0.25)
+                        while Date() < holdDeadline {
+                            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        }
+                        let heldForC3 = srv.snapshotLeases().count == 1
+                            && doneSem.wait(timeout: .now()) == .timedOut
+                            && c3PID > 1 && ProcessIdentity.live(c3PID) != nil
+
+                        // C3 exits while detached C2 (setsid) is STILL ALIVE -> group empties -> watch exits 0!
+                        let c2StillAliveBefore = ProcessIdentity.live(c2PID) != nil
+                        FileManager.default.createFile(atPath: c3Gate, contents: Data())
+                        let finishedWithC2Alive = waitUntil { doneSem.wait(timeout: .now()) == .success }
+                        let c2StillAliveAfter = ProcessIdentity.live(c2PID) != nil
+                        let zeroGraceReleased = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return srv.snapshotLeases().isEmpty && lastDisp == .none && lastLingerDeadline == nil
+                        }
+                        stateLock.lock(); let rc = watchRC; stateLock.unlock()
+                        realPGIDOK = gotLease && c2Detached && leaderGone && heldForC1 && c1Gone && heldForC3
+                            && c2StillAliveBefore && finishedWithC2Alive && c2StillAliveAfter && rc == 0 && zeroGraceReleased
+                    }
+                } catch {}
+                FileManager.default.createFile(atPath: pGate, contents: Data())
+                FileManager.default.createFile(atPath: c1ForkGate, contents: Data())
+                FileManager.default.createFile(atPath: c3Gate, contents: Data())
+                FileManager.default.createFile(atPath: c2DetachGate, contents: Data())
+                FileManager.default.createFile(atPath: c2Gate, contents: Data())
+                if c1PID > 1 { _ = Darwin.kill(c1PID, SIGTERM) }
+                if c2PID > 1 { _ = Darwin.kill(c2PID, SIGTERM) }
+                if c3PID > 1 { _ = Darwin.kill(c3PID, SIGTERM) }
+                if leader.isRunning { leader.terminate(); leader.waitUntilExit() }
+            }
+
+            // 26c. Live member leaving PGID via setpgid is dropped + never adopting recycled PGID + clean interruptFD wakeup
+            var dropAndNoRecycleOK = false
+            do {
+                let uid = getuid()
+                let origLeader = ProcessIdentity(uid: uid, pid: 3000, birthSec: 10, birthUsec: 1)
+                let member = ProcessIdentity(uid: uid, pid: 3001, birthSec: 11, birthUsec: 2)
+                let recycledLeader = ProcessIdentity(uid: uid, pid: 3000, birthSec: 99, birthUsec: 9)
+                var leaderAlive = true
+                var memberInGroup = true
+                var recycledPresent = false
+                var pgrpScanCount = 0
+
+                let hooks = ProcessScopeWatcher.Hooks(
+                    probeProcess: { pid in
+                        switch pid {
+                        case 3000:
+                            if leaderAlive { return ProcessBSDInfo(identity: origLeader, ppid: 1, pgid: 3000) }
+                            if recycledPresent { return ProcessBSDInfo(identity: recycledLeader, ppid: 1, pgid: 3000) }
+                            return nil
+                        case 3001:
+                            return ProcessBSDInfo(identity: member, ppid: 1, pgid: memberInGroup ? 3000 : 3001)
+                        default:
+                            return nil
+                        }
+                    },
+                    listChildPIDs: { _ in .pids([]) },
+                    listPgrpPIDs: { _ in
+                        pgrpScanCount += 1
+                        var out: [pid_t] = []
+                        if leaderAlive || recycledPresent { out.append(3000) }
+                        if memberInGroup { out.append(3001) }
+                        return .pids(out)
+                    },
+                    selfUID: { uid },
+                    registerProcKnote: { _, _, _ in 0 }
+                )
+
+                var noRecycleOK = false
+                if let w = ProcessScopeWatcher(mode: .pgid(3000), pollIntervalMs: 20, hooks: hooks) {
+                    let initBoth = w.trackedPIDs == Set([3000, 3001])
+                    // Original leader exits and recycled leader appears with same PGID=3000 -> must NOT be adopted!
+                    leaderAlive = false
+                    recycledPresent = true
+                    w.pollOnce()
+                    let rejectedRecycledLeader = w.trackedPIDs == Set([3001])
+                    // Remaining member calls setpgid(0, 0) (leaves group 3000) -> dropped & continuity lost!
+                    memberInGroup = false
+                    w.pollOnce()
+                    let emptyAfterLeave = w.trackedPIDs.isEmpty
+                    let scansAtEmpty = pgrpScanCount
+                    // Calling pollOnce again must NEVER re-scan or adopt recycled PGID!
+                    w.pollOnce()
+                    let stayedClosed = w.trackedPIDs.isEmpty && pgrpScanCount == scansAtEmpty
+                    w.close()
+                    noRecycleOK = initBoth && rejectedRecycledLeader && emptyAfterLeave && stayedClosed
+                }
+
+                // Clean interruptFD wakeup closes kqueue & releases lease with 128 + SIGTERM
+                var interruptOK = false
+                var intPipe: [Int32] = [-1, -1]
+                if started && Darwin.pipe(&intPipe) == 0 {
+                    defer { Darwin.close(intPipe[0]); Darwin.close(intPipe[1]) }
+                    let sleeper = Process()
+                    sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                    sleeper.arguments = ["30"]
+                    do {
+                        try sleeper.run()
+                        var leaseLive = false
+                        var watchRC: Int32 = -1
+                        let sem = DispatchSemaphore(value: 0)
+                        let sPID = sleeper.processIdentifier
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(sPID), label: "interrupt-test", lingerRaw: nil),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 100,
+                                installSignalHandlers: false,
+                                interruptFD: intPipe[0],
+                                onLeaseAcquired: { stateLock.lock(); leaseLive = true; stateLock.unlock() }
+                            )
+                            stateLock.lock(); watchRC = rc; stateLock.unlock()
+                            sem.signal()
+                        }
+                        let acquired = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return leaseLive && srv.snapshotLeases().count == 1
+                        }
+                        var sig = Int32(SIGTERM)
+                        _ = withUnsafeBytes(of: &sig) { Darwin.write(intPipe[1], $0.baseAddress!, $0.count) }
+                        let woke = waitUntil { sem.wait(timeout: .now()) == .success }
+                        let leaseFreed = waitUntil { srv.snapshotLeases().isEmpty }
+                        stateLock.lock(); let rc = watchRC; stateLock.unlock()
+                        interruptOK = acquired && woke && rc == (128 + SIGTERM) && leaseFreed
+                        if sleeper.isRunning { sleeper.terminate(); sleeper.waitUntilExit() }
+                    } catch {
+                        if sleeper.isRunning { sleeper.terminate(); sleeper.waitUntilExit() }
+                    }
+                }
+                dropAndNoRecycleOK = noRecycleOK && interruptOK
+            }
+
+            srv.stop()
+            sCheck("Check 26: Real-process --pgid tracks fork continuity, drops setsid/setpgid departures, rejects empty/recycled PGIDs & handles signal interrupt",
+                   started && rejectEmptyPGID && realPGIDOK && dropAndNoRecycleOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

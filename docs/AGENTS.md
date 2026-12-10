@@ -42,14 +42,19 @@ How `staylid run` works:
 
 > **Legacy `HOLD` compatibility:** Older v1.2 clients that open a raw `HOLD` socket without `HOLD2`/`RELEASE` framing receive a bounded compatibility grace on socket EOF (`min(60s, defaultLinger)`, or `0s` when CLI Cooldown is Off) without extending the grace floor of other overlapping leases.
 
-### Attach to an already-running background process
+### Attach to an already-running background process, tree, or process group
 
 ```bash
 staylid watch "$PID" --label "docker-build"
+staylid watch --tree "$PID" --label "build-tree"
+staylid watch --pgid "$PGID" --label "worker-group"
 ```
 
-- Uses `kqueue EVFILT_PROC` (`NOTE_EXIT`) with `proc_pidinfo` start-time identity verification so PID reuse cannot hold the wrong process.
-- Blocks until `<pid>` exits, then closes the lease socket directly. Because an observed arbitrary-PID exit has unknown termination cause, `staylid watch` always releases with zero linger grace.
+- **Single PID (`staylid watch <pid>`):** Uses `kqueue EVFILT_PROC` (`NOTE_EXIT`) with `proc_pidinfo` start-time identity verification so PID reuse cannot hold the wrong process.
+- **Descendant tree (`staylid watch --tree <pid>` or `staylid watch <pid> --tree`):** Best-effort same-UID continuity using Darwin `kqueue` (`EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`) + `libproc` (`proc_listchildpids`, `proc_pidinfo`) with a register → scan → rescan protocol. Verifies live `ProcessIdentity`, same-UID, and `pbi_ppid == parent.pid` before and after knote registration; retains already-tracked descendants after parent exit/reparenting; and never rediscovers through an exited or recycled root PID.
+- **Process group (`staylid watch --pgid <pgid>`):** Best-effort same-UID continuity for members that remain in `<pgid>` (`proc_listpgrppids` + `pbi_pgid == pgid` + `ProcessIdentity` + `EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`). Requires at least one live same-UID member on attach, drops members that exit or leave the group (`setsid`/`setpgid`), and exits as soon as original group continuity drains to empty without adopting a recycled PGID.
+- **Honest Darwin limits & 256-PID cap:** macOS `kqueue` does not support `NOTE_TRACK` / `NOTE_CHILD`, and `NOTE_FORK` hints may be coalesced before a snapshot runs. Both `--tree` and `--pgid` enforce a same-UID filter and a hard cap of **256** tracked PIDs: hitting the cap or a `libproc` enumeration error emits a stderr warning and marks `coverage_incomplete: true` in `staylid status --json` and `staylid lease list --json`. Processes that call `setsid` / `setpgid` leave `--pgid` scope, and detached double-fork workers require `staylid lease` or `staylid run`.
+- **Zero-grace release:** `--tree` and `--pgid` cannot be combined (exit `2`). Because an observed process/tree/group exit has unknown termination cause, `staylid watch` always closes the lease socket directly for zero linger grace (while still validating `--linger` syntax).
 
 ### Why leases and linger prevent mid-session sleep
 
@@ -119,7 +124,8 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid off` | Unconditionally turn off and restore normal sleep, or clear a safety pause (does not auto-launch) | `0` `OK ...`, `1` error |
 | `staylid toggle` | Toggle StayLid on or off | `0` `OK ...`, `1` error |
 | `staylid run [--label NAME] [--linger DUR] -- <cmd> [args...]` | Hold awake lease while `<cmd>` runs | `<cmd>` exit code (`128 + sig` on signal); `1` lease rejected; `2` usage; `126`/`127` exec error |
-| `staylid watch <pid> [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` exits (`pid > 1`; releases with zero grace since exit cause is unknown) | `0` process exited, `1` watch/lease error, `2` usage |
+| `staylid watch <pid> [--tree] [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` (or best-effort same-UID descendant tree with `--tree`, 256-PID cap) exits (`pid > 1`; zero grace) | `0` exited, `1` watch/lease error, `2` usage |
+| `staylid watch --pgid <pgid> [--label NAME] [--linger DUR]` | Hold awake lease while original same-UID process group `<pgid>` stays non-empty (best-effort, 256-PID cap, zero grace; `setsid`/`setpgid` members leave scope) | `0` group empty, `1` attach/lease error, `2` usage |
 | `staylid lease acquire --key K [--label NAME] [--ttl DUR] [--max-ttl DUR] [--pid PID] [--linger DUR] [--json]` | Acquire/replace keyed session lease (`--id` alias for `--key`) | `0` acquired, `1` error, `2` usage |
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
@@ -131,20 +137,27 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 ```json
 {
   "schema_version": 1,
-  "version": "1.3.0",
+  "version": "1.3.1",
   "status": "active",
-  "busy": false,
-  "lid_closed": true,
-  "clamshell_causes_sleep": true,
+  "display_phase": "on",
+  "wants_awake": true,
   "admission_generation": 7,
   "owners": {
     "user_held": false,
-    "schedule_held": false,
+    "schedule_active": false,
     "cli_leases": 1,
-    "cli_lingering": false
+    "cli_lingering": false,
+    "wake_hold": false
   },
   "linger_remaining_sec": 0,
+  "timer_remaining_sec": null,
   "until_open": false,
+  "disable_recovery": null,
+  "coverage_incomplete": false,
+  "safety_pause": null,
+  "lid_closed": true,
+  "clamshell_causes_sleep": true,
+  "rule_available": true,
   "battery": {
     "percent": 94,
     "on_battery": false,
@@ -169,13 +182,15 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
       "linger_sec": 60,
       "acquired_at": 1796860800
     }
-  ]
+  ],
+  "scheduled_wakes": []
 }
 ```
 
 Optional keys when active:
-- `timer_remaining_sec`: integer seconds remaining on a manual timer.
+- `timer_remaining_sec`: integer seconds remaining on a manual timer (or `null`).
 - `disable_recovery`: `{ "reason": "cli", "attempt": 1, "retry_in_sec": 2 }` when an automatic disable failed after all owners left and StayLid is executing bounded backoff retries (never silently promoted to `user_held: true`).
+- `coverage_incomplete`: top-level boolean (`true` if any active watch lease hit the 256-PID cap or a `libproc` enumeration error); the affected lease entry in `leases` (and `staylid lease list --json`) also includes `"coverage_incomplete": true`.
 
 ### Parsing one-line `staylid status`
 

@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
-  <img src="https://img.shields.io/badge/version-v1.3.0-green" alt="version">
+  <img src="https://img.shields.io/badge/version-v1.3.1-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.3.0 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.3.1 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
   </picture>
 </p>
 
@@ -89,9 +89,9 @@ Installs both `StayLid.app` into `/Applications` and the `staylid` CLI binary in
 
 ### Download Pre-Built DMG
 
-1. Download **`StayLid_v1.3.0.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.3.0.dmg.sha256`:
+1. Download **`StayLid_v1.3.1.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.3.1.dmg.sha256`:
    ```bash
-   shasum -a 256 -c StayLid_v1.3.0.dmg.sha256
+   shasum -a 256 -c StayLid_v1.3.1.dmg.sha256
    ```
 2. Open the DMG and drag **StayLid.app** into **Applications**.
 3. Launch **StayLid** from Applications or Spotlight.
@@ -162,8 +162,10 @@ Install the `staylid` symlink from **Settings → Automation → staylid CLI** (
 staylid run -- xcodebuild -scheme App build
 staylid run --label "Backup" --linger 2m -- rsync -av ~/Data /Volumes/Backup
 
-# Hold awake until an existing process exits (kqueue EVFILT_PROC + start-time identity)
+# Hold awake until an existing process, descendant tree, or process group exits (kqueue EVFILT_PROC + start-time identity; 0s grace)
 staylid watch 12345 --label "Model training"
+staylid watch --tree 12345 --label "Build tree"
+staylid watch --pgid 12345 --label "Worker group"
 
 # Crash-safe keyed session leases for multi-turn AI agent loops (dual sliding + hard TTL)
 staylid lease acquire --key "agent-turn" --ttl 10m --max-ttl 4h --pid "$$" --json
@@ -183,7 +185,7 @@ staylid toggle
 staylid version
 ```
 
-Leases are reference-counted across up to 32 concurrent socket and keyed sessions: clean exits enter a configurable post-exit linger cooldown (default `60s`, configurable in **Settings → Automation → CLI Cooldown** or `--linger 0` to opt out) so multi-turn AI agents do not drop into sleep between commands, while crashes/expiries/PID-exits bypass linger immediately. Manual **Off** in the menu bar always wins, and CLI-only sessions never outlive a relaunch as a permanent manual hold. On desktop Macs without a battery, set **Low-Battery Pause** to **Off** so CLI `on` / `run` / `watch` / `lease` commands do not fail closed on an unreadable battery.
+Leases are reference-counted across up to 32 concurrent socket and keyed sessions: clean exits enter a configurable post-exit linger cooldown (default `60s`, configurable in **Settings → Automation → CLI Cooldown** or `--linger 0` to opt out) so multi-turn AI agents do not drop into sleep between commands, while crashes/expiries/PID-exits bypass linger immediately. `staylid watch --tree <pid>` and `staylid watch --pgid <pgid>` provide best-effort same-UID continuity via Darwin `kqueue` (`NOTE_EXIT | NOTE_FORK`) and `libproc` with a 256-PID cap (hitting the cap or an enumeration error logs a stderr warning and sets `coverage_incomplete: true` in `staylid status --json`); detached `setsid` / double-fork workers require `staylid lease` or `staylid run`. Manual **Off** in the menu bar always wins, and CLI-only sessions never outlive a relaunch as a permanent manual hold. On desktop Macs without a battery, set **Low-Battery Pause** to **Off** so CLI `on` / `run` / `watch` / `lease` commands do not fail closed on an unreadable battery.
 
 ### Convenience & Clean Lifecycle
 - **Reboot & Upgrade Auto-Restore**: Restores normal sleep before macOS restarts, logs out, or replaces the app during an upgrade, then re-enables restorable manual user sessions on next launch (respecting expired timers and battery/thermal guards; one-shot, schedule-only, and CLI-only sessions never resurrect as permanent manual holds). Turn on **Launch at Login** on macOS 13+ so this runs automatically; on macOS 11–12, add StayLid to Login Items manually.
@@ -266,10 +268,10 @@ Disabled by default for security. Enable **URL Automation** in **Settings → Au
 
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
-- **117** deterministic regression checks (`S1`–`S117`, including v1.3 CLI linger cooldown, atomic admission/disable commit, ownerless disable backoff recovery, DST, lease handoff, pause expiry, one-shot, and open-lid display assertion edge cases)
+- **121** deterministic regression checks (`S1`–`S121`, including v1.3 CLI linger cooldown, atomic admission/disable commit, ownerless disable backoff recovery, DST, lease handoff, pause expiry, one-shot, and open-lid display assertion edge cases)
 - **25,000** seeded random traces (**951,132** state transitions) + **131,125** pure-helper & bug-regression property checks (`B1`–`B50`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `parseDurationSeconds`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **63** step invariants (`I1`–`I63`)
-- **2,384,880** abstract core states (**167,269,692** transitions) explored via multi-core bit-packed BFS across three layers: **3A** v1.0.2 domain (**82,050** states), **3B** v1.1 thermal/AC-Only/relaunch domain (**1,894,306** states), and **3C** v1.3.0 composition domain covering Daily Schedule, CLI leases, CLI linger cooldown, ownerless disable recovery, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**408,524** states including **492** linger and **58,032** recovery states / **11,723,568** transitions, `stuck=0`, `lingerAutoOffStuck=0`)
-- **41** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & `MSG_PEEK`/Pipe `readLine` fuzzing, unified `CLILeaseRegistry` dual-expiry/incarnation/grace-floor/crash-bypass semantics, atomic `ownershipGeneration` disable/sleep/`off --if-idle` commit boundaries, generation-bound `SharedPIDWatcher` (`kqueue EVFILT_PROC` + `proc_pidinfo` identity), `STATUS JSON` schema v1, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `HeroModel` truthfulness, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
+- **2,359,856** abstract core states (**155,662,672** transitions) explored via multi-core bit-packed BFS across three layers: **3A** v1.0.2 domain (**73,074** states), **3B** v1.1 thermal/AC-Only/relaunch domain (**1,601,986** states), and **3C** v1.3.0 composition domain covering Daily Schedule, CLI leases, CLI linger cooldown, ownerless disable recovery, Until Lid Reopens, manual blackout, wake, timers, and retry exhaustion (**684,796** states including **1,148** linger and **96,720** recovery states / **23,968,804** transitions, `stuck=0`, `lingerAutoOffStuck=0`)
+- **45** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & `MSG_PEEK`/Pipe `readLine` fuzzing, unified `CLILeaseRegistry` dual-expiry/incarnation/grace-floor/crash-bypass semantics, atomic `ownershipGeneration` disable/sleep/`off --if-idle` commit boundaries, generation-bound `SharedPIDWatcher` (`kqueue EVFILT_PROC` + `proc_pidinfo` identity), real-process `staylid watch --tree` & `--pgid` continuity/identity/reused-root/recycled-PGID/256-PID-cap/`coverage_incomplete` checks, `STATUS JSON` schema v1, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `HeroModel` truthfulness, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
 These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 63 invariants, exact coverage boundaries, and defect log.
 

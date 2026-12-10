@@ -1,4 +1,4 @@
-// StayLid v1.3.0 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.3.1 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 @_silgen_name("_NSGetEnviron")
@@ -630,6 +630,603 @@ struct ProcessIdentity: Hashable {
     var wireBirth: String { "\(birthSec).\(birthUsec)" }
 }
 
+struct ProcessBSDInfo: Equatable {
+    let identity: ProcessIdentity
+    let ppid: pid_t
+    let pgid: pid_t
+
+    static func live(_ pid: pid_t) -> ProcessBSDInfo? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        guard info.pbi_status != UInt32(SZOMB) else { return nil }
+        let id = ProcessIdentity(
+            uid: info.pbi_uid,
+            pid: pid,
+            birthSec: info.pbi_start_tvsec,
+            birthUsec: info.pbi_start_tvusec
+        )
+        return ProcessBSDInfo(
+            identity: id,
+            ppid: Int32(clamping: info.pbi_ppid),
+            pgid: Int32(clamping: info.pbi_pgid)
+        )
+    }
+}
+
+/// Best-effort kqueue (`EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`) + Darwin `libproc` watcher
+/// supporting descendant tree continuity (`--tree <pid>`) and original process-group
+/// continuity (`--pgid <pgid>`).
+final class ProcessScopeWatcher {
+    enum Mode: Equatable {
+        case tree(pid_t)
+        case pgid(pid_t)
+    }
+
+    enum WaitOutcome: Equatable {
+        case completed
+        case interrupted(Int32)
+        case error
+    }
+
+    enum ProcListResult {
+        case pids([pid_t])
+        case error(Int32)
+    }
+
+    struct Hooks {
+        var probeProcess: (pid_t) -> ProcessBSDInfo?
+        var listChildPIDs: (pid_t) -> ProcListResult
+        var listPgrpPIDs: (pid_t) -> ProcListResult
+        var selfUID: () -> uid_t
+        var registerProcKnote: ((Int32, pid_t, UInt64) -> Int32)?
+
+        static let live = Hooks(
+            probeProcess: { ProcessBSDInfo.live($0) },
+            listChildPIDs: { ProcessScopeWatcher.listPIDs(target: $0, using: proc_listchildpids) },
+            listPgrpPIDs: { ProcessScopeWatcher.listPIDs(target: $0, using: proc_listpgrppids) },
+            selfUID: { getuid() },
+            registerProcKnote: nil
+        )
+    }
+
+    private struct TrackedProcess {
+        let identity: ProcessIdentity
+        let regGen: UInt64
+    }
+
+    static let defaultMaxTrackedPIDs = 256
+    static let defaultPollIntervalMs = 150
+
+    let mode: Mode
+    let maxTrackedPIDs: Int
+    let pollIntervalMs: Int
+
+    private let hooks: Hooks
+    private let interruptFD: Int32?
+    private var kqFD: Int32 = -1
+    private var nextRegGen: UInt64 = 0
+    private var tracked: [pid_t: TrackedProcess] = [:]
+
+    // PGID continuity tracking (prevent adopting a recycled PGID leader)
+    private var originalLeaderIdentity: ProcessIdentity? = nil
+    private var originalLeaderAbsentAtAttach = false
+    private var groupContinuityLost = false
+
+    private(set) var coverageIncomplete = false
+    private(set) var coverageIncompleteReason: String? = nil
+    var onCoverageIncomplete: ((String) -> Void)?
+
+    var trackedPIDs: Set<pid_t> { Set(tracked.keys) }
+    var trackedCount: Int { tracked.count }
+    var isOpen: Bool { kqFD >= 0 }
+
+    /// Non-truncating wrapper around Darwin `proc_listchildpids` / `proc_listpgrppids`
+    /// (both return a PID count, or -1 on error). Doubles the buffer whenever full.
+    static func listPIDs(
+        target: pid_t,
+        initialCapacity: Int = 64,
+        maxCapacity: Int = 16_384,
+        using fn: (pid_t, UnsafeMutableRawPointer?, Int32) -> Int32
+    ) -> ProcListResult {
+        guard target > 0 else { return .error(EINVAL) }
+        var cap = max(1, min(initialCapacity, maxCapacity))
+        while true {
+            var buf = [pid_t](repeating: 0, count: cap)
+            let byteSize = Int32(cap * MemoryLayout<pid_t>.stride)
+            var count: Int32 = 0
+            repeat {
+                count = buf.withUnsafeMutableBytes { raw in
+                    fn(target, raw.baseAddress, byteSize)
+                }
+            } while count < 0 && errno == EINTR
+            if count < 0 {
+                return .error(errno)
+            }
+            let n = Int(count)
+            if n < cap {
+                return .pids(Array(buf[0..<n]))
+            }
+            if cap >= maxCapacity {
+                return .error(EOVERFLOW)
+            }
+            cap = min(maxCapacity, cap * 2)
+        }
+    }
+
+    init?(
+        mode: Mode,
+        maxTrackedPIDs: Int = ProcessScopeWatcher.defaultMaxTrackedPIDs,
+        pollIntervalMs: Int = ProcessScopeWatcher.defaultPollIntervalMs,
+        interruptFD: Int32? = nil,
+        hooks: Hooks = .live
+    ) {
+        guard maxTrackedPIDs >= 1 else { return nil }
+        self.mode = mode
+        self.maxTrackedPIDs = maxTrackedPIDs
+        self.pollIntervalMs = max(10, min(1000, pollIntervalMs))
+        self.interruptFD = interruptFD
+        self.hooks = hooks
+
+        let fd = kqueue()
+        guard fd >= 0 else { return nil }
+        let flags = fcntl(fd, F_GETFD)
+        guard flags >= 0, fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        if let ifd = interruptFD, ifd >= 0 {
+            var ev = kevent(
+                ident: UInt(ifd),
+                filter: Int16(EVFILT_READ),
+                flags: UInt16(EV_ADD),
+                fflags: 0,
+                data: 0,
+                udata: nil
+            )
+            var zero = timespec(tv_sec: 0, tv_nsec: 0)
+            var rc: Int32
+            repeat {
+                rc = kevent(fd, &ev, 1, nil, 0, &zero)
+            } while rc < 0 && errno == EINTR
+            guard rc == 0 else {
+                Darwin.close(fd)
+                return nil
+            }
+        }
+        self.kqFD = fd
+
+        switch mode {
+        case .tree(let rootPID):
+            guard attachInitialTreeRoot(rootPID) else {
+                close()
+                return nil
+            }
+            // Register -> scan -> rescan
+            scanTree(seeds: [rootPID])
+            scanTree(seeds: Array(tracked.keys))
+
+        case .pgid(let targetPGID):
+            guard targetPGID > 1 else {
+                close()
+                return nil
+            }
+            guard scanPGID(targetPGID, isInitialAttach: true) else {
+                close()
+                return nil
+            }
+            guard !tracked.isEmpty else {
+                close()
+                return nil
+            }
+            if let leader = tracked[targetPGID] {
+                originalLeaderIdentity = leader.identity
+                originalLeaderAbsentAtAttach = false
+            } else {
+                originalLeaderIdentity = nil
+                originalLeaderAbsentAtAttach = true
+            }
+            // Immediate rescan after initial member registration
+            _ = scanPGID(targetPGID, isInitialAttach: false)
+        }
+    }
+
+    private func nextGeneration() -> UInt64 {
+        nextRegGen &+= 1
+        if nextRegGen == 0 { nextRegGen = 1 }
+        return nextRegGen
+    }
+
+    private func markCoverageIncomplete(_ reason: String) {
+        guard !coverageIncomplete else { return }
+        coverageIncomplete = true
+        coverageIncompleteReason = reason
+        onCoverageIncomplete?(reason)
+    }
+
+    private func registerKnote(pid: pid_t, gen: UInt64) -> Int32 {
+        guard kqFD >= 0 else { return EBADF }
+        if let override = hooks.registerProcKnote {
+            return override(kqFD, pid, gen)
+        }
+        let udata = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: gen))
+        var change = kevent(
+            ident: UInt(pid),
+            filter: Int16(EVFILT_PROC),
+            flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: UInt32(NOTE_EXIT) | UInt32(NOTE_FORK),
+            data: 0,
+            udata: udata
+        )
+        var zero = timespec(tv_sec: 0, tv_nsec: 0)
+        var rc: Int32
+        repeat {
+            rc = kevent(kqFD, &change, 1, nil, 0, &zero)
+        } while rc < 0 && errno == EINTR
+        return rc == 0 ? 0 : errno
+    }
+
+    private func deleteKnote(pid: pid_t) {
+        guard kqFD >= 0 else { return }
+        var del = kevent(
+            ident: UInt(pid),
+            filter: Int16(EVFILT_PROC),
+            flags: UInt16(EV_DELETE),
+            fflags: 0,
+            data: 0,
+            udata: nil
+        )
+        var zero = timespec(tv_sec: 0, tv_nsec: 0)
+        var rc: Int32
+        repeat {
+            rc = kevent(kqFD, &del, 1, nil, 0, &zero)
+        } while rc < 0 && errno == EINTR
+    }
+
+    private func attachInitialTreeRoot(_ rootPID: pid_t) -> Bool {
+        let selfUID = hooks.selfUID()
+        guard rootPID > 1,
+              let before = hooks.probeProcess(rootPID),
+              before.identity.uid == selfUID else {
+            return false
+        }
+        let gen = nextGeneration()
+        guard registerKnote(pid: rootPID, gen: gen) == 0 else {
+            return false
+        }
+        guard let after = hooks.probeProcess(rootPID),
+              after.identity == before.identity,
+              after.identity.uid == selfUID else {
+            deleteKnote(pid: rootPID)
+            return false
+        }
+        tracked[rootPID] = TrackedProcess(identity: after.identity, regGen: gen)
+        return true
+    }
+
+    @discardableResult
+    private func attachTreeCandidate(pid: pid_t, expectedParent: TrackedProcess) -> Bool {
+        let selfUID = hooks.selfUID()
+        guard pid > 1, pid != expectedParent.identity.pid else { return false }
+
+        if let existing = tracked[pid] {
+            if let live = hooks.probeProcess(pid),
+               live.identity == existing.identity,
+               live.identity.uid == selfUID {
+                return false
+            }
+            deleteKnote(pid: pid)
+            tracked.removeValue(forKey: pid)
+        }
+
+        // Pre-attach verification: candidate live identity + same-UID + pbi_ppid == parent.pid
+        // and parent still holds its verified ProcessIdentity.
+        guard let before = hooks.probeProcess(pid),
+              before.identity.uid == selfUID,
+              before.ppid == expectedParent.identity.pid,
+              let parentBefore = hooks.probeProcess(expectedParent.identity.pid),
+              parentBefore.identity == expectedParent.identity else {
+            return false
+        }
+
+        guard tracked.count < maxTrackedPIDs else {
+            markCoverageIncomplete("tracked process limit (\(maxTrackedPIDs)) reached")
+            return false
+        }
+
+        let gen = nextGeneration()
+        let regErr = registerKnote(pid: pid, gen: gen)
+        if regErr != 0 {
+            if regErr != ESRCH {
+                markCoverageIncomplete("kqueue attach failed for pid \(pid) (errno=\(regErr))")
+            }
+            return false
+        }
+
+        // Post-attach verification: complete live identity + same-UID + pbi_ppid == parent.pid
+        // and parent identity unchanged across attachment.
+        guard let after = hooks.probeProcess(pid),
+              after.identity == before.identity,
+              after.identity.uid == selfUID,
+              after.ppid == expectedParent.identity.pid,
+              let parentAfter = hooks.probeProcess(expectedParent.identity.pid),
+              parentAfter.identity == expectedParent.identity else {
+            deleteKnote(pid: pid)
+            return false
+        }
+
+        tracked[pid] = TrackedProcess(identity: after.identity, regGen: gen)
+        return true
+    }
+
+    private func scanTree(seeds: [pid_t]) {
+        let selfUID = hooks.selfUID()
+        var queue = seeds
+        var visited = Set<pid_t>()
+        var head = 0
+        while head < queue.count {
+            let parentPID = queue[head]
+            head += 1
+            guard visited.insert(parentPID).inserted else { continue }
+            guard let parentEntry = tracked[parentPID] else { continue }
+            // Never scan a dead or recycled parent PID!
+            guard let liveParent = hooks.probeProcess(parentPID),
+                  liveParent.identity == parentEntry.identity,
+                  liveParent.identity.uid == selfUID else {
+                deleteKnote(pid: parentPID)
+                tracked.removeValue(forKey: parentPID)
+                continue
+            }
+            switch hooks.listChildPIDs(parentPID) {
+            case .error(let err):
+                markCoverageIncomplete("proc_listchildpids failed (errno=\(err))")
+            case .pids(let children):
+                for childPID in children {
+                    if attachTreeCandidate(pid: childPID, expectedParent: parentEntry) {
+                        queue.append(childPID)
+                    } else if tracked[childPID] != nil && !visited.contains(childPID) {
+                        queue.append(childPID)
+                    }
+                }
+            }
+        }
+    }
+
+    private func reconcileTreeTracked() {
+        let selfUID = hooks.selfUID()
+        for (pid, entry) in Array(tracked) {
+            guard let live = hooks.probeProcess(pid),
+                  live.identity == entry.identity,
+                  live.identity.uid == selfUID else {
+                deleteKnote(pid: pid)
+                tracked.removeValue(forKey: pid)
+                continue
+            }
+        }
+    }
+
+    @discardableResult
+    private func attachPGIDCandidate(pid: pid_t, targetPGID: pid_t, isInitialAttach: Bool) -> Bool {
+        let selfUID = hooks.selfUID()
+        guard pid > 1 else { return false }
+
+        if let existing = tracked[pid] {
+            if let live = hooks.probeProcess(pid),
+               live.identity == existing.identity,
+               live.identity.uid == selfUID,
+               live.pgid == targetPGID {
+                return false
+            }
+            deleteKnote(pid: pid)
+            tracked.removeValue(forKey: pid)
+        }
+
+        guard let before = hooks.probeProcess(pid),
+              before.identity.uid == selfUID,
+              before.pgid == targetPGID else {
+            return false
+        }
+
+        // Never adopt a recycled PGID leader after initial attach.
+        if !isInitialAttach && pid == targetPGID {
+            if originalLeaderAbsentAtAttach { return false }
+            if let orig = originalLeaderIdentity, before.identity != orig { return false }
+        }
+
+        guard tracked.count < maxTrackedPIDs else {
+            markCoverageIncomplete("tracked process limit (\(maxTrackedPIDs)) reached")
+            return false
+        }
+
+        let gen = nextGeneration()
+        let regErr = registerKnote(pid: pid, gen: gen)
+        if regErr != 0 {
+            if regErr != ESRCH {
+                markCoverageIncomplete("kqueue attach failed for pid \(pid) (errno=\(regErr))")
+            }
+            return false
+        }
+
+        guard let after = hooks.probeProcess(pid),
+              after.identity == before.identity,
+              after.identity.uid == selfUID,
+              after.pgid == targetPGID else {
+            deleteKnote(pid: pid)
+            return false
+        }
+
+        tracked[pid] = TrackedProcess(identity: after.identity, regGen: gen)
+        return true
+    }
+
+    @discardableResult
+    private func scanPGID(_ targetPGID: pid_t, isInitialAttach: Bool) -> Bool {
+        guard !groupContinuityLost else { return false }
+        switch hooks.listPgrpPIDs(targetPGID) {
+        case .error(let err):
+            markCoverageIncomplete("proc_listpgrppids failed (errno=\(err))")
+            return false
+        case .pids(let members):
+            for pid in members {
+                _ = attachPGIDCandidate(pid: pid, targetPGID: targetPGID, isInitialAttach: isInitialAttach)
+            }
+            return true
+        }
+    }
+
+    /// Reconcile existing tracked members for `.pgid`; returns true if any member exited (vs left group).
+    private func reconcilePGIDTracked(_ targetPGID: pid_t) -> Bool {
+        let selfUID = hooks.selfUID()
+        var sawDeadOrReused = false
+        for (pid, entry) in Array(tracked) {
+            guard let live = hooks.probeProcess(pid),
+                  live.identity == entry.identity,
+                  live.identity.uid == selfUID else {
+                deleteKnote(pid: pid)
+                tracked.removeValue(forKey: pid)
+                sawDeadOrReused = true
+                continue
+            }
+            if live.pgid != targetPGID {
+                deleteKnote(pid: pid)
+                tracked.removeValue(forKey: pid)
+            }
+        }
+        return sawDeadOrReused
+    }
+
+    /// Perform one explicit discovery/reconciliation step (also usable in deterministic tests).
+    func pollOnce() {
+        switch mode {
+        case .tree:
+            reconcileTreeTracked()
+            if !tracked.isEmpty {
+                scanTree(seeds: Array(tracked.keys))
+            }
+        case .pgid(let targetPGID):
+            guard !groupContinuityLost else { return }
+            let sawExit = reconcilePGIDTracked(targetPGID)
+            if !tracked.isEmpty {
+                _ = scanPGID(targetPGID, isInitialAttach: false)
+            } else {
+                if sawExit {
+                    _ = scanPGID(targetPGID, isInitialAttach: false)
+                }
+                if tracked.isEmpty {
+                    groupContinuityLost = true
+                }
+            }
+        }
+    }
+
+    private func readInterruptSignal() -> Int32 {
+        guard let ifd = interruptFD, ifd >= 0 else { return 0 }
+        var sig: Int32 = 0
+        let n = withUnsafeMutableBytes(of: &sig) { raw in
+            Darwin.read(ifd, raw.baseAddress!, raw.count)
+        }
+        return n == MemoryLayout<Int32>.size ? sig : 0
+    }
+
+    func wait() -> WaitOutcome {
+        guard kqFD >= 0 else { return .error }
+        if tracked.isEmpty { return .completed }
+
+        var events = [Darwin.kevent](repeating: Darwin.kevent(), count: 32)
+        while !tracked.isEmpty {
+            var timeout = timespec(
+                tv_sec: pollIntervalMs / 1000,
+                tv_nsec: (pollIntervalMs % 1000) * 1_000_000
+            )
+            let n = kevent(kqFD, nil, 0, &events, Int32(events.count), &timeout)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .error
+            }
+
+            if n > 0, let ifd = interruptFD, ifd >= 0 {
+                for i in 0..<Int(n) {
+                    if events[i].filter == Int16(EVFILT_READ) && events[i].ident == UInt(ifd) {
+                        return .interrupted(readInterruptSignal())
+                    }
+                }
+            }
+
+            var forkedPIDs: [pid_t] = []
+            var sawFork = false
+            var sawExit = false
+
+            if n > 0 {
+                for i in 0..<Int(n) {
+                    let ev = events[i]
+                    guard ev.filter == Int16(EVFILT_PROC) else { continue }
+                    let pid = pid_t(ev.ident)
+                    let evGen = UInt64(UInt(bitPattern: ev.udata))
+                    guard let entry = tracked[pid], entry.regGen == evGen else { continue }
+
+                    if ev.flags & UInt16(EV_ERROR) != 0 {
+                        tracked.removeValue(forKey: pid)
+                        sawExit = true
+                        continue
+                    }
+                    if ev.fflags & UInt32(NOTE_FORK) != 0 {
+                        sawFork = true
+                        if ev.fflags & UInt32(NOTE_EXIT) == 0 {
+                            forkedPIDs.append(pid)
+                        }
+                    }
+                    if ev.fflags & UInt32(NOTE_EXIT) != 0 {
+                        sawExit = true
+                        tracked.removeValue(forKey: pid)
+                    }
+                }
+            }
+
+            switch mode {
+            case .tree:
+                if !forkedPIDs.isEmpty {
+                    scanTree(seeds: forkedPIDs)
+                }
+                if n == 0 || sawFork || sawExit {
+                    reconcileTreeTracked()
+                    if !tracked.isEmpty {
+                        scanTree(seeds: Array(tracked.keys))
+                    }
+                }
+
+            case .pgid(let targetPGID):
+                let reconciledExit = reconcilePGIDTracked(targetPGID)
+                let anyExit = sawExit || reconciledExit
+                if !tracked.isEmpty {
+                    _ = scanPGID(targetPGID, isInitialAttach: false)
+                } else {
+                    if !groupContinuityLost && (anyExit || sawFork) {
+                        // Single final confirmation scan before exiting in case a dying member just forked into targetPGID.
+                        _ = scanPGID(targetPGID, isInitialAttach: false)
+                    }
+                    if tracked.isEmpty {
+                        groupContinuityLost = true
+                        return .completed
+                    }
+                }
+            }
+        }
+        return .completed
+    }
+
+    func close() {
+        guard kqFD >= 0 else { return }
+        Darwin.close(kqFD)
+        kqFD = -1
+    }
+
+    deinit { close() }
+}
+
+typealias ProcessTreeWatcher = ProcessScopeWatcher
+typealias ProcessGroupWatcher = ProcessScopeWatcher
+
 struct LeaseRef: Hashable {
     let key: String
     let incarnation: String
@@ -849,6 +1446,31 @@ final class CLIServer {
         let hardRemainingSec: Int?
         let lingerSec: Int
         let acquiredAtWall: Int
+        let coverageIncomplete: Bool
+
+        init(
+            kind: String,
+            key: String?,
+            incarnation: String?,
+            label: String,
+            pid: pid_t?,
+            slidingRemainingSec: Int?,
+            hardRemainingSec: Int?,
+            lingerSec: Int,
+            acquiredAtWall: Int,
+            coverageIncomplete: Bool = false
+        ) {
+            self.kind = kind
+            self.key = key
+            self.incarnation = incarnation
+            self.label = label
+            self.pid = pid
+            self.slidingRemainingSec = slidingRemainingSec
+            self.hardRemainingSec = hardRemainingSec
+            self.lingerSec = lingerSec
+            self.acquiredAtWall = acquiredAtWall
+            self.coverageIncomplete = coverageIncomplete
+        }
     }
 
     private struct SocketLeaseRecord {
@@ -860,6 +1482,7 @@ final class CLIServer {
         var pendingReply: Bool
         var readBuf: [UInt8]
         var handshakeTimer: DispatchWorkItem?
+        var coverageIncomplete: Bool = false
     }
 
     private struct KeyedLeaseRecord {
@@ -1107,7 +1730,8 @@ final class CLIServer {
                 let linger = r.isLegacyHold ? Int(min(60, effectiveLingerLocked(nil))) : Int(effectiveLingerLocked(r.requestedLingerSeconds))
                 out.append(LeaseSnapshot(kind: "socket", key: nil, incarnation: nil, label: r.label, pid: nil,
                                          slidingRemainingSec: nil, hardRemainingSec: nil, lingerSec: linger,
-                                         acquiredAtWall: Int(r.acquiredAtWall)))
+                                         acquiredAtWall: Int(r.acquiredAtWall),
+                                         coverageIncomplete: r.coverageIncomplete))
             }
             for k in keyedLeaseOrder {
                 guard let r = keyedLeases[k] else { continue }
@@ -1136,6 +1760,7 @@ final class CLIServer {
             if let pid = s.pid { obj["pid"] = Int(pid) }
             if let sl = s.slidingRemainingSec { obj["sliding_remaining_sec"] = sl }
             if let hd = s.hardRemainingSec { obj["hard_remaining_sec"] = hd }
+            if s.coverageIncomplete { obj["coverage_incomplete"] = true }
             return obj
         }
         guard let data = try? JSONSerialization.data(withJSONObject: arr, options: [.sortedKeys]),
@@ -1579,15 +2204,25 @@ final class CLIServer {
             if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { return }
             if n > 0 {
                 guard var cur = self.socketLeases[cfd] else { return }
-                if !cur.isLegacyHold && cur.readBuf.count < 64 {
-                    let take = min(Int(n), 64 - cur.readBuf.count)
+                if !cur.isLegacyHold && cur.readBuf.count < 256 {
+                    let take = min(Int(n), 256 - cur.readBuf.count)
                     cur.readBuf.append(contentsOf: buf[0..<take])
-                    self.socketLeases[cfd] = cur
-                    if let s = String(bytes: cur.readBuf, encoding: .utf8),
-                       s.hasPrefix("RELEASE\n") || s.hasPrefix("RELEASE\r\n") {
-                        _ = CLIProtocol.writeLine(fd: cfd, "OK RELEASED")
-                        self.completeSocketReleaseLocked(fd: cfd, explicitClean: true)
+                    while let nlIdx = cur.readBuf.firstIndex(of: 10) {
+                        var lineBytes = Array(cur.readBuf[0..<nlIdx])
+                        if lineBytes.last == 13 { lineBytes.removeLast() }
+                        cur.readBuf.removeFirst(nlIdx + 1)
+                        if let line = String(bytes: lineBytes, encoding: .utf8) {
+                            if line == "RELEASE" {
+                                self.socketLeases[cfd] = cur
+                                _ = CLIProtocol.writeLine(fd: cfd, "OK RELEASED")
+                                self.completeSocketReleaseLocked(fd: cfd, explicitClean: true)
+                                return
+                            } else if line == "COVERAGE_INCOMPLETE" {
+                                cur.coverageIncomplete = true
+                            }
+                        }
                     }
+                    self.socketLeases[cfd] = cur
                 }
                 return
             }
@@ -1932,7 +2567,7 @@ final class CLIServer {
                     if s.kind == "keyed" {
                         return "\(s.key ?? "?")(\(s.label),sl=\(s.slidingRemainingSec ?? 0)s,hd=\(s.hardRemainingSec ?? 0)s)"
                     }
-                    return "socket(\(s.label))"
+                    return s.coverageIncomplete ? "socket(\(s.label),coverage_incomplete=1)" : "socket(\(s.label))"
                 }.joined(separator: ",")
                 return "OK leases=\(snaps.count) \(items)"
             }()
@@ -2272,34 +2907,55 @@ enum CLIInstaller {
 
 enum CLIClient {
     final class PIDWatcher {
-        private let queue: Int32
+        private var queue: Int32
         private let pid: pid_t
+        private let interruptFD: Int32?
 
         private static func identity(_ pid: pid_t) -> (UInt64, UInt64)? {
             var info = proc_bsdinfo()
             let size = Int32(MemoryLayout<proc_bsdinfo>.size)
             guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+            guard info.pbi_status != UInt32(SZOMB) else { return nil }
             return (info.pbi_start_tvsec, info.pbi_start_tvusec)
         }
 
-        init?(_ pid: pid_t) {
+        init?(_ pid: pid_t, interruptFD: Int32? = nil) {
             guard pid > 1, let before = Self.identity(pid) else { return nil }
             let fd = kqueue()
             guard fd >= 0 else { return nil }
             var change = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC),
                                 flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT),
                                 data: 0, udata: nil)
+            var zero = timespec(tv_sec: 0, tv_nsec: 0)
+            var regRC: Int32
+            repeat {
+                regRC = kevent(fd, &change, 1, nil, 0, &zero)
+            } while regRC < 0 && errno == EINTR
             guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
-                  kevent(fd, &change, 1, nil, 0, nil) == 0,
+                  regRC == 0,
                   let after = Self.identity(pid), before == after else {
-                close(fd)
+                Darwin.close(fd)
                 return nil
+            }
+            if let ifd = interruptFD, ifd >= 0 {
+                var sigEv = kevent(ident: UInt(ifd), filter: Int16(EVFILT_READ),
+                                   flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
+                var sigRC: Int32
+                repeat {
+                    sigRC = kevent(fd, &sigEv, 1, nil, 0, &zero)
+                } while sigRC < 0 && errno == EINTR
+                guard sigRC == 0 else {
+                    Darwin.close(fd)
+                    return nil
+                }
             }
             self.queue = fd
             self.pid = pid
+            self.interruptFD = interruptFD
         }
 
-        func wait(timeoutSeconds: Int? = nil) -> Bool {
+        func waitOutcome(timeoutSeconds: Int? = nil) -> ProcessScopeWatcher.WaitOutcome {
+            guard queue >= 0 else { return .error }
             while true {
                 var event = kevent()
                 var timeout = timespec(tv_sec: timeoutSeconds ?? 0, tv_nsec: 0)
@@ -2307,14 +2963,280 @@ enum CLIClient {
                     kevent(queue, nil, 0, &event, 1, timeoutSeconds == nil ? nil : $0)
                 }
                 if count < 0 && errno == EINTR { continue }
-                return count == 1 && event.ident == UInt(pid)
+                guard count == 1 else { return .error }
+                if let ifd = interruptFD, ifd >= 0,
+                   event.filter == Int16(EVFILT_READ), event.ident == UInt(ifd) {
+                    var sig: Int32 = 0
+                    let n = withUnsafeMutableBytes(of: &sig) { raw in
+                        Darwin.read(ifd, raw.baseAddress!, raw.count)
+                    }
+                    return .interrupted(n == MemoryLayout<Int32>.size ? sig : 0)
+                }
+                let ok = event.ident == UInt(pid)
                     && event.filter == Int16(EVFILT_PROC)
                     && event.flags & UInt16(EV_ERROR) == 0
                     && event.fflags & UInt32(NOTE_EXIT) != 0
+                return ok ? .completed : .error
             }
         }
 
-        deinit { close(queue) }
+        func wait(timeoutSeconds: Int? = nil) -> Bool {
+            waitOutcome(timeoutSeconds: timeoutSeconds) == .completed
+        }
+
+        func close() {
+            guard queue >= 0 else { return }
+            Darwin.close(queue)
+            queue = -1
+        }
+
+        deinit { close() }
+    }
+
+    enum WatchScope: Equatable {
+        case pid(pid_t)
+        case tree(pid_t)
+        case pgid(pid_t)
+    }
+
+    struct WatchConfig: Equatable {
+        let scope: WatchScope
+        let label: String
+        let lingerRaw: String?
+    }
+
+    static let watchUsageLine = "Usage: staylid watch (<pid> [--tree] | --tree <pid> | --pgid <pgid>) [--label NAME] [--linger DUR|0]"
+
+    /// Pure parser for arguments following `staylid watch`.
+    /// Rejects combining `--tree` and `--pgid`, missing/invalid PIDs/PGIDs (<= 1), duplicates, and unknown flags.
+    static func parseWatchArgs(_ args: [String]) -> WatchConfig? {
+        guard !args.isEmpty else { return nil }
+        var wantTree = false
+        var positionalPID: pid_t? = nil
+        var pgidVal: pid_t? = nil
+        var customLabel: String? = nil
+        var rawLinger: String? = nil
+
+        var idx = 0
+        while idx < args.count {
+            let a = args[idx]
+            switch a {
+            case "--tree":
+                guard !wantTree, pgidVal == nil else { return nil }
+                wantTree = true
+                idx += 1
+            case "--pgid":
+                guard pgidVal == nil, !wantTree, positionalPID == nil,
+                      idx + 1 < args.count,
+                      let p = Int32(args[idx + 1]), p > 1 else { return nil }
+                pgidVal = p
+                idx += 2
+            case "--label":
+                guard idx + 1 < args.count else { return nil }
+                customLabel = args[idx + 1]
+                idx += 2
+            case "--linger":
+                guard idx + 1 < args.count else { return nil }
+                rawLinger = args[idx + 1]
+                idx += 2
+            default:
+                if a.hasPrefix("-") { return nil }
+                guard pgidVal == nil, positionalPID == nil,
+                      let p = Int32(a), p > 1 else { return nil }
+                positionalPID = p
+                idx += 1
+            }
+        }
+
+        if let pg = pgidVal {
+            guard !wantTree, positionalPID == nil else { return nil }
+            return WatchConfig(scope: .pgid(pg), label: customLabel ?? "pgid \(pg)", lingerRaw: rawLinger)
+        }
+        guard let pid = positionalPID else { return nil }
+        if wantTree {
+            return WatchConfig(scope: .tree(pid), label: customLabel ?? "tree \(pid)", lingerRaw: rawLinger)
+        }
+        return WatchConfig(scope: .pid(pid), label: customLabel ?? "pid \(pid)", lingerRaw: rawLinger)
+    }
+
+    private static var watchSignalWriteFD: sig_atomic_t = -1
+    private static let watchSignalLock = NSLock()
+    private static let watchSignalHandler: @convention(c) (Int32) -> Void = { sig in
+        let wfd = CLIClient.watchSignalWriteFD
+        guard wfd >= 0 else { return }
+        var s = sig
+        _ = withUnsafeBytes(of: &s) { buf in
+            Darwin.write(wfd, buf.baseAddress!, buf.count)
+        }
+    }
+
+    static func runWatch(
+        config: WatchConfig,
+        socketPath: String = CLIProtocol.defaultSocketPath,
+        launchIfNeeded: Bool = true,
+        maxTrackedPIDs: Int = ProcessScopeWatcher.defaultMaxTrackedPIDs,
+        pollIntervalMs: Int = ProcessScopeWatcher.defaultPollIntervalMs,
+        installSignalHandlers: Bool = true,
+        interruptFD: Int32? = nil,
+        hooks: ProcessScopeWatcher.Hooks = .live,
+        onLeaseAcquired: (() -> Void)? = nil,
+        onCoverageWarning: ((String) -> Void)? = nil
+    ) -> Int32 {
+        guard resolveLingerArg(config.lingerRaw) != nil else {
+            fputs("Invalid --linger duration (allowed: 0..10m)\n", stderr)
+            return 2
+        }
+
+        var sigPipe: [Int32] = [-1, -1]
+        var savedActions: [(Int32, sigaction)] = []
+        var effectiveInterruptFD = interruptFD
+
+        if installSignalHandlers {
+            watchSignalLock.lock()
+            if Darwin.pipe(&sigPipe) == 0 {
+                for pfd in sigPipe {
+                    let dfl = fcntl(pfd, F_GETFD)
+                    if dfl >= 0 { _ = fcntl(pfd, F_SETFD, dfl | FD_CLOEXEC) }
+                    let sfl = fcntl(pfd, F_GETFL)
+                    if sfl >= 0 { _ = fcntl(pfd, F_SETFL, sfl | O_NONBLOCK) }
+                }
+                watchSignalWriteFD = sigPipe[1]
+                for sig in [SIGINT, SIGTERM] as [Int32] {
+                    var oldAct = sigaction()
+                    guard sigaction(sig, nil, &oldAct) == 0 else { continue }
+                    if (oldAct.sa_flags & SA_SIGINFO) == 0
+                        && unsafeBitCast(oldAct.__sigaction_u.__sa_handler, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) {
+                        continue
+                    }
+                    var newAct = sigaction()
+                    newAct.__sigaction_u.__sa_handler = watchSignalHandler
+                    sigemptyset(&newAct.sa_mask)
+                    newAct.sa_flags = 0
+                    if sigaction(sig, &newAct, &oldAct) == 0 {
+                        savedActions.append((sig, oldAct))
+                    }
+                }
+                effectiveInterruptFD = sigPipe[0]
+            }
+        }
+        defer {
+            if installSignalHandlers {
+                for (sig, var oldAct) in savedActions {
+                    _ = sigaction(sig, &oldAct, nil)
+                }
+                watchSignalWriteFD = -1
+                if sigPipe[1] >= 0 { Darwin.close(sigPipe[1]) }
+                if sigPipe[0] >= 0 { Darwin.close(sigPipe[0]) }
+                watchSignalLock.unlock()
+            }
+        }
+
+        switch config.scope {
+        case .pid(let pid):
+            guard let watcher = PIDWatcher(pid, interruptFD: effectiveInterruptFD) else {
+                fputs("Cannot watch the specified process.\n", stderr)
+                return 1
+            }
+            defer { watcher.close() }
+            guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else {
+                fputs("Could not connect to StayLid.\n", stderr)
+                return 1
+            }
+            defer { Darwin.close(fd) }
+            guard CLIProtocol.writeLine(fd: fd, "HOLD2 0 \(StayLidCore.sanitizeLeaseLabel(config.label))"),
+                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
+                fputs("StayLid rejected lease.\n", stderr)
+                return 1
+            }
+            onLeaseAcquired?()
+            // Arbitrary PID exit has unknown termination cause; close socket directly for zero-grace release.
+            switch watcher.waitOutcome() {
+            case .completed: return 0
+            case .interrupted(let sig): return sig > 0 ? (128 + sig) : 1
+            case .error: return 1
+            }
+
+        case .tree(let rootPID):
+            guard let watcher = ProcessScopeWatcher(
+                mode: .tree(rootPID),
+                maxTrackedPIDs: maxTrackedPIDs,
+                pollIntervalMs: pollIntervalMs,
+                interruptFD: effectiveInterruptFD,
+                hooks: hooks
+            ) else {
+                fputs("Cannot watch process tree for PID \(rootPID).\n", stderr)
+                return 1
+            }
+            defer { watcher.close() }
+            return runScopeWatchWithLease(
+                watcher: watcher,
+                label: config.label,
+                socketPath: socketPath,
+                launchIfNeeded: launchIfNeeded,
+                onLeaseAcquired: onLeaseAcquired,
+                onCoverageWarning: onCoverageWarning
+            )
+
+        case .pgid(let targetPGID):
+            guard let watcher = ProcessScopeWatcher(
+                mode: .pgid(targetPGID),
+                maxTrackedPIDs: maxTrackedPIDs,
+                pollIntervalMs: pollIntervalMs,
+                interruptFD: effectiveInterruptFD,
+                hooks: hooks
+            ) else {
+                fputs("Cannot watch process group \(targetPGID) (no live same-user members found).\n", stderr)
+                return 1
+            }
+            defer { watcher.close() }
+            return runScopeWatchWithLease(
+                watcher: watcher,
+                label: config.label,
+                socketPath: socketPath,
+                launchIfNeeded: launchIfNeeded,
+                onLeaseAcquired: onLeaseAcquired,
+                onCoverageWarning: onCoverageWarning
+            )
+        }
+    }
+
+    private static func runScopeWatchWithLease(
+        watcher: ProcessScopeWatcher,
+        label: String,
+        socketPath: String,
+        launchIfNeeded: Bool,
+        onLeaseAcquired: (() -> Void)?,
+        onCoverageWarning: ((String) -> Void)?
+    ) -> Int32 {
+        guard let fd = (launchIfNeeded ? connectOrLaunchApp(socketPath: socketPath) : connect(socketPath: socketPath)) else {
+            fputs("Could not connect to StayLid.\n", stderr)
+            return 1
+        }
+        defer { Darwin.close(fd) }
+        guard CLIProtocol.writeLine(fd: fd, "HOLD2 0 \(StayLidCore.sanitizeLeaseLabel(label))"),
+              let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
+            fputs("StayLid rejected lease.\n", stderr)
+            return 1
+        }
+        var reported = false
+        let emitIncomplete: (String) -> Void = { reason in
+            guard !reported else { return }
+            reported = true
+            fputs("Warning: StayLid watch coverage is incomplete (\(reason)); detached or excess descendants may not be tracked. Use 'staylid lease' or 'staylid run' for guaranteed coverage.\n", stderr)
+            _ = CLIProtocol.writeLine(fd: fd, "COVERAGE_INCOMPLETE", timeoutMs: 250)
+            onCoverageWarning?(reason)
+        }
+        watcher.onCoverageIncomplete = emitIncomplete
+        if watcher.coverageIncomplete {
+            emitIncomplete(watcher.coverageIncompleteReason ?? "partial process enumeration")
+        }
+        onLeaseAcquired?()
+        // Observed tree/group exit has unknown termination cause; close socket directly for zero-grace release.
+        switch watcher.wait() {
+        case .completed: return 0
+        case .interrupted(let sig): return sig > 0 ? (128 + sig) : 1
+        case .error: return 1
+        }
     }
 
     static var appBundleURL: URL? {
@@ -2908,6 +3830,12 @@ enum CLIClient {
           staylid dim                                              Dim built-in display now while staying awake
           staylid run [--label NAME] [--linger DUR|0] -- <cmd>     Hold awake while <cmd> runs, then release
           staylid watch <pid> [--label NAME] [--linger DUR|0]      Hold awake until <pid> exits (0s grace; unknown exit cause)
+          staylid watch --tree <pid> [--label NAME] [--linger DUR|0]
+                                                                   Best-effort descendant tree watch (same-UID, 256-PID cap, 0s grace)
+          staylid watch --pgid <pgid> [--label NAME] [--linger DUR|0]
+                                                                   Best-effort process-group watch (same-UID, 256-PID cap, 0s grace;
+                                                                   processes calling setsid/setpgid leave group — use 'lease'/'run'
+                                                                   for detached workers)
           staylid lease acquire [--key|--id ID] [--label NAME]     Acquire incarnation-scoped dual-expiry lease
                                 [--ttl DUR] [--max-ttl DUR]
                                 [--pid PID] [--linger DUR|0]
@@ -3182,31 +4110,10 @@ enum CLIClient {
             close(fd)
             exit(ended ? 0 : 1)
         case "watch":
-            guard args.count >= 2, let rawPid = Int32(args[1]), rawPid > 1 else {
-                fputs("Usage: staylid watch <pid> [--label NAME] [--linger DUR|0]\n", stderr); exit(2)
+            guard let config = parseWatchArgs(Array(args.dropFirst())) else {
+                fputs("\(watchUsageLine)\n", stderr); exit(2)
             }
-            var label = "pid \(rawPid)", rawLinger: String? = nil
-            var idx = 2
-            while idx < args.count {
-                if args[idx] == "--label", idx + 1 < args.count { label = args[idx + 1]; idx += 2; continue }
-                if args[idx] == "--linger", idx + 1 < args.count { rawLinger = args[idx + 1]; idx += 2; continue }
-                fputs("Usage: staylid watch <pid> [--label NAME] [--linger DUR|0]\n", stderr); exit(2)
-            }
-            guard resolveLingerArg(rawLinger) != nil else {
-                fputs("Invalid --linger duration (allowed: 0..10m)\n", stderr); exit(2)
-            }
-            guard let watcher = PIDWatcher(rawPid) else {
-                fputs("Cannot watch the specified process.\n", stderr); exit(1)
-            }
-            guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            guard CLIProtocol.writeLine(fd: fd, "HOLD2 0 \(StayLidCore.sanitizeLeaseLabel(label))"),
-                  let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
-                close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
-            }
-            // Arbitrary PID exit has unknown termination cause; close socket directly for zero-grace release.
-            let ended = watcher.wait()
-            close(fd)
-            exit(ended ? 0 : 1)
+            exit(runWatch(config: config))
         case "run":
             var idx = 1, customLabel: String? = nil, rawLinger: String? = nil
             while idx < args.count {
@@ -3399,7 +4306,7 @@ enum StatusJSONBuilder {
         leases: [CLIServer.LeaseSnapshot],
         admissionGeneration: UInt64,
         confirmedAC: Bool,
-        version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0",
+        version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1",
         now: TimeInterval = Date().timeIntervalSince1970,
         lingerNow: TimeInterval? = nil
     ) -> String {
@@ -3439,6 +4346,7 @@ enum StatusJSONBuilder {
             if let pid = s.pid { obj["pid"] = Int(pid) }
             if let sl = s.slidingRemainingSec { obj["sliding_remaining_sec"] = sl }
             if let hd = s.hardRemainingSec { obj["hard_remaining_sec"] = hd }
+            if s.coverageIncomplete { obj["coverage_incomplete"] = true }
             return obj
         }
         let safetyPause: Any = state.pauseReason?.rawValue ?? NSNull()
@@ -3487,6 +4395,7 @@ enum StatusJSONBuilder {
             "timer_remaining_sec": timerRem,
             "until_open": state.autoOffOnLidOpen,
             "disable_recovery": disableRecovery,
+            "coverage_incomplete": leases.contains(where: { $0.coverageIncomplete }),
             "leases": leaseObjs,
             "scheduled_wakes": [Any](),
             "safety_pause": safetyPause,
@@ -5479,7 +6388,7 @@ struct SettingsPage: View {
     @State private var shortcutError: String? = nil
     private func fmtMinute(_ m: Int) -> String { let v = ((m % 1440) + 1440) % 1440; return String(format: "%02d:%02d", v / 60, v % 60) }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
@@ -5730,7 +6639,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
