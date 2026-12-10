@@ -253,7 +253,15 @@ staylid version
 | **后台自适应定时唤醒** | **8 小时 `1–540` 次定时唤醒** | 面板关闭时停止每秒唤醒：开启菜单栏倒计时角标时，仅在显示分钟数变化时唤醒一次，最后 60 秒恢复 1 Hz（8 小时约 540 次而非 28,800 次；由回归检查 S84 校验）；关闭角标时仅在到期时唤醒一次。每日定时日程同样只在窗口边界唤醒。独立的 15 秒状态同步（8 小时约 1,920 次）保持不变 |
 | **真机资源占用** | **`~34 MB`，`0.0%` CPU** | Apple M1 `top` 实测（面板关闭）：主进程物理内存约 `34 MB`（RSS 随系统内存压力约 `9–18 MB`；实测于 v1.1.0）、`0.0%` CPU、`0.0` 能耗影响、每 15 秒约 `1` 次空闲唤醒；仅开启时拉起的 `--watchdog` 子进程约 `1.7 MB` 物理内存、`0.0%` CPU、`0` 次空闲唤醒 |
 
-> 上述实测数据采集自 Apple M1 MacBook，实际数值会随硬件与系统负载略有波动。可在本机运行 `./scripts/test.sh` 复测 IOKit / vnode 耗时，或运行 `./scripts/bench.sh` 采集实时资源占用。
+> 上述实测数据采集自 Apple M1 MacBook，实际数值会随硬件与系统负载略有波动。可在本机运行 `./scripts/test.sh` 复测 IOKit / vnode 耗时，运行 `./scripts/bench.sh --micro` 复测热路径微基准，或运行 `./scripts/bench.sh --live` 采集实时资源占用。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-v1.4.0-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-v1.4.0-light.svg">
+    <img src="docs/benchmarks-v1.4.0-light.svg" alt="StayLid v1.4.0 工程与验证性能基准" width="840">
+  </picture>
+</p>
 
 ---
 
@@ -327,18 +335,20 @@ StayLid/
 │   └── bench.sh                       # 只读真机 CPU、内存与空闲唤醒采集脚本
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 134 项回归、25k 随机序列、B1–B63 属性、I1–I79 与 3A–3D 多核 BFS 检验
+│       ├── main.swift                 # 135 项回归检查、25k 随机序列、B1–B63 属性、I1–I79 与 3A–3D 多核 BFS 检验
 │       └── shell_checks.swift         # 53 项壳层、唤醒/桥接/电源、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、实验性定时唤醒、JSON 状态、Hook 与 URL 自动化指南
 │   ├── QUALITY_CHALLENGE.md           # 热路径性能基准、结构化精简、历史缺陷属性化与隐式不变量验证报告
 │   ├── VERIFICATION.md                # 79 条不变量、3A–3D 边界、真机毕业矩阵与历史缺陷记录
+│   ├── benchmarks-v1.4.0-{light,dark}.svg
 │   ├── wordmark-{light,dark}.svg      # StayLid 官方浅/深色矢量字标
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg
 │   ├── highlights-{en,zh}-{light,dark}.svg
 │   └── preview-*.png
 ├── AGENTS.md                          # 面向修改 StayLid 仓库的开发契约（区别于 docs/AGENTS.md）
+├── CHANGELOG.md                       # 版本更新日志（至 v1.4.0）
 ├── README.md
 ├── README_zh.md
 └── LICENSE

@@ -5521,8 +5521,11 @@ enum ShellChecks {
             // Legacy scheduledWakes compatibility: preserve fractional numbers and fail-closed on non-JSON values
             let fracJSON = StatusJSONBuilder.encode(state: StayLidState(), leases: [], admissionGeneration: 1, confirmedAC: false, scheduledWakes: [["v": 1.5]], now: 1_796_900_100)
             let nanJSON = StatusJSONBuilder.encode(state: StayLidState(), leases: [], admissionGeneration: 1, confirmedAC: false, scheduledWakes: [["v": Double.nan]], now: 1_796_900_100)
-            if !fracJSON.contains("1.5") || nanJSON != #"{"error":"encode_failed","schema_version":1}"# { jsonOK = false }
-            // Parsed-object parity between typed scheduledWakeRecords and dict scheduledWakes + worst-case <= 64KiB proof
+            let fractionalRoot = (try? JSONSerialization.jsonObject(with: Data(fracJSON.utf8))) as? [String: Any]
+            let fractionalWakes = fractionalRoot?["scheduled_wakes"] as? [[String: Any]]
+            let fractionalValue = fractionalWakes?.first?["v"] as? NSNumber
+            if fractionalValue?.doubleValue != 1.5 || nanJSON != #"{"error":"encode_failed","schema_version":1}"# { jsonOK = false }
+            // Parsed-object parity between typed scheduledWakeRecords and dict scheduledWakes + 64 KiB check for an escape-heavy 32-lease, 73-wake fixture
             var st = StayLidState(); st.isOn = true; st.userHeld = true; st.wakeHoldActive = true; st.confirmedAC = true
             st.battery = BatteryReading(onBattery: false, percent: 100, isCharging: false)
             let maxLabel = String(repeating: "\"", count: 32)
@@ -5583,7 +5586,7 @@ enum ShellChecks {
                 && malformedWire.allSatisfy {
                     CLIProtocol.parseWireKV($0[...], allowLabel: true, rejectDuplicates: true) { _, _ in nil }.error == "ERR usage"
                 }
-            sCheck("Check 51: Wire framing 512B/1024B CRLF fuzzer, FastJSONWriter vs JSONSerialization bijectivity, <=64KiB max-payload proof, parseWireKV & 2,000-sample ISO-8601 oracle",
+            sCheck("Check 51: Wire framing 512B/1024B CRLF fuzzer, FastJSONWriter vs JSONSerialization bijectivity, 64 KiB check for an escape-heavy 32-lease, 73-wake fixture, parseWireKV & 2,000-sample ISO-8601 oracle",
                    framingOK && jsonOK && maxFrameBoundOK && isoOK && wireKVOK)
         }
 

@@ -53,7 +53,8 @@ func measure(_ name: String, iters: Int, _ body: () -> Int) {
     print("  \(name) checksum=\(acc)")
 }
 
-let pidMod = Int(ProcessInfo.processInfo.processIdentifier % 59)
+let pidMod = Int(ProcessInfo.processInfo.environment["STAYLID_BENCH_SEED"] ?? "17") ?? 17
+print("  fixture_seed=\(pidMod)")
 let epoch = 1_796_900_000 + Int64(pidMod)
 measure("ScheduledWakeStore.formatISO8601UTC", iters: 100_000) {
     Int(ScheduledWakeStore.formatISO8601UTC(epoch).utf8.dropFirst(17).first ?? 0)

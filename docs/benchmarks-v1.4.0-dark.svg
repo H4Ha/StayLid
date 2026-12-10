@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="468" viewBox="0 0 840 468" role="img" aria-label="StayLid v1.4.0 Quality and Performance Benchmarks">
+  <rect x="0.5" y="0.5" width="839" height="467" rx="16" fill="#131720" stroke="#262D3B" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="38" fill="#F0F4FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="18" font-weight="600" letter-spacing="-0.3">StayLid v1.4.0 — Engineering &amp; Verification Benchmarks</text>
+  <text x="32" y="58" fill="#9AA4B8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12">Apple M1 (8 cores) · Exploratory hot-path timings vs pre-refactor v1.4.0 (ed94a51) &amp; 4-layer finite-model BFS</text>
+  <line x1="32" y1="74" x2="808" y2="74" stroke="#232A38" stroke-width="1"/>
+
+  <!-- Row 1: 4 Summary KPIs -->
+  <g transform="translate(32, 88)">
+    <rect x="0" y="0" width="182" height="76" rx="10" fill="#1A202D" stroke="#2B3345"/>
+    <text x="14" y="21" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Hot-Path Peak Gain</text>
+    <text x="14" y="49" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">28.0×</text>
+    <text x="14" y="65" fill="#7B869E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">formatISO8601UTC · 25.2× JSON</text>
+
+    <rect x="198" y="0" width="182" height="76" rx="10" fill="#1A202D" stroke="#2B3345"/>
+    <text x="212" y="21" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Production Swift LOC</text>
+    <text x="212" y="49" fill="#F0F4FA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">-22.0%</text>
+    <text x="212" y="65" fill="#7B869E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">11,596 → 9,044 (-2,552 lines)</text>
+
+    <rect x="396" y="0" width="182" height="76" rx="10" fill="#1A202D" stroke="#2B3345"/>
+    <text x="410" y="21" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">4-Layer Finite BFS</text>
+    <text x="410" y="49" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">164.5M</text>
+    <text x="410" y="65" fill="#7B869E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">2.65M states in 4.57s (36M/s)</text>
+
+    <rect x="594" y="0" width="182" height="76" rx="10" fill="#1A202D" stroke="#2B3345"/>
+    <text x="608" y="21" fill="#8C97AE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="500">Automated Checks</text>
+    <text x="608" y="49" fill="#F0F4FA" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">I1–I79</text>
+    <text x="608" y="65" fill="#7B869E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">135 reg · B1–B63 · 53 shell</text>
+  </g>
+
+  <!-- Left Panel: Hot-Path Exploratory Speedups -->
+  <g transform="translate(32, 182)">
+    <rect x="0" y="0" width="446" height="254" rx="12" fill="#1A202D" stroke="#2B3345"/>
+    <text x="18" y="26" fill="#F0F4FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Hot-Path Exploratory Speedups (ns/op vs ed94a51)</text>
+
+    <!-- Bar 1: formatISO8601UTC 28.0x -->
+    <text x="18" y="54" fill="#C7D0E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">formatISO8601UTC</text>
+    <text x="428" y="54" text-anchor="end" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">28.0× (2,996 → 107 ns)</text>
+    <rect x="18" y="61" width="410" height="10" rx="5" fill="#252D3E"/>
+    <rect x="18" y="61" width="410" height="10" rx="5" fill="#2FD18B"/>
+
+    <!-- Bar 2: StatusJSONBuilder.encode 25.2x -->
+    <text x="18" y="94" fill="#C7D0E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">StatusJSONBuilder (32L+73W)</text>
+    <text x="428" y="94" text-anchor="end" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">25.2× (1.04ms → 41μs)</text>
+    <rect x="18" y="101" width="410" height="10" rx="5" fill="#252D3E"/>
+    <rect x="18" y="101" width="369" height="10" rx="5" fill="#22C07D"/>
+
+    <!-- Bar 3: parseWireKV 7.3x -->
+    <text x="18" y="134" fill="#C7D0E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">CLIProtocol.parseWireKV</text>
+    <text x="428" y="134" text-anchor="end" fill="#5EA2FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">7.3× (4,258 → 579 ns)</text>
+    <rect x="18" y="141" width="410" height="10" rx="5" fill="#252D3E"/>
+    <rect x="18" y="141" width="107" height="10" rx="5" fill="#5EA2FF"/>
+
+    <!-- Bar 4: parseStrictISO8601 5.3x -->
+    <text x="18" y="174" fill="#C7D0E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">parseStrictISO8601</text>
+    <text x="428" y="174" text-anchor="end" fill="#5EA2FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">5.3× (123 → 23 ns)</text>
+    <rect x="18" y="181" width="410" height="10" rx="5" fill="#252D3E"/>
+    <rect x="18" y="181" width="78" height="10" rx="5" fill="#4B91F7"/>
+
+    <!-- Bar 5: listPIDs 2.0x -->
+    <text x="18" y="214" fill="#C7D0E0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">listPIDs(128) fixture</text>
+    <text x="428" y="214" text-anchor="end" fill="#9AA4B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">2.0× (178 → 89 ns)</text>
+    <rect x="18" y="221" width="410" height="10" rx="5" fill="#252D3E"/>
+    <rect x="18" y="221" width="30" height="10" rx="5" fill="#7D89A0"/>
+  </g>
+
+  <!-- Right Panel: 4-Layer BFS Verification Wall Time -->
+  <g transform="translate(494, 182)">
+    <rect x="0" y="0" width="314" height="254" rx="12" fill="#1A202D" stroke="#2B3345"/>
+    <text x="18" y="26" fill="#F0F4FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">4-Layer BFS Runtime (0 counterexamples)</text>
+
+    <!-- 3A -->
+    <text x="18" y="54" fill="#C7D0E0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="600">3A · Core (73k states)</text>
+    <text x="296" y="54" text-anchor="end" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">0.052s (~112× v1.0)</text>
+    <rect x="18" y="61" width="278" height="9" rx="4.5" fill="#252D3E"/>
+    <rect x="18" y="61" width="12" height="9" rx="4.5" fill="#2FD18B"/>
+
+    <!-- 3B -->
+    <text x="18" y="96" fill="#C7D0E0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="600">3B · Thermal+AC (1.60M states)</text>
+    <text x="296" y="96" text-anchor="end" fill="#2FD18B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">3.58s (1.83× faster)</text>
+    <rect x="18" y="103" width="278" height="9" rx="4.5" fill="#252D3E"/>
+    <rect x="18" y="103" width="152" height="9" rx="4.5" fill="#22C07D"/>
+
+    <!-- 3C -->
+    <text x="18" y="138" fill="#C7D0E0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="600">3C · CLI+Linger (685k states)</text>
+    <text x="296" y="138" text-anchor="end" fill="#5EA2FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">0.67s (1.66× faster)</text>
+    <rect x="18" y="145" width="278" height="9" rx="4.5" fill="#252D3E"/>
+    <rect x="18" y="145" width="52" height="9" rx="4.5" fill="#5EA2FF"/>
+
+    <!-- 3D -->
+    <text x="18" y="180" fill="#C7D0E0" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="11" font-weight="600">3D · WakeHold 54b (287k states)</text>
+    <text x="296" y="180" text-anchor="end" fill="#5EA2FF" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">0.26s (2.03× space)</text>
+    <rect x="18" y="187" width="278" height="9" rx="4.5" fill="#252D3E"/>
+    <rect x="18" y="187" width="24" height="9" rx="4.5" fill="#4B91F7"/>
+
+    <!-- Footer callout inside right panel -->
+    <line x1="18" y1="212" x2="296" y2="212" stroke="#232A38" stroke-width="1"/>
+    <text x="18" y="232" fill="#9AA4B8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10.5">Layer 3D caught &amp; fixed real I76 counterexample</text>
+    <text x="18" y="245" fill="#7B869E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="10">(576 illegal pendingRestore states → 0)</text>
+  </g>
+</svg>

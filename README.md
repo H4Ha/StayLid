@@ -253,7 +253,15 @@ Disabled by default for security. Enable **URL Automation** in **Settings → Au
 | **Adaptive background timers** | **`1–540` timer wakes / 8 h** | With the panel closed, active timers stop ticking at 1 Hz. With the menu bar badge on, it wakes once per displayed minute change plus 1 Hz in the final 60 s (~540 wakes over 8 h instead of 28,800; verified by regression S84). With the badge off, it schedules a single wakeup at expiry. Daily Schedule likewise wakes only at window boundaries. The separate 15 s state sync (~1,920 wakes / 8 h) is unchanged |
 | **Live resource footprint** | **`~34 MB`, `0.0%` CPU** | Measured via `top` on Apple M1 (panel closed): main app `~34 MB` physical footprint (RSS roughly `9–18 MB` under normal pressure; measured on v1.1.0), `0.0%` CPU, `0.0` Energy Impact, `~1` idle wakeup per 15 s; on-demand `--watchdog` child (only while active) uses `~1.7 MB` footprint, `0.0%` CPU, and `0` idle wakeups |
 
-> Timings and resource figures were measured on an Apple M1 MacBook running macOS and vary by machine and OS load. Reproduce the IOKit / vnode benchmarks locally with `./scripts/test.sh` and live footprint sampling with `./scripts/bench.sh`.
+> Timings and resource figures were measured on an Apple M1 MacBook running macOS and vary by machine and OS load. Reproduce the IOKit / vnode benchmarks locally with `./scripts/test.sh`, hot-path microbenchmarks with `./scripts/bench.sh --micro`, and live footprint sampling with `./scripts/bench.sh --live`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-v1.4.0-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-v1.4.0-light.svg">
+    <img src="docs/benchmarks-v1.4.0-light.svg" alt="StayLid v1.4.0 engineering and verification benchmarks" width="840">
+  </picture>
+</p>
 
 ---
 
@@ -279,7 +287,7 @@ All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug remind
 - Four-layer multi-core BFS model checking (Layers 3A–3D: **2,647,204 abstract states / 164,500,672 transitions**) covers the reducer domains documented in [Verification](docs/VERIFICATION.md#1-step-invariants-i1i79).
 - **53** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, readiness handshake & `arm() -> Bool` refusal, `SystemPowerWakeMonitor` (`IORegisterForSystemPower` async dispatch & stop invalidation), record-scoped OS-bounded `DarkWakeBridgeAssertion`, `[Experimental]` `staylid wake` fail-closed default backend, store/quotas/window/privileged-commit transaction, integrated unplug timings & thermal revocation, and wire-protocol checks, real Unix domain socket & `MSG_PEEK`/Pipe `readLine` fuzzing, unified `CLILeaseRegistry` dual-expiry/incarnation/grace-floor/crash-bypass semantics, atomic `ownershipGeneration` disable/sleep/`off --if-idle` commit boundaries, generation-bound `SharedPIDWatcher` (`kqueue EVFILT_PROC` + `proc_pidinfo` identity), real-process `staylid watch --tree` & `--pgid` continuity/identity/reused-root/recycled-PGID/256-PID-cap/`coverage_incomplete` checks, `STATUS JSON` schema v1, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `HeroModel` truthfulness, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, localization, and randomized framing/JSON/ISO-8601/watcher/journal bijectivity provers (Checks 51–53)
 
-These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 79 invariants, exact coverage boundaries, real-hardware graduation matrix, and defect log, and **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)** for hot-path benchmarks and formal proof results.
+These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 79 invariants, exact coverage boundaries, real-hardware graduation matrix, and defect log, and **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)** for hot-path benchmarks and finite-model results.
 
 ### Known Limits & Safety Notes
 
@@ -327,18 +335,20 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 134 regressions, 25k-trace fuzzer, B1–B63 props, I1–I79 & 3A–3D multi-core BFS
+│       ├── main.swift                 # 135 regression checks, 25k-trace fuzzer, B1–B63 props, I1–I79 & 3A–3D multi-core BFS
 │       └── shell_checks.swift         # 53 shell, wake/bridge/power, CLI socket/lease/kqueue/JSON, fuzzing & property checks
 ├── docs/
 │   ├── AGENTS.md                      # CLI lease, linger, experimental wake, JSON status, hooks & URL automation guide for AI agents
-│   ├── QUALITY_CHALLENGE.md           # Hot-path benchmarks, structural reduction, bug-to-property & implicit-invariant proof report
+│   ├── QUALITY_CHALLENGE.md           # Hot-path benchmarks, structural reduction, bug-to-property & implicit-invariant report
 │   ├── VERIFICATION.md                # 79 invariants, 3A–3D coverage boundaries, graduation matrix & defect log
+│   ├── benchmarks-v1.4.0-{light,dark}.svg
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg
 │   ├── highlights-{en,zh}-{light,dark}.svg
 │   └── preview-*.png
 ├── AGENTS.md                          # Repository development contract for agents modifying StayLid (distinct from docs/AGENTS.md)
+├── CHANGELOG.md                       # Release history through v1.4.0
 ├── README.md
 ├── README_zh.md
 └── LICENSE

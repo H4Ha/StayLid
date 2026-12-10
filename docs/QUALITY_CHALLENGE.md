@@ -7,9 +7,9 @@ The verifier and Universal build use warnings-as-errors. The benchmark script me
 
 ## Pillar 1 — Make This Faster (Production Hot Paths + Formal Verification)
 
-### 1A. Production Hot-Path Microbenchmarks (Matched Observable Harness, `-O -swift-version 5 -warnings-as-errors`)
+### 1A. Production Hot-Path Microbenchmarks (Observable Harness, `-O -swift-version 5 -warnings-as-errors`)
 
-Both `ed94a51` (extracted cleanly via `git archive` into `/tmp`) and the revised branch were compiled and run back-to-back with the same runtime-seeded inputs, 9 active + 64 historical wake records, and observable checksums printed outside each timed loop:
+The table records exploratory elapsed times. Reproducing the comparison requires the baseline adapter and the fixture seed used for both runs.
 
 | Hot Path | Baseline (`ed94a51`) | Post-Challenge | Speedup | Root-Cause Optimization |
 |---|---:|---:|---:|---|
@@ -18,7 +18,7 @@ Both `ed94a51` (extracted cleanly via `git archive` into `/tmp`) and the revised
 | `CLIProtocol.parseWireKV` (5 pairs + label, 200k iters) | `4,258.3 ns/op` | `579.4 ns/op` | **7.3×** | Direct UTF-8 index scanning with Unicode edge-whitespace fallback replacing Foundation `range(of:)` + `[Substring]` split allocations. |
 | `ScheduledWakeStore.parseStrictISO8601` (100k iters) | `123.2 ns/op` | `23.1 ns/op` | **5.3×** | Zero-copy contiguous UTF-8 byte parser with Unicode edge-whitespace fallback, leap-year calendar validation, and civil-to-days arithmetic. |
 | `ProcessScopeWatcher.listPIDs(128)` (50k iters) | `178.1 ns/op` | `89.4 ns/op` | **2.0×** | Injected PID-list wrapper fixture using a caller-owned scratch buffer. Production retains a shared allocation and still retries from its initial logical query capacity. |
-| `StayLidCore.parseDurationSeconds` (200k iters) | `18.8 ns/op` | `20.4 ns/op` | **0.92×** (parity) | Unified `parseDurationASCII` fast path shared with `parseDurationMinutes` (runtime parity with baseline). |
+| `StayLidCore.parseDurationSeconds` (200k iters) | `18.8 ns/op` | `20.4 ns/op` | **0.92×** (8.5% higher elapsed time in this run) | Unified the duration parser shared with parseDurationMinutes. |
 
 ### 1B. Exhaustive 4-Layer BFS Model Checker & Property Suite (`./scripts/test.sh`, `-O -whole-module-optimization`)
 
@@ -78,7 +78,7 @@ The verifier retains S1–S134, B1–B53, and Shell Checks 1–50. B54–B63 add
 | AC-loss / critical thermal / unreadable battery evicting regular non-AC owners | `B61` (`tests/verify/main.swift`) | 500 mixed regular + AC-scoped ownership states |
 | Open-lid `Keep Display Awake` assertion leaking across lid close / dim / exit / stale callbacks | `B62` (`tests/verify/main.swift`) | 500 multi-event mutual-exclusion trials |
 | DST spring-forward / fall-back schedule windows, clock deadlines, duration & label edge cases | `B63` (`tests/verify/main.swift`) | 5,000 multi-TZ DST + 1,000 parser/sanitizer differential checks |
-| 512B/1024B CRLF wire framing overflow, embedded CR, JSON escaping, 64 KiB reply ceiling, ISO-8601 leap/TZ bugs | `Check 51` (`tests/verify/shell_checks.swift`) | 18 socketpair framing boundaries, 500 JSON strings, worst-case 32L+73W bound, 2,000 ISO-8601 round-trips |
+| 512B/1024B CRLF wire framing overflow, embedded CR, JSON escaping, 64 KiB reply ceiling, ISO-8601 leap/TZ bugs | `Check 51` (`tests/verify/shell_checks.swift`) | 18 socketpair framing boundaries, 500 JSON strings, 64 KiB check for an escape-heavy 32-lease, 73-wake fixture, 2,000 ISO-8601 round-trips |
 | `CLIServer` ownership-generation monotonicity, `listPIDs` scratch-reuse / zero-with-errno / `EOVERFLOW`, self-watch exclusion | `Check 52` (`tests/verify/shell_checks.swift`) | 100 ownership transitions + 40 randomized PID lists + error injections |
 | `ScheduledWakeStore` journal bijectivity, 9-record writer/loader active-cap equivalence & off-main missing-helper refusal | `Check 53` (`tests/verify/shell_checks.swift`) | 300 journal mutation attempts with periodic reloads, a deterministic 9/10 active-record boundary, and off-main missing-helper refusal |
 
