@@ -2658,6 +2658,7 @@ enum CLIClient {
         }
         let gwDfl = fcntl(gateWriteFD, F_GETFD)
         if gwDfl >= 0 { _ = fcntl(gateWriteFD, F_SETFD, gwDfl | FD_CLOEXEC) }
+        guard fcntl(gateWriteFD, F_SETNOSIGPIPE, 1) == 0 else { close(fd); return 1 }
         if gateReadFD < 3 {
             let moved = fcntl(gateReadFD, F_DUPFD_CLOEXEC, 3)
             if moved >= 0 {
@@ -2741,9 +2742,11 @@ enum CLIClient {
 
         // Release launcher to invoke execvp now that foreground-group dedup is active.
         var ackByte: UInt8 = 1
+        var gateAcknowledged = false
         while true {
             let wn = Darwin.write(gateWriteFD, &ackByte, 1)
             if wn < 0 && errno == EINTR { continue }
+            gateAcknowledged = wn == 1
             break
         }
         close(gateWriteFD); gateWriteFD = -1
@@ -2838,7 +2841,7 @@ enum CLIClient {
             drainErrPipe()
             reapIfExited()
             if waitFailed { break }
-            if execConfirmed && !notifiedChildStarted && !childReaped && activeChildPID > 1 {
+            if gateAcknowledged && execConfirmed && !notifiedChildStarted && !childReaped && activeChildPID > 1 {
                 notifiedChildStarted = true
                 onChildStarted?(activeChildPID)
             }
@@ -2879,7 +2882,7 @@ enum CLIClient {
         }
 
         let wStatus = childStatus & 0x7f
-        if execConfirmed && wStatus == 0 {
+        if gateAcknowledged && execConfirmed && wStatus == 0 {
             let exitCode = (childStatus >> 8) & 0xff
             _ = CLIProtocol.writeLine(fd: fd, "RELEASE")
             _ = CLIProtocol.readLine(fd: fd, timeoutMs: 1000)
