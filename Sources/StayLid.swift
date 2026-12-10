@@ -682,6 +682,8 @@ final class ProcessScopeWatcher {
         var selfUID: () -> uid_t
         var registerProcKnote: ((Int32, pid_t, UInt64) -> Int32)?
         var deleteProcKnote: ((Int32, pid_t) -> Int32)? = nil
+        var waitEvents: ((Int32, inout [Darwin.kevent], timespec) -> (count: Int32, err: Int32))? = nil
+        var onProcessAttached: ((pid_t) -> Void)? = nil
 
         static let live = Hooks(
             probeProcess: { ProcessBSDInfo.live($0) },
@@ -689,7 +691,9 @@ final class ProcessScopeWatcher {
             listPgrpPIDs: { ProcessScopeWatcher.listPIDs(target: $0, using: proc_listpgrppids) },
             selfUID: { getuid() },
             registerProcKnote: nil,
-            deleteProcKnote: nil
+            deleteProcKnote: nil,
+            waitEvents: nil,
+            onProcessAttached: nil
         )
     }
 
@@ -931,6 +935,7 @@ final class ProcessScopeWatcher {
             return false
         }
         tracked[rootPID] = TrackedProcess(identity: after.identity, regGen: gen)
+        hooks.onProcessAttached?(rootPID)
         return true
     }
 
@@ -986,6 +991,7 @@ final class ProcessScopeWatcher {
         }
 
         tracked[pid] = TrackedProcess(identity: after.identity, regGen: gen)
+        hooks.onProcessAttached?(pid)
         return true
     }
 
@@ -1088,6 +1094,7 @@ final class ProcessScopeWatcher {
         }
 
         tracked[pid] = TrackedProcess(identity: after.identity, regGen: gen)
+        hooks.onProcessAttached?(pid)
         return true
     }
 
@@ -1192,12 +1199,22 @@ final class ProcessScopeWatcher {
                 tv_sec: pollIntervalMs / 1000,
                 tv_nsec: (pollIntervalMs % 1000) * 1_000_000
             )
-            let n = kevent(kqFD, nil, 0, &events, Int32(events.count), &timeout)
+            let n: Int32
+            let waitErr: Int32
+            if let override = hooks.waitEvents {
+                let res = override(kqFD, &events, timeout)
+                n = res.count
+                waitErr = res.err
+            } else {
+                errno = 0
+                let rc = kevent(kqFD, nil, 0, &events, Int32(events.count), &timeout)
+                n = rc
+                waitErr = rc < 0 ? errno : 0
+            }
             if n < 0 {
-                if errno == EINTR { continue }
-                let err = errno
+                if waitErr == EINTR { continue }
                 failed = true
-                markCoverageIncomplete("kqueue wait failed (errno=\(err))")
+                markCoverageIncomplete("kqueue wait failed (errno=\(waitErr))")
                 return .error
             }
 
@@ -1722,9 +1739,7 @@ final class CLIServer {
                 return false
             }
             if allowPausedOwners {
-                let hasPendingAdmission = socketLeases.values.contains(where: { $0.pendingReply })
-                    || keyedLeases.values.contains(where: { $0.pendingReplyFD != nil })
-                guard appIsPaused && !hasPendingAdmission else { return false }
+                guard appIsPaused && !hasPendingAdmissionLocked() else { return false }
             } else {
                 if totalActiveLeaseCountLocked() > 0 || appHasNonCLIOwner {
                     return false
@@ -1757,6 +1772,15 @@ final class CLIServer {
 
     func reapExpiredLeases() {
         onQueue { _ = expireDueKeyedLeasesLocked(emitIfChanged: true) }
+    }
+
+    private func hasPendingAdmissionLocked() -> Bool {
+        socketLeases.values.contains(where: { $0.pendingReply })
+            || keyedLeases.values.contains(where: { $0.pendingReplyFD != nil })
+    }
+
+    func hasPendingAdmission() -> Bool {
+        onQueue { hasPendingAdmissionLocked() }
     }
 
     func snapshotStatusLeases() -> (leases: [LeaseSnapshot], generation: UInt64) {

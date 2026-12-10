@@ -12,6 +12,7 @@ enum ShellChecks {
             let modeArg = CommandLine.arguments[3]
             let target = pid_t(CommandLine.arguments[4]) ?? 0
             let label = CommandLine.arguments[5]
+            let readyMarkerPath = CommandLine.arguments.count >= 7 ? CommandLine.arguments[6] : nil
             let scope: CLIClient.WatchScope
             switch modeArg {
             case "pid": scope = .pid(target)
@@ -23,7 +24,14 @@ enum ShellChecks {
                 config: CLIClient.WatchConfig(scope: scope, label: label, lingerRaw: "60s"),
                 socketPath: sock,
                 launchIfNeeded: false,
-                pollIntervalMs: 40
+                pollIntervalMs: 40,
+                onLeaseAcquired: {
+                    if let marker = readyMarkerPath, !marker.isEmpty {
+                        let tmp = marker + ".tmp"
+                        try? "acquired\n".write(toFile: tmp, atomically: false, encoding: .utf8)
+                        _ = Darwin.rename(tmp, marker)
+                    }
+                }
             )
             exit(rc)
         }
@@ -1760,8 +1768,9 @@ enum ShellChecks {
                 return pred()
             }
             func waitProcessExit(_ proc: Process, timeout: TimeInterval = 5.0) -> Bool {
+                guard proc.processIdentifier > 0 else { return true }
                 if !waitUntil(timeout, { !proc.isRunning }) {
-                    proc.terminate()
+                    if proc.isRunning { proc.terminate() }
                     _ = waitUntil(2.0) { !proc.isRunning }
                 }
                 if !proc.isRunning { proc.waitUntilExit() }
@@ -1970,15 +1979,21 @@ enum ShellChecks {
                     try parent.run()
                     var leaseAcquired = false
                     var watchResult: Int32 = -1
+                    var attached24c = Set<pid_t>()
                     let watchDone = DispatchSemaphore(value: 0)
                     if started {
                         let pPID = parent.processIdentifier
+                        var hooks24c = ProcessScopeWatcher.Hooks.live
+                        hooks24c.onProcessAttached = { pid in
+                            stateLock.lock(); attached24c.insert(pid); stateLock.unlock()
+                        }
                         DispatchQueue.global(qos: .userInitiated).async {
                             let rc = CLIClient.runWatch(
                                 config: CLIClient.WatchConfig(scope: .tree(pPID), label: "tree-postfork", lingerRaw: nil),
                                 socketPath: sock,
                                 launchIfNeeded: false,
                                 pollIntervalMs: 40,
+                                hooks: hooks24c,
                                 onLeaseAcquired: {
                                     stateLock.lock(); leaseAcquired = true; stateLock.unlock()
                                 }
@@ -1997,10 +2012,10 @@ enum ShellChecks {
                            let cp = Int32(txt.trimmingCharacters(in: .whitespacesAndNewlines)) {
                             childPID = cp
                         }
-                        // Allow NOTE_FORK + discovery while parent is still alive
-                        let observeDeadline = Date().addingTimeInterval(0.20)
-                        while Date() < observeDeadline {
-                            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        // Gate parent exit strictly on confirmed attachment of childPID (no timing sleep)
+                        let childAttached = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return childPID > 1 && attached24c.contains(childPID)
                         }
                         // Now parent exits; observed reparented child must keep lease alive!
                         FileManager.default.createFile(atPath: parentExitGate, contents: Data())
@@ -2018,7 +2033,7 @@ enum ShellChecks {
                         let finished = waitUntil { watchDone.wait(timeout: .now()) == .success }
                         let released = waitUntil { srv.snapshotLeases().isEmpty }
                         stateLock.lock(); let rc = watchResult; stateLock.unlock()
-                        postAttachForkOK = gotLease && ready && parentGone && heldForPostForkChild && finished && rc == 0 && released
+                        postAttachForkOK = gotLease && ready && childAttached && parentGone && heldForPostForkChild && finished && rc == 0 && released
                     }
                 } catch {}
                 FileManager.default.createFile(atPath: forkGate, contents: Data())
@@ -2061,9 +2076,134 @@ enum ShellChecks {
                 }
             }
 
+            // 24e. Unseen immediate double-fork/detachment boundary:
+            //   After watcher admission, root spawns an intermediate child that immediately forks a detached grandchild
+            //   and exits before the watcher's next child scan runs. Once root exits, the watch ends cleanly (0s grace)
+            //   while the unseen detached grandchild (ppid == 1) remains alive until its own gate opens.
+            var unseenDoubleForkOK = false
+            do {
+                let forkGate = dir + "/f24e.gate"
+                let rootExitGate = dir + "/p24e.gate"
+                let grandGate = dir + "/g24e.gate"
+                let grandReady = dir + "/r24e_grand.txt"
+                let forkDone = dir + "/r24e_done.txt"
+                let script = """
+                import os, subprocess, sys, time
+                deadline = time.monotonic() + 20
+                while not os.path.exists(r'\(forkGate)') and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                gc_code = "import os, time\\ndeadline = time.monotonic() + 20\\nwhile not os.path.exists(r'\(grandGate)') and time.monotonic() < deadline: time.sleep(0.02)\\n"
+                inter_code = (
+                    "import os, subprocess, sys\\n"
+                    f"g = subprocess.Popen([sys.executable, '-c', {gc_code!r}], start_new_session=True)\\n"
+                    "with open(r'\(grandReady).tmp', 'w') as f: f.write(f'{g.pid}\\\\n')\\n"
+                    "os.replace(r'\(grandReady).tmp', r'\(grandReady)')\\n"
+                )
+                inter = subprocess.Popen([sys.executable, "-c", inter_code])
+                inter.wait()
+                with open(r'\(forkDone).tmp', 'w') as f:
+                    f.write("done\\n")
+                os.replace(r'\(forkDone).tmp', r'\(forkDone)')
+                while not os.path.exists(r'\(rootExitGate)') and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                """
+                let root = Process()
+                root.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                root.arguments = ["-c", script]
+                root.standardOutput = FileHandle.nullDevice
+                root.standardError = FileHandle.nullDevice
+                let scanCond = NSCondition()
+                var blockPostForkScans = false
+                var grandPID: pid_t = 0
+                defer {
+                    scanCond.lock()
+                    blockPostForkScans = false
+                    scanCond.broadcast()
+                    scanCond.unlock()
+                }
+                do {
+                    try root.run()
+                    var leaseAcquired = false
+                    var watchResult: Int32 = -1
+                    var attached24e = Set<pid_t>()
+                    let watchDone = DispatchSemaphore(value: 0)
+                    if started {
+                        let rPID = root.processIdentifier
+                        var hooks24e = ProcessScopeWatcher.Hooks.live
+                        hooks24e.onProcessAttached = { pid in
+                            stateLock.lock(); attached24e.insert(pid); stateLock.unlock()
+                        }
+                        hooks24e.listChildPIDs = { parentPID in
+                            scanCond.lock()
+                            let waitDeadline = Date().addingTimeInterval(5.0)
+                            while blockPostForkScans && Date() < waitDeadline {
+                                scanCond.wait(until: waitDeadline)
+                            }
+                            scanCond.unlock()
+                            return ProcessScopeWatcher.listPIDs(target: parentPID, using: proc_listchildpids)
+                        }
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(rPID), label: "tree-doublefork", lingerRaw: "60s"),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                hooks: hooks24e,
+                                onLeaseAcquired: {
+                                    stateLock.lock(); leaseAcquired = true; stateLock.unlock()
+                                }
+                            )
+                            stateLock.lock(); watchResult = rc; stateLock.unlock()
+                            watchDone.signal()
+                        }
+                        let gotLease = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return leaseAcquired && srv.snapshotLeases().count == 1
+                        }
+                        // Hold child scans across the immediate double-fork so intermediate exits & is reaped before discovery
+                        scanCond.lock(); blockPostForkScans = true; scanCond.unlock()
+                        FileManager.default.createFile(atPath: forkGate, contents: Data())
+                        let doubleForked = waitUntil {
+                            FileManager.default.fileExists(atPath: forkDone)
+                                && FileManager.default.fileExists(atPath: grandReady)
+                        }
+                        if doubleForked, let txt = try? String(contentsOfFile: grandReady, encoding: .utf8),
+                           let gp = Int32(txt.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            grandPID = gp
+                        }
+                        let grandOrphaned = waitUntil {
+                            grandPID > 1 && ProcessBSDInfo.live(grandPID)?.ppid == 1
+                        }
+                        // Unblock watcher scans now that intermediate is gone and detached grandchild has ppid == 1
+                        scanCond.lock(); blockPostForkScans = false; scanCond.broadcast(); scanCond.unlock()
+                        FileManager.default.createFile(atPath: rootExitGate, contents: Data())
+                        _ = waitProcessExit(root)
+                        let finishedWhileGrandAlive = waitUntil { watchDone.wait(timeout: .now()) == .success }
+                        let grandStillAliveAfterWatch = grandPID > 1 && ProcessIdentity.live(grandPID) != nil
+                        let leaseReleasedZeroGrace = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return srv.snapshotLeases().isEmpty && lastLabels.isEmpty && lastDisp == .none && lastLingerDeadline == nil
+                        }
+                        stateLock.lock()
+                        let rc = watchResult
+                        let grandNeverTracked = !attached24e.contains(grandPID)
+                        stateLock.unlock()
+                        unseenDoubleForkOK = gotLease && doubleForked && grandOrphaned && grandNeverTracked
+                            && finishedWhileGrandAlive && grandStillAliveAfterWatch && rc == 0 && leaseReleasedZeroGrace
+                    }
+                } catch {}
+                FileManager.default.createFile(atPath: forkGate, contents: Data())
+                FileManager.default.createFile(atPath: rootExitGate, contents: Data())
+                FileManager.default.createFile(atPath: grandGate, contents: Data())
+                _ = waitProcessExit(root)
+                if grandPID > 1 {
+                    _ = waitUntil(3.0) { ProcessIdentity.live(grandPID) == nil }
+                }
+            }
+
             srv.stop()
-            sCheck("Check 24: Real-process --tree survives reparenting, tracks grandchild & post-attach forks, ignores observer & releases with 0s grace",
-                   started && parentEarlyExitOK && grandchildOK && postAttachForkOK && treeIgnoresObserverOK)
+            sCheck("Check 24: Real-process --tree survives reparenting, tracks grandchild & post-attach forks, covers unseen double-fork boundary, ignores observer & releases with 0s grace",
+                   started && parentEarlyExitOK && grandchildOK && postAttachForkOK && treeIgnoresObserverOK && unseenDoubleForkOK)
         }
 
         // 25. --tree identity/reused-PID/cross-UID rejection, Darwin zero-with-errno listPIDs, 256/257 cap, kqueue errors, HOLD2 WATCH / COVERAGE_INCOMPLETE wire handshake & CANCELLED teardown
@@ -2322,10 +2462,26 @@ enum ShellChecks {
                     return false
                 }()
 
+                // Tree proc_listchildpids error sets coverageIncomplete with proc_listchildpids diagnostic
+                var errFlagOK = false
+                do {
+                    let errHooks = ProcessScopeWatcher.Hooks(
+                        probeProcess: { pid in pid == 2000 ? ProcessBSDInfo(identity: ProcessIdentity(uid: uid, pid: 2000, birthSec: 1, birthUsec: 1), ppid: 1, pgid: 2000) : nil },
+                        listChildPIDs: { _ in .error(EPERM) },
+                        listPgrpPIDs: { _ in .error(EPERM) },
+                        selfUID: { uid },
+                        registerProcKnote: { _, _, _ in 0 }
+                    )
+                    if let wErr = ProcessScopeWatcher(mode: .tree(2000), hooks: errHooks) {
+                        errFlagOK = wErr.coverageIncomplete && (wErr.coverageIncompleteReason?.contains("proc_listchildpids") == true)
+                        wErr.close()
+                    }
+                }
+
                 identitySecurityOK = baseIdentityOK && esrchLiveOK && esrchGoneOK
                     && rootFailNil && (initRootFailDiag?.contains("kqueue attach failed") == true)
                     && pgidFailNil && (initPGIDFailDiag?.contains("proc_listpgrppids") == true)
-                    && detachFailOK && cap256BoundaryOK
+                    && errFlagOK && detachFailOK && cap256BoundaryOK
                     && listZeroEpermOK && listZeroEnomemThenSuccessOK && listPersistentEnomemOK && listPersistentEintrOK && listZeroClearErrnoOK
             }
 
@@ -2337,8 +2493,20 @@ enum ShellChecks {
                 let sock = dir + "/cli.sock"
                 defer { try? FileManager.default.removeItem(atPath: dir) }
                 let srv = CLIServer(socketPath: sock)
-                srv.onLeasesChanged = { labels, gen, _, _ in
-                    if !labels.isEmpty { srv.resolvePendingLeases(awake: true, generation: gen) }
+                let srvStateLock = NSLock()
+                var srvEmptyCallbacks = 0
+                var srvLastEmptyDisp: CLIServer.LeaseReleaseDisposition = .none
+                var srvLastEmptyLinger: TimeInterval? = nil
+                srv.onLeasesChanged = { labels, gen, disp, lingerDl in
+                    if labels.isEmpty {
+                        srvStateLock.lock()
+                        srvEmptyCallbacks += 1
+                        srvLastEmptyDisp = disp
+                        srvLastEmptyLinger = lingerDl
+                        srvStateLock.unlock()
+                    } else {
+                        srv.resolvePendingLeases(awake: true, generation: gen)
+                    }
                 }
                 srv.onCommand = { cmd, reply in
                     if cmd == "STATUS JSON" {
@@ -2359,8 +2527,9 @@ enum ShellChecks {
                     return pred()
                 }
                 func waitProcessExit(_ proc: Process, timeout: TimeInterval = 5.0) {
+                    guard proc.processIdentifier > 0 else { return }
                     if !waitUntil(timeout, { !proc.isRunning }) {
-                        proc.terminate()
+                        if proc.isRunning { proc.terminate() }
                         _ = waitUntil(2.0) { !proc.isRunning }
                     }
                     if !proc.isRunning { proc.waitUntilExit() }
@@ -2556,24 +2725,64 @@ enum ShellChecks {
                 // Part 3: Old-peer rejection (ERR usage on HOLD2 WATCH) & late marker ACK failure -> returns 1
                 var oldPeerAndAckFailOK = false
                 do {
-                    let runMockPeer: (String, Bool, Bool, DispatchSemaphore, DispatchSemaphore) -> Void = { path, acceptHold, ackMarker, ready, stopSem in
+                    final class MockPeerState {
+                        let lock = NSLock()
+                        var listenOK = false
+                        var accepted = false
+                        var firstLine: String? = nil
+                        var secondLine: String? = nil
+                    }
+                    let runMockPeer: (String, String, Bool, Bool, DispatchSemaphore, DispatchSemaphore, DispatchSemaphore, MockPeerState) -> Void = {
+                        path, expectedFirstLine, acceptHold, ackMarker, ready, stopSem, doneSem, state in
                         let lfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-                        guard lfd >= 0, let sa = CLIProtocol.makeSockAddr(path: path) else { ready.signal(); return }
+                        guard lfd >= 0 else {
+                            ready.signal()
+                            doneSem.signal()
+                            return
+                        }
+                        defer {
+                            Darwin.close(lfd)
+                            doneSem.signal()
+                        }
+                        guard let sa = CLIProtocol.makeSockAddr(path: path) else {
+                            ready.signal()
+                            return
+                        }
                         var addr = sa.0
                         let bound = withUnsafePointer(to: &addr) {
                             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(lfd, $0, sa.1) }
                         }
-                        guard bound == 0, Darwin.listen(lfd, 4) == 0 else { Darwin.close(lfd); ready.signal(); return }
+                        guard bound == 0, Darwin.listen(lfd, 4) == 0 else {
+                            ready.signal()
+                            return
+                        }
+                        state.lock.lock(); state.listenOK = true; state.lock.unlock()
                         ready.signal()
+
+                        var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
+                        var prc: Int32
+                        repeat {
+                            prc = Darwin.poll(&pfd, 1, 4000)
+                        } while prc < 0 && errno == EINTR
+                        guard prc == 1, (pfd.revents & Int16(POLLIN)) != 0 else { return }
+
                         let cfd = Darwin.accept(lfd, nil, nil)
-                        if cfd >= 0 {
-                            _ = CLIProtocol.configureSocket(cfd)
-                            if let line = CLIProtocol.readLine(fd: cfd, timeoutMs: 2000) {
-                                if !acceptHold {
-                                    _ = CLIProtocol.writeLine(fd: cfd, "ERR usage")
-                                } else if line.hasPrefix("HOLD2 WATCH ") {
-                                    _ = CLIProtocol.writeLine(fd: cfd, "OK LEASE mock")
-                                    if let second = CLIProtocol.readLine(fd: cfd, timeoutMs: 3000), second == "COVERAGE_INCOMPLETE" {
+                        guard cfd >= 0 else { return }
+                        defer { Darwin.close(cfd) }
+                        state.lock.lock(); state.accepted = true; state.lock.unlock()
+                        _ = CLIProtocol.configureSocket(cfd)
+
+                        if let line = CLIProtocol.readLine(fd: cfd, timeoutMs: 2000) {
+                            state.lock.lock(); state.firstLine = line; state.lock.unlock()
+                            if line != expectedFirstLine {
+                                _ = CLIProtocol.writeLine(fd: cfd, "ERR unexpected")
+                            } else if !acceptHold {
+                                _ = CLIProtocol.writeLine(fd: cfd, "ERR usage")
+                            } else {
+                                _ = CLIProtocol.writeLine(fd: cfd, "OK LEASE mock")
+                                if let second = CLIProtocol.readLine(fd: cfd, timeoutMs: 3000) {
+                                    state.lock.lock(); state.secondLine = second; state.lock.unlock()
+                                    if second == "COVERAGE_INCOMPLETE" {
                                         if ackMarker {
                                             _ = CLIProtocol.writeLine(fd: cfd, "OK COVERAGE_INCOMPLETE")
                                         } else {
@@ -2582,40 +2791,58 @@ enum ShellChecks {
                                     }
                                 }
                             }
-                            _ = stopSem.wait(timeout: .now() + 0.3)
-                            Darwin.close(cfd)
                         }
-                        Darwin.close(lfd)
+                        _ = stopSem.wait(timeout: .now() + 2.0)
                     }
 
-                    // 3a. Old peer rejects HOLD2 WATCH with ERR usage
+                    // 3a. Old peer rejects exact HOLD2 WATCH request with ERR usage
                     let oldSock = dir + "/old.sock"
                     let oldReady = DispatchSemaphore(value: 0)
                     let oldStop = DispatchSemaphore(value: 0)
-                    DispatchQueue.global().async { runMockPeer(oldSock, false, false, oldReady, oldStop) }
-                    oldReady.wait()
+                    let oldDone = DispatchSemaphore(value: 0)
+                    let oldState = MockPeerState()
+                    DispatchQueue.global().async {
+                        runMockPeer(oldSock, "HOLD2 WATCH 0 old-peer", false, false, oldReady, oldStop, oldDone, oldState)
+                    }
+                    let oldReadyOK = (oldReady.wait(timeout: .now() + 3.0) == .success)
+                    oldState.lock.lock(); let oldListenOK = oldState.listenOK; oldState.lock.unlock()
                     let sleeper1 = Process()
                     sleeper1.executableURL = URL(fileURLWithPath: "/bin/sleep")
                     sleeper1.arguments = ["10"]
                     var oldPeerRC: Int32 = 0
-                    do {
-                        try sleeper1.run()
-                        oldPeerRC = CLIClient.runWatch(
-                            config: CLIClient.WatchConfig(scope: .tree(sleeper1.processIdentifier), label: "old-peer", lingerRaw: nil),
-                            socketPath: oldSock,
-                            launchIfNeeded: false,
-                            pollIntervalMs: 40
-                        )
-                    } catch {}
+                    if oldReadyOK && oldListenOK {
+                        do {
+                            try sleeper1.run()
+                            oldPeerRC = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(sleeper1.processIdentifier), label: "old-peer", lingerRaw: nil),
+                                socketPath: oldSock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40
+                            )
+                        } catch {}
+                    }
                     oldStop.signal()
-                    sleeper1.terminate(); waitProcessExit(sleeper1)
+                    let oldPeerDoneOK = (oldDone.wait(timeout: .now() + 3.0) == .success)
+                    if sleeper1.isRunning { sleeper1.terminate() }
+                    waitProcessExit(sleeper1)
+                    oldState.lock.lock()
+                    let oldAccepted = oldState.accepted
+                    let oldFirstLine = oldState.firstLine
+                    oldState.lock.unlock()
+                    let oldPeerCaseOK = oldReadyOK && oldListenOK && oldPeerDoneOK
+                        && oldAccepted && oldFirstLine == "HOLD2 WATCH 0 old-peer" && oldPeerRC == 1
 
                     // 3b. Peer fails to ACK late COVERAGE_INCOMPLETE -> watch exits 1
                     let noAckSock = dir + "/noack.sock"
                     let noAckReady = DispatchSemaphore(value: 0)
                     let noAckStop = DispatchSemaphore(value: 0)
-                    DispatchQueue.global().async { runMockPeer(noAckSock, true, false, noAckReady, noAckStop) }
-                    noAckReady.wait()
+                    let noAckPeerDone = DispatchSemaphore(value: 0)
+                    let noAckState = MockPeerState()
+                    DispatchQueue.global().async {
+                        runMockPeer(noAckSock, "HOLD2 WATCH 0 no-ack", true, false, noAckReady, noAckStop, noAckPeerDone, noAckState)
+                    }
+                    let noAckReadyOK = (noAckReady.wait(timeout: .now() + 3.0) == .success)
+                    noAckState.lock.lock(); let noAckListenOK = noAckState.listenOK; noAckState.lock.unlock()
                     let spawnG = dir + "/s25noack.gate"
                     let exitG = dir + "/e25noack.gate"
                     let noAckScript = """
@@ -2635,32 +2862,47 @@ enum ShellChecks {
                     pNoAck.arguments = ["-c", noAckScript]
                     pNoAck.standardOutput = FileHandle.nullDevice
                     pNoAck.standardError = FileHandle.nullDevice
+                    let noAckLock = NSLock()
                     var noAckRC: Int32 = 0
-                    let noAckDone = DispatchSemaphore(value: 0)
-                    do {
-                        try pNoAck.run()
-                        let pID = pNoAck.processIdentifier
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            noAckRC = CLIClient.runWatch(
-                                config: CLIClient.WatchConfig(scope: .tree(pID), label: "no-ack", lingerRaw: nil),
-                                socketPath: noAckSock,
-                                launchIfNeeded: false,
-                                maxTrackedPIDs: 2,
-                                pollIntervalMs: 40,
-                                onLeaseAcquired: {
-                                    FileManager.default.createFile(atPath: spawnG, contents: Data())
-                                }
-                            )
-                            noAckDone.signal()
-                        }
-                        _ = waitUntil { noAckDone.wait(timeout: .now()) == .success }
-                    } catch {}
+                    let noAckClientDone = DispatchSemaphore(value: 0)
+                    var noAckClientCompleted = false
+                    if noAckReadyOK && noAckListenOK {
+                        do {
+                            try pNoAck.run()
+                            let pID = pNoAck.processIdentifier
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                let rc = CLIClient.runWatch(
+                                    config: CLIClient.WatchConfig(scope: .tree(pID), label: "no-ack", lingerRaw: nil),
+                                    socketPath: noAckSock,
+                                    launchIfNeeded: false,
+                                    maxTrackedPIDs: 2,
+                                    pollIntervalMs: 40,
+                                    onLeaseAcquired: {
+                                        FileManager.default.createFile(atPath: spawnG, contents: Data())
+                                    }
+                                )
+                                noAckLock.lock(); noAckRC = rc; noAckLock.unlock()
+                                noAckClientDone.signal()
+                            }
+                            noAckClientCompleted = waitUntil(5.0) { noAckClientDone.wait(timeout: .now()) == .success }
+                        } catch {}
+                    }
                     noAckStop.signal()
                     FileManager.default.createFile(atPath: spawnG, contents: Data())
                     FileManager.default.createFile(atPath: exitG, contents: Data())
                     waitProcessExit(pNoAck)
+                    let noAckPeerCompleted = (noAckPeerDone.wait(timeout: .now() + 3.0) == .success)
+                    noAckLock.lock(); let finalNoAckRC = noAckRC; noAckLock.unlock()
+                    noAckState.lock.lock()
+                    let noAckAccepted = noAckState.accepted
+                    let noAckFirstLine = noAckState.firstLine
+                    let noAckSecondLine = noAckState.secondLine
+                    noAckState.lock.unlock()
+                    let noAckCaseOK = noAckReadyOK && noAckListenOK && noAckClientCompleted && noAckPeerCompleted
+                        && noAckAccepted && noAckFirstLine == "HOLD2 WATCH 0 no-ack"
+                        && noAckSecondLine == "COVERAGE_INCOMPLETE" && finalNoAckRC == 1
 
-                    oldPeerAndAckFailOK = (oldPeerRC == 1) && (noAckRC == 1)
+                    oldPeerAndAckFailOK = oldPeerCaseOK && noAckCaseOK
                 }
 
                 // Part 4: Server CANCELLED (dropAllLeases) terminates scoped watch promptly with exit 1 while target is still alive
@@ -2697,11 +2939,149 @@ enum ShellChecks {
                         lock.lock(); let rc = rcVal; lock.unlock()
                         cancelledTeardownOK = gotLease && exitedAfterCancel && stillAlive && rc == 1 && srv.snapshotLeases().isEmpty
                     } catch {}
-                    sleeper.terminate(); waitProcessExit(sleeper)
+                    if sleeper.isRunning { sleeper.terminate() }
+                    waitProcessExit(sleeper)
+                }
+
+                // Part 5: EV_ERROR event failure and kevent wait failure (with EINTR retry) both exit 1, emit diagnostics, and release socket lease with zero grace
+                var kqueueFailPathsOK = false
+                do {
+                    let uid = getuid()
+
+                    // 5a. EV_ERROR on tracked PID
+                    var evErrorOK = false
+                    do {
+                        let rootPID: pid_t = 6100
+                        let rootID = ProcessIdentity(uid: uid, pid: rootPID, birthSec: 50, birthUsec: 1)
+                        let lock = NSLock()
+                        var capturedGen: UInt64 = 0
+                        var acquired = false
+                        var warnReason: String? = nil
+                        var rcVal: Int32 = 0
+                        let fireSem = DispatchSemaphore(value: 0)
+                        let doneSem = DispatchSemaphore(value: 0)
+                        let hooks = ProcessScopeWatcher.Hooks(
+                            probeProcess: { pid in pid == rootPID ? ProcessBSDInfo(identity: rootID, ppid: 1, pgid: rootPID) : nil },
+                            listChildPIDs: { _ in .pids([]) },
+                            listPgrpPIDs: { _ in .pids([]) },
+                            selfUID: { uid },
+                            registerProcKnote: { _, pid, gen in
+                                if pid == rootPID {
+                                    lock.lock(); capturedGen = gen; lock.unlock()
+                                }
+                                return 0
+                            },
+                            waitEvents: { _, events, _ in
+                                _ = fireSem.wait(timeout: .now() + 5.0)
+                                lock.lock(); let gen = capturedGen; lock.unlock()
+                                events[0] = Darwin.kevent(
+                                    ident: UInt(rootPID),
+                                    filter: Int16(EVFILT_PROC),
+                                    flags: UInt16(EV_ERROR),
+                                    fflags: 0,
+                                    data: Int(EIO),
+                                    udata: UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: gen))
+                                )
+                                return (1, 0)
+                            }
+                        )
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(rootPID), label: "ev-error", lingerRaw: "60s"),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                hooks: hooks,
+                                onLeaseAcquired: { lock.lock(); acquired = true; lock.unlock() },
+                                onCoverageWarning: { reason in lock.lock(); warnReason = reason; lock.unlock() }
+                            )
+                            lock.lock(); rcVal = rc; lock.unlock()
+                            doneSem.signal()
+                        }
+                        let gotLease = waitUntil {
+                            lock.lock(); defer { lock.unlock() }
+                            return acquired && !srv.hasPendingAdmission() && srv.snapshotLeases().count == 1
+                        }
+                        srvStateLock.lock(); let prevEmpty = srvEmptyCallbacks; srvStateLock.unlock()
+                        fireSem.signal()
+                        let finished = waitUntil { doneSem.wait(timeout: .now()) == .success }
+                        let releasedZeroGrace = waitUntil {
+                            srvStateLock.lock(); defer { srvStateLock.unlock() }
+                            return srvEmptyCallbacks > prevEmpty && srv.snapshotLeases().isEmpty
+                                && srvLastEmptyDisp == .none && srvLastEmptyLinger == nil
+                        }
+                        lock.lock(); let rc = rcVal; let reason = warnReason; lock.unlock()
+                        evErrorOK = gotLease && finished && rc == 1
+                            && (reason?.contains("kqueue event failed") == true)
+                            && releasedZeroGrace
+                    }
+
+                    // 5b. kevent wait failure (retries EINTR, fails on EBADF)
+                    var waitErrorOK = false
+                    do {
+                        let rootPID: pid_t = 6101
+                        let rootID = ProcessIdentity(uid: uid, pid: rootPID, birthSec: 51, birthUsec: 2)
+                        let lock = NSLock()
+                        var waitCalls = 0
+                        var acquired = false
+                        var warnReason: String? = nil
+                        var rcVal: Int32 = 0
+                        let fireSem = DispatchSemaphore(value: 0)
+                        let doneSem = DispatchSemaphore(value: 0)
+                        let hooks = ProcessScopeWatcher.Hooks(
+                            probeProcess: { pid in pid == rootPID ? ProcessBSDInfo(identity: rootID, ppid: 1, pgid: rootPID) : nil },
+                            listChildPIDs: { _ in .pids([]) },
+                            listPgrpPIDs: { _ in .pids([]) },
+                            selfUID: { uid },
+                            registerProcKnote: { _, _, _ in 0 },
+                            waitEvents: { _, _, _ in
+                                lock.lock()
+                                waitCalls += 1
+                                let call = waitCalls
+                                lock.unlock()
+                                if call == 1 {
+                                    _ = fireSem.wait(timeout: .now() + 5.0)
+                                    return (-1, EINTR)
+                                }
+                                return (-1, EBADF)
+                            }
+                        )
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let rc = CLIClient.runWatch(
+                                config: CLIClient.WatchConfig(scope: .tree(rootPID), label: "wait-error", lingerRaw: "60s"),
+                                socketPath: sock,
+                                launchIfNeeded: false,
+                                pollIntervalMs: 40,
+                                hooks: hooks,
+                                onLeaseAcquired: { lock.lock(); acquired = true; lock.unlock() },
+                                onCoverageWarning: { reason in lock.lock(); warnReason = reason; lock.unlock() }
+                            )
+                            lock.lock(); rcVal = rc; lock.unlock()
+                            doneSem.signal()
+                        }
+                        let gotLease = waitUntil {
+                            lock.lock(); defer { lock.unlock() }
+                            return acquired && !srv.hasPendingAdmission() && srv.snapshotLeases().count == 1
+                        }
+                        srvStateLock.lock(); let prevEmpty = srvEmptyCallbacks; srvStateLock.unlock()
+                        fireSem.signal()
+                        let finished = waitUntil { doneSem.wait(timeout: .now()) == .success }
+                        let releasedZeroGrace = waitUntil {
+                            srvStateLock.lock(); defer { srvStateLock.unlock() }
+                            return srvEmptyCallbacks > prevEmpty && srv.snapshotLeases().isEmpty
+                                && srvLastEmptyDisp == .none && srvLastEmptyLinger == nil
+                        }
+                        lock.lock(); let rc = rcVal; let reason = warnReason; let calls = waitCalls; lock.unlock()
+                        waitErrorOK = gotLease && finished && calls == 2 && rc == 1
+                            && (reason?.contains("kqueue wait failed") == true)
+                            && releasedZeroGrace
+                    }
+
+                    kqueueFailPathsOK = evErrorOK && waitErrorOK
                 }
 
                 srv.stop()
-                capAndStatusOK = defaultCap256 && initialPartialOK && lateReportOK && oldPeerAndAckFailOK && cancelledTeardownOK
+                capAndStatusOK = defaultCap256 && initialPartialOK && lateReportOK && oldPeerAndAckFailOK && cancelledTeardownOK && kqueueFailPathsOK
             }
 
             sCheck("Check 25: --tree enforces identity/kqueue guards, Darwin zero-with-errno listPIDs, 256/257 cap, HOLD2 WATCH / COVERAGE_INCOMPLETE wire JSON & CANCELLED teardown",
@@ -2716,11 +3096,19 @@ enum ShellChecks {
             let srv = CLIServer(socketPath: sock)
             let stateLock = NSLock()
             var holdPending = false
-            var lastDisp: CLIServer.LeaseReleaseDisposition = .none
-            var lastLingerDeadline: TimeInterval? = nil
+            var nonEmptyCallbacks = 0
+            var emptyCallbacks = 0
+            var lastEmptyDisp: CLIServer.LeaseReleaseDisposition = .none
+            var lastEmptyLingerDeadline: TimeInterval? = nil
             srv.onLeasesChanged = { labels, gen, disp, lingerDl in
                 stateLock.lock()
-                lastDisp = disp; lastLingerDeadline = lingerDl
+                if labels.isEmpty {
+                    emptyCallbacks += 1
+                    lastEmptyDisp = disp
+                    lastEmptyLingerDeadline = lingerDl
+                } else {
+                    nonEmptyCallbacks += 1
+                }
                 let pending = holdPending
                 stateLock.unlock()
                 if !labels.isEmpty && !pending { srv.resolvePendingLeases(awake: true, generation: gen) }
@@ -2735,8 +3123,9 @@ enum ShellChecks {
                 return pred()
             }
             func waitProcessExit(_ proc: Process, timeout: TimeInterval = 5.0) -> Bool {
+                guard proc.processIdentifier > 0 else { return true }
                 if !waitUntil(timeout, { !proc.isRunning }) {
-                    proc.terminate()
+                    if proc.isRunning { proc.terminate() }
                     _ = waitUntil(2.0) { !proc.isRunning }
                 }
                 if !proc.isRunning { proc.waitUntilExit() }
@@ -2820,15 +3209,21 @@ enum ShellChecks {
                     }
                     var leaseAcquired = false
                     var watchRC: Int32 = -1
+                    var attached26b = Set<pid_t>()
                     let doneSem = DispatchSemaphore(value: 0)
                     if started && targetPGID > 1 && c1PID > 1 && c2PID > 1 {
                         let pg = targetPGID
+                        var hooks26b = ProcessScopeWatcher.Hooks.live
+                        hooks26b.onProcessAttached = { pid in
+                            stateLock.lock(); attached26b.insert(pid); stateLock.unlock()
+                        }
                         DispatchQueue.global(qos: .userInitiated).async {
                             let rc = CLIClient.runWatch(
                                 config: CLIClient.WatchConfig(scope: .pgid(pg), label: "pgid-live", lingerRaw: "60s"),
                                 socketPath: sock,
                                 launchIfNeeded: false,
                                 pollIntervalMs: 40,
+                                hooks: hooks26b,
                                 onLeaseAcquired: {
                                     stateLock.lock(); leaseAcquired = true; stateLock.unlock()
                                 }
@@ -2849,17 +3244,16 @@ enum ShellChecks {
                         let leaderGone = waitUntil { ProcessIdentity.live(leader.processIdentifier) == nil }
                         let heldForC1 = srv.snapshotLeases().count == 1 && doneSem.wait(timeout: .now()) == .timedOut
 
-                        // C1 forks C3 in the same PGID and waits on c1ExitGate so watcher observes overlap before C1 exits
+                        // C1 forks C3 in the same PGID and waits on c1ExitGate until watcher confirms C3 attachment (no timing sleep)
                         FileManager.default.createFile(atPath: c1ForkGate, contents: Data())
                         let c3Ready = waitUntil { FileManager.default.fileExists(atPath: c3ReadyFile) }
                         if c3Ready, let s3 = try? String(contentsOfFile: c3ReadyFile, encoding: .utf8),
                            let p3 = Int32(s3.trimmingCharacters(in: .whitespacesAndNewlines)) {
                             c3PID = p3
                         }
-                        // Give watcher several poll intervals to attach C3 while C1 is still alive
-                        let overlapDeadline = Date().addingTimeInterval(0.20)
-                        while Date() < overlapDeadline {
-                            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                        let c3Attached = waitUntil {
+                            stateLock.lock(); defer { stateLock.unlock() }
+                            return c3PID > 1 && attached26b.contains(c3PID)
                         }
                         // Now release C1 -> C3 keeps lease alive!
                         FileManager.default.createFile(atPath: c1ExitGate, contents: Data())
@@ -2874,15 +3268,17 @@ enum ShellChecks {
 
                         // C3 exits while detached C2 (setsid) is STILL ALIVE -> group empties -> watch exits 0!
                         let c2StillAliveBefore = ProcessIdentity.live(c2PID) != nil
+                        stateLock.lock(); let prevEmpty = emptyCallbacks; stateLock.unlock()
                         FileManager.default.createFile(atPath: c3Gate, contents: Data())
                         let finishedWithC2Alive = waitUntil { doneSem.wait(timeout: .now()) == .success }
                         let c2StillAliveAfter = ProcessIdentity.live(c2PID) != nil
                         let zeroGraceReleased = waitUntil {
                             stateLock.lock(); defer { stateLock.unlock() }
-                            return srv.snapshotLeases().isEmpty && lastDisp == .none && lastLingerDeadline == nil
+                            return emptyCallbacks > prevEmpty && srv.snapshotLeases().isEmpty
+                                && lastEmptyDisp == .none && lastEmptyLingerDeadline == nil
                         }
                         stateLock.lock(); let rc = watchRC; stateLock.unlock()
-                        realPGIDOK = gotLease && c2Detached && leaderGone && heldForC1 && c3Ready && c1Gone && heldForC3
+                        realPGIDOK = gotLease && c2Detached && leaderGone && heldForC1 && c3Ready && c3Attached && c1Gone && heldForC3
                             && c2StillAliveBefore && finishedWithC2Alive && c2StillAliveAfter && rc == 0 && zeroGraceReleased
                     }
                 } catch {}
@@ -3055,7 +3451,8 @@ enum ShellChecks {
                         stateLock.lock(); let rc = watchRC; stateLock.unlock()
                         interruptOK = acquired && woke && rc == (128 + SIGTERM) && leaseFreed
                     } catch {}
-                    sleeper.terminate(); _ = waitProcessExit(sleeper)
+                    if sleeper.isRunning { sleeper.terminate() }
+                    _ = waitProcessExit(sleeper)
                 }
 
                 // Real subprocess SIGINT & SIGTERM termination: once after admission, once while admission is held pending
@@ -3070,7 +3467,13 @@ enum ShellChecks {
                         watchProc.executableURL = URL(fileURLWithPath: selfBin)
                         watchProc.standardOutput = FileHandle.nullDevice
                         watchProc.standardError = FileHandle.nullDevice
-                        stateLock.lock(); holdPending = pendingOnly; stateLock.unlock()
+                        let readyMarker = dir + "/subproc-ready-\(sig)-\(pendingOnly ? 1 : 0).txt"
+                        try? FileManager.default.removeItem(atPath: readyMarker)
+                        stateLock.lock()
+                        holdPending = pendingOnly
+                        let prevNonEmpty = nonEmptyCallbacks
+                        let prevEmpty = emptyCallbacks
+                        stateLock.unlock()
                         defer {
                             stateLock.lock(); holdPending = false; stateLock.unlock()
                             if watchProc.isRunning { watchProc.terminate(); _ = waitProcessExit(watchProc) }
@@ -3078,14 +3481,23 @@ enum ShellChecks {
                         }
                         do {
                             try sleeper.run()
-                            watchProc.arguments = ["--test-watch-subproc", sock, "tree", "\(sleeper.processIdentifier)", "subproc-sig-\(sig)-\(pendingOnly ? 1 : 0)"]
+                            watchProc.arguments = ["--test-watch-subproc", sock, "tree", "\(sleeper.processIdentifier)", "subproc-sig-\(sig)-\(pendingOnly ? 1 : 0)", readyMarker]
                             try watchProc.run()
-                            let registered = waitUntil { srv.snapshotLeases().count == 1 }
-                            guard registered else { return false }
-                            if !pendingOnly {
-                                // Brief settle so client finishes reading OK LEASE and enters wait()
-                                let settle = Date().addingTimeInterval(0.06)
-                                while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                            if pendingOnly {
+                                let stillPending = waitUntil {
+                                    stateLock.lock()
+                                    let sawNonEmpty = nonEmptyCallbacks > prevNonEmpty
+                                    stateLock.unlock()
+                                    return sawNonEmpty && srv.hasPendingAdmission() && srv.snapshotLeases().count == 1
+                                }
+                                guard stillPending, !FileManager.default.fileExists(atPath: readyMarker) else { return false }
+                            } else {
+                                let admitted = waitUntil {
+                                    FileManager.default.fileExists(atPath: readyMarker)
+                                        && !srv.hasPendingAdmission()
+                                        && srv.snapshotLeases().count == 1
+                                }
+                                guard admitted else { return false }
                             }
                             _ = Darwin.kill(watchProc.processIdentifier, sig)
                             let exitedPromptly = waitUntil(2.0) { !watchProc.isRunning }
@@ -3094,7 +3506,11 @@ enum ShellChecks {
                             let sigOK = watchProc.terminationReason == .uncaughtSignal && watchProc.terminationStatus == sig
                             let leaseCleared = waitUntil {
                                 stateLock.lock(); defer { stateLock.unlock() }
-                                return srv.snapshotLeases().isEmpty && lastDisp == .none && lastLingerDeadline == nil
+                                return emptyCallbacks > prevEmpty
+                                    && !srv.hasPendingAdmission()
+                                    && srv.snapshotLeases().isEmpty
+                                    && lastEmptyDisp == .none
+                                    && lastEmptyLingerDeadline == nil
                             }
                             return sigOK && leaseCleared
                         } catch {
