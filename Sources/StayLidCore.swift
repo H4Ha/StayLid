@@ -479,13 +479,12 @@ struct StayLidState: Equatable, Hashable {
             if thermal != .critical { thermalArmed = true }
             if batteryThreshold == 0 { batteryArmed = true }
             else if let b = battery, (!b.onBattery || (!isAcOnly && b.percent > batteryThreshold)) { batteryArmed = true }
+            if ownerlessDisableFailedReason == .thermal || ownerlessDisableFailedReason == .battery { return }
             if thermalGuardEnabled && thermal == .critical && thermalArmed && !isBusy {
-                guard ownerlessDisableFailedReason != .thermal else { return }
                 thermalArmed = false; clearLinger(); startDisable(.thermal, sink: &sink); return
             }
             if batteryThreshold > 0, let b = battery, b.onBattery,
                (isAcOnly || b.percent <= batteryThreshold), batteryArmed, !isBusy {
-                guard ownerlessDisableFailedReason != .battery else { return }
                 batteryArmed = false; clearLinger(); startDisable(.battery, sink: &sink)
             }
         } else if let pr = pauseReason, !isBusy, !terminating, pendingRestore == nil {

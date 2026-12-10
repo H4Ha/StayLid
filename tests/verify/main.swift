@@ -1467,33 +1467,49 @@ func runRegressionScenarios() {
                   dlIsMono && stillLingeringAfterWallBack && expiredOnMonoWake)
         }
 
-        // S121: Repeated safety observations during ownerless disable recovery respect retry backoff and exhaustion
+        // S121: Repeated and mixed safety observations during ownerless disable recovery share retry backoff and exhaustion budget
         do {
-            // Thermal recovery
-            var st = StayLidState(); st.battery = ac; st.lidClosed = true; st.thermalGuardEnabled = true
+            let low = BatteryReading(onBattery: true, percent: 15)
+            // Thermal recovery (both guards armed)
+            var st = StayLidState(); st.battery = ac; st.lidClosed = true; st.thermalGuardEnabled = true; st.batteryThreshold = 20
             _ = StayLidCore.reduce(&st, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 100)
             _ = StayLidCore.reduce(&st, event: .enableCompleted(ok: true), now: 100)
             _ = StayLidCore.reduce(&st, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 105)
             _ = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: 110)
             _ = StayLidCore.reduce(&st, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: 111)
             let thmRec1 = st.ownerlessDisableFailedReason == .thermal && st.disableRetryAttempt == 1 && st.disableRetryAt == 113
-            // Repeated critical sample BEFORE retry due -> MUST NOT bypass backoff!
+            // Repeated critical & cross-guard low-battery samples BEFORE retry due -> MUST NOT bypass backoff!
             let thmEarlyFx = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: 112)
             let thmEarlyNoop = !st.isBusy && !thmEarlyFx.contains(.setSleepDisabled(false)) && st.disableRetryAt == 113
-            // Exhaust all remaining retries
+            // Exhaust all remaining retries with mixed battery/thermal observations before each due retry
             var t = 113.0
+            var thmMixedBeforeRetryOK = true
             for _ in 0..<StayLidState.maxOwnerlessDisableRetries {
-                if let due = st.disableRetryAt { t = due }
+                if let due = st.disableRetryAt {
+                    let fxNom = StayLidCore.reduce(&st, event: .thermalChanged(.nominal, ruleAvailable: true), now: due - 0.6)
+                    let fxLow = StayLidCore.reduce(&st, event: .batteryChanged(low, ruleAvailable: true), now: due - 0.4)
+                    let fxCrit = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: due - 0.2)
+                    if st.isBusy || fxNom.contains(.setSleepDisabled(false)) || fxLow.contains(.setSleepDisabled(false)) || fxCrit.contains(.setSleepDisabled(false))
+                        || st.ownerlessDisableFailedReason != .thermal || st.disableRetryAt != due {
+                        thmMixedBeforeRetryOK = false
+                    }
+                    t = due
+                }
                 _ = StayLidCore.reduce(&st, event: .disableRetryFired(ruleAvailable: true), now: t)
                 _ = StayLidCore.reduce(&st, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: t + 0.5)
             }
             let thmExhausted = st.ownerlessDisableFailedReason == .thermal && st.disableRetryAttempt == StayLidState.maxOwnerlessDisableRetries && st.disableRetryAt == nil
-            let thmAfterExhFx = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: t + 10)
-            let thmAfterExhNoop = !st.isBusy && !thmAfterExhFx.contains(.setSleepDisabled(false))
+            let thmAfterExhNomFx = StayLidCore.reduce(&st, event: .thermalChanged(.nominal, ruleAvailable: true), now: t + 5)
+            let thmAfterExhBatFx = StayLidCore.reduce(&st, event: .batteryChanged(low, ruleAvailable: true), now: t + 6)
+            let thmAfterExhCritFx = StayLidCore.reduce(&st, event: .thermalChanged(.critical, ruleAvailable: true), now: t + 10)
+            let thmAfterExhNoop = !st.isBusy
+                && !thmAfterExhNomFx.contains(.setSleepDisabled(false))
+                && !thmAfterExhBatFx.contains(.setSleepDisabled(false))
+                && !thmAfterExhCritFx.contains(.setSleepDisabled(false))
+                && st.ownerlessDisableFailedReason == .thermal && st.disableRetryAt == nil
 
-            // Battery recovery
-            var sb = StayLidState(); sb.battery = ac; sb.lidClosed = true; sb.batteryThreshold = 20
-            let low = BatteryReading(onBattery: true, percent: 15)
+            // Battery recovery (both guards armed)
+            var sb = StayLidState(); sb.battery = ac; sb.lidClosed = true; sb.batteryThreshold = 20; sb.thermalGuardEnabled = true
             _ = StayLidCore.reduce(&sb, event: .cliLeaseChanged(count: 1, ruleAvailable: true), now: 200)
             _ = StayLidCore.reduce(&sb, event: .enableCompleted(ok: true), now: 200)
             _ = StayLidCore.reduce(&sb, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 205)
@@ -1503,18 +1519,34 @@ func runRegressionScenarios() {
             let batEarlyFx = StayLidCore.reduce(&sb, event: .batteryChanged(BatteryReading(onBattery: true, percent: 14), ruleAvailable: true), now: 212)
             let batEarlyNoop = !sb.isBusy && !batEarlyFx.contains(.setSleepDisabled(false)) && sb.disableRetryAt == 213
             var tb = 213.0
+            var batMixedBeforeRetryOK = true
             for _ in 0..<StayLidState.maxOwnerlessDisableRetries {
-                if let due = sb.disableRetryAt { tb = due }
+                if let due = sb.disableRetryAt {
+                    let fxAc = StayLidCore.reduce(&sb, event: .batteryChanged(ac, ruleAvailable: true), now: due - 0.6)
+                    let fxCrit = StayLidCore.reduce(&sb, event: .thermalChanged(.critical, ruleAvailable: true), now: due - 0.4)
+                    let fxLow = StayLidCore.reduce(&sb, event: .batteryChanged(low, ruleAvailable: true), now: due - 0.2)
+                    if sb.isBusy || fxAc.contains(.setSleepDisabled(false)) || fxCrit.contains(.setSleepDisabled(false)) || fxLow.contains(.setSleepDisabled(false))
+                        || sb.ownerlessDisableFailedReason != .battery || sb.disableRetryAt != due {
+                        batMixedBeforeRetryOK = false
+                    }
+                    tb = due
+                }
                 _ = StayLidCore.reduce(&sb, event: .disableRetryFired(ruleAvailable: true), now: tb)
                 _ = StayLidCore.reduce(&sb, event: .disableCompleted(ok: false, sleepConfirmedEnabled: false), now: tb + 0.5)
             }
             let batExhausted = sb.ownerlessDisableFailedReason == .battery && sb.disableRetryAttempt == StayLidState.maxOwnerlessDisableRetries && sb.disableRetryAt == nil
-            let batAfterExhFx = StayLidCore.reduce(&sb, event: .batteryChanged(BatteryReading(onBattery: true, percent: 12), ruleAvailable: true), now: tb + 10)
-            let batAfterExhNoop = !sb.isBusy && !batAfterExhFx.contains(.setSleepDisabled(false))
+            let batAfterExhAcFx = StayLidCore.reduce(&sb, event: .batteryChanged(ac, ruleAvailable: true), now: tb + 5)
+            let batAfterExhCritFx = StayLidCore.reduce(&sb, event: .thermalChanged(.critical, ruleAvailable: true), now: tb + 6)
+            let batAfterExhLowFx = StayLidCore.reduce(&sb, event: .batteryChanged(BatteryReading(onBattery: true, percent: 12), ruleAvailable: true), now: tb + 10)
+            let batAfterExhNoop = !sb.isBusy
+                && !batAfterExhAcFx.contains(.setSleepDisabled(false))
+                && !batAfterExhCritFx.contains(.setSleepDisabled(false))
+                && !batAfterExhLowFx.contains(.setSleepDisabled(false))
+                && sb.ownerlessDisableFailedReason == .battery && sb.disableRetryAt == nil
 
-            check("S121 repeated thermal/battery safety samples respect ownerless recovery retry backoff and exhaustion",
-                  thmRec1 && thmEarlyNoop && thmExhausted && thmAfterExhNoop
-                  && batRec1 && batEarlyNoop && batExhausted && batAfterExhNoop)
+            check("S121 repeated & mixed thermal/battery safety samples share ownerless recovery retry backoff and exhaustion budget",
+                  thmRec1 && thmEarlyNoop && thmMixedBeforeRetryOK && thmExhausted && thmAfterExhNoop
+                  && batRec1 && batEarlyNoop && batMixedBeforeRetryOK && batExhausted && batAfterExhNoop)
         }
     }
 }

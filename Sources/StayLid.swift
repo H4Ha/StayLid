@@ -1,12 +1,16 @@
 // StayLid v1.3.0 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
+@_silgen_name("_NSGetEnviron")
+private func _staylidGetEnviron() -> UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?>
+
 import Carbon.HIToolbox
 import Cocoa
 import Darwin
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
+import MachO
 import ServiceManagement
 import SwiftUI
 import UserNotifications
@@ -446,7 +450,7 @@ enum CLIProtocol {
     static func shouldRunAsCLI(arguments: [String] = CommandLine.arguments) -> Bool {
         guard !arguments.isEmpty else { return false }
         let exeName = URL(fileURLWithPath: arguments[0]).lastPathComponent
-        if arguments.count >= 2 && arguments[1] == CrashWatchdog.flag { return false }
+        if arguments.count >= 2 && (arguments[1] == CrashWatchdog.flag || arguments[1] == CLIClient.execHelperFlag) { return false }
         if arguments.count >= 2 && arguments[1].hasPrefix("-psn_") { return false }
         if arguments.count >= 2 && arguments[1] == "--lease-parent" { return true }
         if exeName == "staylid" { return true }
@@ -924,8 +928,8 @@ final class CLIServer {
     private var socketName: String { (socketPath as NSString).lastPathComponent }
 
     var onCommand: ((String, @escaping (String) -> Void) -> Void)?
-    /// (labels, leaseGeneration, releaseDisposition, remainingLingerSeconds)
-    var onLeasesChanged: (([String], UInt64, LeaseReleaseDisposition, TimeInterval) -> Void)?
+    /// (labels, leaseGeneration, releaseDisposition, lingerDeadlineMono)
+    var onLeasesChanged: (([String], UInt64, LeaseReleaseDisposition, TimeInterval?) -> Void)?
 
     var defaultLingerSeconds: TimeInterval {
         get { onQueue { _defaultLingerSeconds } }
@@ -1457,14 +1461,9 @@ final class CLIServer {
         let callback = onLeasesChanged
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.onQueue({ self.leaseGeneration == generation }) else { return }
-            let remaining: TimeInterval
-            if releaseDisposition != .none, let dl = lingerDeadlineMono {
-                remaining = max(0, min(StayLidState.maxCliLingerSeconds, dl - self.nowMonoSec()))
-            } else {
-                remaining = 0
-            }
-            let effectiveDisposition: LeaseReleaseDisposition = remaining > 0 ? releaseDisposition : .none
-            callback?(labels, generation, effectiveDisposition, remaining)
+            let effectiveDeadline: TimeInterval? = (releaseDisposition != .none) ? lingerDeadlineMono : nil
+            let effectiveDisposition: LeaseReleaseDisposition = effectiveDeadline != nil ? releaseDisposition : .none
+            callback?(labels, generation, effectiveDisposition, effectiveDeadline)
         }
     }
 
@@ -2381,48 +2380,92 @@ enum CLIClient {
         return StayLidCore.parseDurationSeconds(str, maxSeconds: Int(StayLidState.maxCliLingerSeconds))
     }
 
-    private static var supervisedChildPID: sig_atomic_t = 0
-    private static var supervisedPendingSignal: sig_atomic_t = 0
+    static let execHelperFlag = "--staylid-exec-helper"
+
+    private struct SupervisedSignalEvent {
+        var sig: Int32
+        var senderPID: pid_t
+        var childInForegroundGroup: Int32
+    }
+
+    private static var supervisedSignalWriteFD: sig_atomic_t = -1
+    private static var supervisedChildInForegroundGroup: sig_atomic_t = 0
+    private static let supervisedLock = NSLock()
     private static let supervisedSignalHandler: @convention(c) (Int32, UnsafeMutablePointer<__siginfo>?, UnsafeMutableRawPointer?) -> Void = { sig, info, _ in
-        if (sig == SIGINT || sig == SIGQUIT), let si = info, si.pointee.si_pid == 0 {
-            return
-        }
-        let pid = CLIClient.supervisedChildPID
-        if pid > 1 {
-            _ = Darwin.kill(pid, sig)
-        } else {
-            CLIClient.supervisedPendingSignal = sig
+        let wfd = CLIClient.supervisedSignalWriteFD
+        guard wfd >= 0 else { return }
+        var ev = SupervisedSignalEvent(
+            sig: sig,
+            senderPID: info?.pointee.si_pid ?? -1,
+            childInForegroundGroup: CLIClient.supervisedChildInForegroundGroup
+        )
+        _ = withUnsafeBytes(of: &ev) { buf in
+            Darwin.write(wfd, buf.baseAddress, buf.count)
         }
     }
 
-    static func resolveExecutableURL(_ command: String, pathEnv: String? = ProcessInfo.processInfo.environment["PATH"]) -> (url: URL?, errno: Int32) {
-        guard !command.isEmpty else { return (nil, ENOENT) }
-        var st = stat()
-        if command.contains("/") {
-            guard stat(command, &st) == 0 else { return (nil, errno) }
-            if (st.st_mode & S_IFMT) == S_IFDIR { return (nil, EISDIR) }
-            guard access(command, X_OK) == 0 else { return (nil, errno) }
-            return (URL(fileURLWithPath: command), 0)
+    static func injectSupervisedSignalForTesting(_ sig: Int32, senderPID: pid_t) {
+        var info = __siginfo()
+        info.si_signo = sig
+        info.si_pid = senderPID
+        supervisedSignalHandler(sig, &info, nil)
+    }
+
+    private static func currentExecutablePath() -> String? {
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        if size > 0 {
+            var buf = [CChar](repeating: 0, count: Int(size))
+            if _NSGetExecutablePath(&buf, &size) == 0 {
+                let raw = String(cString: buf)
+                var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
+                if realpath(raw, &resolved) != nil {
+                    return String(cString: resolved)
+                }
+                return raw
+            }
         }
-        let searchPath = pathEnv ?? "/usr/bin:/bin"
-        var firstPermissionError: Int32 = 0
-        for rawDir in searchPath.split(separator: ":", omittingEmptySubsequences: false) {
-            let dir = rawDir.isEmpty ? "." : String(rawDir)
-            let candidate = dir.hasSuffix("/") ? "\(dir)\(command)" : "\(dir)/\(command)"
-            if stat(candidate, &st) != 0 {
-                if errno == EACCES && firstPermissionError == 0 { firstPermissionError = EACCES }
-                continue
+        return Bundle.main.executableURL?.resolvingSymlinksInPath().path ?? Bundle.main.executablePath
+    }
+
+    private static func writeExecError(_ errCode: Int32, to fd: Int32) {
+        var err = errCode == 0 ? EACCES : errCode
+        let total = MemoryLayout<Int32>.size
+        withUnsafeBytes(of: &err) { raw in
+            var written = 0
+            while written < total {
+                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: written), total - written)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                written += n
             }
-            if (st.st_mode & S_IFMT) == S_IFDIR {
-                if firstPermissionError == 0 { firstPermissionError = EACCES }
-                continue
-            }
-            if access(candidate, X_OK) == 0 {
-                return (URL(fileURLWithPath: candidate), 0)
-            }
-            if firstPermissionError == 0 { firstPermissionError = errno }
         }
-        return (nil, firstPermissionError != 0 ? firstPermissionError : ENOENT)
+    }
+
+    static func runExecHelper() -> Never {
+        let args = CommandLine.arguments
+        guard args.count >= 3, let errFD = Int32(args[2]), errFD >= 0 else { _exit(126) }
+        guard args.count >= 5, args[1] == execHelperFlag, args[3] == "--" else {
+            writeExecError(EINVAL, to: errFD)
+            _ = close(errFD)
+            _exit(126)
+        }
+        let fl = fcntl(errFD, F_GETFD)
+        if fl >= 0 { _ = fcntl(errFD, F_SETFD, fl | FD_CLOEXEC) }
+
+        let cmdArgs = Array(args[4...])
+        var cArgs: [UnsafeMutablePointer<CChar>?] = cmdArgs.map { strdup($0) }
+        cArgs.append(nil)
+        if let file = cArgs[0] {
+            _ = Darwin.execvp(file, &cArgs)
+            let err = errno
+            writeExecError(err, to: errFD)
+            _ = close(errFD)
+            _exit(err == ENOENT ? 127 : 126)
+        }
+        writeExecError(ENOMEM, to: errFD)
+        _ = close(errFD)
+        _exit(126)
     }
 
     static func runSupervisedCommand(
@@ -2431,6 +2474,7 @@ enum CLIClient {
         lingerSec: Int,
         socketPath: String = CLIProtocol.defaultSocketPath,
         launchIfNeeded: Bool = true,
+        onBeforeSpawn: (() -> Void)? = nil,
         onChildStarted: ((pid_t) -> Void)? = nil
     ) -> Int32 {
         guard let cmdName = cmdArgs.first else { return 2 }
@@ -2445,79 +2489,297 @@ enum CLIClient {
             return 1
         }
 
-        let resolved = resolveExecutableURL(cmdName)
-        guard let exeURL = resolved.url else {
-            fputs("Could not execute \(cmdName): \(String(cString: strerror(resolved.errno)))\n", stderr)
+        guard let launcherPath = currentExecutablePath() else {
+            fputs("Could not resolve StayLid launcher path.\n", stderr)
             close(fd)
-            return resolved.errno == ENOENT ? 127 : 126
+            return 126
         }
 
-        let command = Process()
-        command.executableURL = exeURL
-        command.arguments = Array(cmdArgs.dropFirst())
+        supervisedLock.lock()
+        defer { supervisedLock.unlock() }
+
+        var sigPipe: [Int32] = [-1, -1]
+        guard Darwin.pipe(&sigPipe) == 0 else {
+            fputs("Could not create signal pipe: \(String(cString: strerror(errno)))\n", stderr)
+            close(fd)
+            return 1
+        }
+        for pfd in sigPipe {
+            let dfl = fcntl(pfd, F_GETFD)
+            if dfl >= 0 { _ = fcntl(pfd, F_SETFD, dfl | FD_CLOEXEC) }
+            let sfl = fcntl(pfd, F_GETFL)
+            if sfl >= 0 { _ = fcntl(pfd, F_SETFL, sfl | O_NONBLOCK) }
+        }
 
         let forwardedSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
         var savedActions: [(Int32, sigaction)] = []
         savedActions.reserveCapacity(forwardedSignals.count)
-        supervisedChildPID = 0
-        supervisedPendingSignal = 0
+        supervisedChildInForegroundGroup = 0
+        supervisedSignalWriteFD = sigPipe[1]
         for sig in forwardedSignals {
             var oldAct = sigaction()
+            guard sigaction(sig, nil, &oldAct) == 0 else { continue }
+            if (oldAct.sa_flags & SA_SIGINFO) == 0
+                && unsafeBitCast(oldAct.__sigaction_u.__sa_handler, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) {
+                continue
+            }
             var newAct = sigaction()
             newAct.__sigaction_u.__sa_sigaction = supervisedSignalHandler
             sigemptyset(&newAct.sa_mask)
-            newAct.sa_flags = SA_SIGINFO | SA_RESTART
+            newAct.sa_flags = SA_SIGINFO
             if sigaction(sig, &newAct, &oldAct) == 0 {
                 savedActions.append((sig, oldAct))
             }
         }
         defer {
-            supervisedChildPID = 0
-            supervisedPendingSignal = 0
             for (sig, var oldAct) in savedActions {
                 _ = sigaction(sig, &oldAct, nil)
             }
+            supervisedChildInForegroundGroup = 0
+            supervisedSignalWriteFD = -1
+            if sigPipe[1] >= 0 { close(sigPipe[1]) }
+            if sigPipe[0] >= 0 { close(sigPipe[0]) }
         }
 
-        do {
-            try command.run()
-        } catch {
-            let nsErr = error as NSError
-            let posixErr: Int32
-            if nsErr.domain == NSPOSIXErrorDomain {
-                posixErr = Int32(nsErr.code)
-            } else if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileNoSuchFileError {
-                posixErr = ENOENT
-            } else {
-                posixErr = EACCES
+        var sigBuf = [UInt8]()
+        let sigEventSize = MemoryLayout<SupervisedSignalEvent>.size
+        func readPendingSignals() -> [SupervisedSignalEvent] {
+            var chunk = [UInt8](repeating: 0, count: 64)
+            while true {
+                let n = Darwin.read(sigPipe[0], &chunk, chunk.count)
+                if n > 0 {
+                    sigBuf.append(contentsOf: chunk[0..<n])
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
             }
-            fputs("Could not execute \(cmdName): \(error.localizedDescription)\n", stderr)
+            var out: [SupervisedSignalEvent] = []
+            while sigBuf.count >= sigEventSize {
+                var ev = SupervisedSignalEvent(sig: 0, senderPID: 0, childInForegroundGroup: 0)
+                withUnsafeMutableBytes(of: &ev) { dst in
+                    _ = sigBuf.withUnsafeBytes { src in
+                        memcpy(dst.baseAddress!, src.baseAddress!, sigEventSize)
+                    }
+                }
+                sigBuf.removeFirst(sigEventSize)
+                out.append(ev)
+            }
+            return out
+        }
+
+        onBeforeSpawn?()
+
+        // Retain any signal arriving before child launch (including terminal SIGINT/SIGQUIT).
+        let preSpawnSignals = readPendingSignals()
+        if let first = preSpawnSignals.first {
             close(fd)
-            return posixErr == ENOENT ? 127 : 126
+            return first.sig > 0 ? (128 + first.sig) : 1
         }
 
-        let childPID = command.processIdentifier
-        supervisedChildPID = childPID
-        let pending = supervisedPendingSignal
-        if pending != 0 {
-            supervisedPendingSignal = 0
-            _ = Darwin.kill(childPID, pending)
+        var errPipe: [Int32] = [-1, -1]
+        guard Darwin.pipe(&errPipe) == 0 else {
+            fputs("Could not create error pipe: \(String(cString: strerror(errno)))\n", stderr)
+            close(fd)
+            return 1
         }
-        onChildStarted?(childPID)
+        var errReadFD = errPipe[0]
+        var errWriteFD = errPipe[1]
+        defer {
+            if errReadFD >= 0 { close(errReadFD) }
+            if errWriteFD >= 0 { close(errWriteFD) }
+        }
+        let rDfl = fcntl(errReadFD, F_GETFD)
+        if rDfl >= 0 { _ = fcntl(errReadFD, F_SETFD, rDfl | FD_CLOEXEC) }
+        let rSfl = fcntl(errReadFD, F_GETFL)
+        if rSfl >= 0 { _ = fcntl(errReadFD, F_SETFL, rSfl | O_NONBLOCK) }
+        if errWriteFD < 3 {
+            let moved = fcntl(errWriteFD, F_DUPFD_CLOEXEC, 3)
+            if moved >= 0 {
+                close(errWriteFD)
+                errWriteFD = moved
+            }
+        } else {
+            let wDfl = fcntl(errWriteFD, F_GETFD)
+            if wDfl >= 0 { _ = fcntl(errWriteFD, F_SETFD, wDfl | FD_CLOEXEC) }
+        }
 
-        command.waitUntilExit()
-        supervisedChildPID = 0
-        supervisedPendingSignal = 0
+        var fileActions: posix_spawn_file_actions_t? = nil
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else {
+            fputs("Could not initialize spawn file actions.\n", stderr)
+            close(fd)
+            return 1
+        }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        guard posix_spawn_file_actions_addinherit_np(&fileActions, errWriteFD) == 0 else {
+            fputs("Could not configure error pipe inheritance.\n", stderr)
+            close(fd)
+            return 1
+        }
 
-        if command.terminationReason == .exit {
+        var spawnAttr: posix_spawnattr_t? = nil
+        guard posix_spawnattr_init(&spawnAttr) == 0 else {
+            fputs("Could not initialize spawn attributes.\n", stderr)
+            close(fd)
+            return 1
+        }
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        var childSigMask = sigset_t()
+        _ = pthread_sigmask(SIG_SETMASK, nil, &childSigMask)
+        for sig in forwardedSignals { _ = sigdelset(&childSigMask, sig) }
+        guard posix_spawnattr_setsigmask(&spawnAttr, &childSigMask) == 0,
+              posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_SETSIGMASK)) == 0 else {
+            fputs("Could not configure spawn signal mask.\n", stderr)
+            close(fd)
+            return 1
+        }
+
+        let helperArgv = [launcherPath, execHelperFlag, String(errWriteFD), "--"] + cmdArgs
+        var cArgv: [UnsafeMutablePointer<CChar>?] = helperArgv.map { strdup($0) }
+        cArgv.append(nil)
+        defer {
+            for ptr in cArgv { if let p = ptr { free(p) } }
+        }
+
+        var childPID: pid_t = 0
+        let spawnErr = posix_spawn(&childPID, launcherPath, &fileActions, &spawnAttr, &cArgv, _staylidGetEnviron().pointee)
+        close(errWriteFD); errWriteFD = -1
+        if spawnErr != 0 || childPID <= 1 {
+            let err = spawnErr != 0 ? spawnErr : EACCES
+            fputs("Could not execute \(cmdName): \(String(cString: strerror(err)))\n", stderr)
+            close(fd)
+            return err == ENOENT ? 127 : 126
+        }
+
+        if Darwin.getpgid(childPID) == Darwin.getpgrp() {
+            supervisedChildInForegroundGroup = 1
+        }
+
+        let kq = kqueue()
+        defer { if kq >= 0 { close(kq) } }
+        if kq >= 0 {
+            let kfl = fcntl(kq, F_GETFD)
+            if kfl >= 0 { _ = fcntl(kq, F_SETFD, kfl | FD_CLOEXEC) }
+            var changes = [
+                Darwin.kevent(ident: UInt(sigPipe[0]), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil),
+                Darwin.kevent(ident: UInt(errReadFD), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil),
+                Darwin.kevent(ident: UInt(childPID), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+            ]
+            var zero = timespec(tv_sec: 0, tv_nsec: 0)
+            _ = kevent(kq, &changes, Int32(changes.count), nil, 0, &zero)
+        }
+
+        var activeChildPID: pid_t = childPID
+        var execPipeOpen = true
+        var execErrBuf = [UInt8]()
+        var execConfirmed = false
+        var childReaped = false
+        var childStatus: Int32 = 0
+        var notifiedChildStarted = false
+
+        func reapIfExited() {
+            guard !childReaped, activeChildPID > 1 else { return }
+            while true {
+                var st: Int32 = 0
+                let r = waitpid(activeChildPID, &st, WNOHANG)
+                if r == activeChildPID {
+                    childReaped = true
+                    childStatus = st
+                    supervisedChildInForegroundGroup = 0
+                    activeChildPID = 0
+                    return
+                }
+                if r < 0 && errno == EINTR { continue }
+                return
+            }
+        }
+
+        func drainErrPipe() {
+            guard execPipeOpen, errReadFD >= 0 else { return }
+            var chunk = [UInt8](repeating: 0, count: 16)
+            while execPipeOpen {
+                let n = Darwin.read(errReadFD, &chunk, chunk.count)
+                if n > 0 {
+                    execErrBuf.append(contentsOf: chunk[0..<n])
+                } else if n == 0 {
+                    execPipeOpen = false
+                    close(errReadFD); errReadFD = -1
+                    if execErrBuf.isEmpty { execConfirmed = true }
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    execPipeOpen = false
+                    close(errReadFD); errReadFD = -1
+                }
+            }
+        }
+
+        func forwardPendingSignals() {
+            let events = readPendingSignals()
+            for ev in events {
+                reapIfExited()
+                guard !childReaped, activeChildPID > 1 else { break }
+                let isTerminalDedup = (ev.sig == SIGINT || ev.sig == SIGQUIT)
+                    && ev.senderPID == 0
+                    && ev.childInForegroundGroup != 0
+                    && Darwin.getpgid(activeChildPID) == Darwin.getpgrp()
+                if !isTerminalDedup {
+                    _ = Darwin.kill(activeChildPID, ev.sig)
+                }
+            }
+        }
+
+        var kqEvents = [Darwin.kevent](repeating: Darwin.kevent(), count: 4)
+        while !(childReaped && !execPipeOpen) {
+            drainErrPipe()
+            if execConfirmed && !notifiedChildStarted && !childReaped && activeChildPID > 1 {
+                notifiedChildStarted = true
+                onChildStarted?(activeChildPID)
+            }
+            reapIfExited()
+            forwardPendingSignals()
+            reapIfExited()
+            if childReaped && !execPipeOpen { break }
+            if kq >= 0 {
+                let n = kevent(kq, nil, 0, &kqEvents, Int32(kqEvents.count), nil)
+                if n < 0 && errno == EINTR { continue }
+            } else {
+                var pfds = [pollfd(fd: sigPipe[0], events: Int16(POLLIN), revents: 0)]
+                if execPipeOpen && errReadFD >= 0 {
+                    pfds.append(pollfd(fd: errReadFD, events: Int16(POLLIN), revents: 0))
+                }
+                _ = Darwin.poll(&pfds, nfds_t(pfds.count), 10)
+            }
+        }
+
+        if execErrBuf.count >= MemoryLayout<Int32>.size {
+            var execErrno: Int32 = EACCES
+            withUnsafeMutableBytes(of: &execErrno) { dst in
+                _ = execErrBuf.withUnsafeBytes { src in
+                    memcpy(dst.baseAddress!, src.baseAddress!, MemoryLayout<Int32>.size)
+                }
+            }
+            fputs("Could not execute \(cmdName): \(String(cString: strerror(execErrno)))\n", stderr)
+            close(fd)
+            return execErrno == ENOENT ? 127 : 126
+        }
+
+        let wStatus = childStatus & 0x7f
+        if execConfirmed && wStatus == 0 {
+            let exitCode = (childStatus >> 8) & 0xff
             _ = CLIProtocol.writeLine(fd: fd, "RELEASE")
             _ = CLIProtocol.readLine(fd: fd, timeoutMs: 1000)
             close(fd)
-            return command.terminationStatus
+            return exitCode
         }
         close(fd)
-        let sig = command.terminationStatus
-        return sig > 0 ? (128 + sig) : 1
+        if wStatus != 0 && wStatus != 0x7f {
+            return 128 + wStatus
+        }
+        return 1
     }
 
     private static func usage() -> String {
@@ -2816,14 +3078,14 @@ enum CLIClient {
                 if args[idx] == "--linger", idx + 1 < args.count { rawLinger = args[idx + 1]; idx += 2; continue }
                 fputs("Usage: staylid watch <pid> [--label NAME] [--linger DUR|0]\n", stderr); exit(2)
             }
-            guard let lingerSec = resolveLingerArg(rawLinger) else {
+            guard resolveLingerArg(rawLinger) != nil else {
                 fputs("Invalid --linger duration (allowed: 0..10m)\n", stderr); exit(2)
             }
             guard let watcher = PIDWatcher(rawPid) else {
                 fputs("Cannot watch the specified process.\n", stderr); exit(1)
             }
             guard let fd = connectOrLaunchApp() else { fputs("Could not connect to StayLid.\n", stderr); exit(1) }
-            guard CLIProtocol.writeLine(fd: fd, "HOLD2 \(lingerSec) \(StayLidCore.sanitizeLeaseLabel(label))"),
+            guard CLIProtocol.writeLine(fd: fd, "HOLD2 0 \(StayLidCore.sanitizeLeaseLabel(label))"),
                   let reply = CLIProtocol.readLine(fd: fd, timeoutMs: 8000), reply.hasPrefix("OK LEASE ") else {
                 close(fd); fputs("StayLid rejected lease.\n", stderr); exit(1)
             }
@@ -3208,12 +3470,15 @@ final class AppStore: NSObject, ObservableObject {
         evaluateScheduleNow()
         cliServer.defaultLingerSeconds = TimeInterval(cliDefaultLingerSeconds)
         if Self.cliServerEnabled {
-            cliServer.onLeasesChanged = { [weak self] labels, generation, releaseDisposition, lingerSeconds in
+            cliServer.onLeasesChanged = { [weak self] labels, generation, releaseDisposition, lingerDeadlineMono in
                 guard let s = self else { return }
                 s.cliLeaseLabels = labels
                 s.appliedCliLeaseGeneration = generation
-                let grantLinger = (releaseDisposition == .explicitClean || releaseDisposition == .legacyCompatEOF) && lingerSeconds > 0
-                s.dispatch(.cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: grantLinger, lingerSeconds: grantLinger ? lingerSeconds : 0))
+                let grantLinger = (releaseDisposition == .explicitClean || releaseDisposition == .legacyCompatEOF) && lingerDeadlineMono != nil
+                s.dispatch(
+                    .cliLeaseChanged(count: labels.count, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: grantLinger, lingerSeconds: 0),
+                    lingerDeadlineMono: grantLinger ? lingerDeadlineMono : nil
+                )
             }
             cliServer.onCommand = { [weak self] line, reply in
                 guard let s = self else { reply("ERR gone"); return }
@@ -3295,7 +3560,100 @@ final class AppStore: NSObject, ObservableObject {
         if visible { let d = Date(); now = d; clock.now = d; let v = panelVisVer; DispatchQueue.main.async { [weak self] in guard let s = self, s.panelVisible, s.panelVisVer == v else { return }; s.syncNow() } }
         reconcileTimersAndWatchers()
     }
-    func dispatch(_ event: StayLidEvent, sampleHardware: Bool = true) {
+    static func resolveCliLeaseEvent(
+        count: Int,
+        ruleAvailable: Bool,
+        cleanFinalRelease: Bool,
+        lingerDeadlineMono: TimeInterval?,
+        monoNow: TimeInterval
+    ) -> StayLidEvent {
+        guard cleanFinalRelease, let deadline = lingerDeadlineMono else {
+            return .cliLeaseChanged(count: count, ruleAvailable: ruleAvailable, cleanFinalRelease: false, lingerSeconds: 0)
+        }
+        let remaining = max(0, min(StayLidState.maxCliLingerSeconds, deadline - monoNow))
+        let grant = remaining > 0
+        return .cliLeaseChanged(count: count, ruleAvailable: ruleAvailable, cleanFinalRelease: grant, lingerSeconds: grant ? remaining : 0)
+    }
+
+    static func handleOffIfIdleCommand(
+        parts: [String],
+        state: () -> StayLidState,
+        cliServer: CLIServer,
+        dispatchCancelLinger: () -> Void,
+        reply: (String) -> Void
+    ) {
+        let cur = state()
+        guard !cur.isBusy else { reply("ERR busy"); return }
+        let expectedGen: UInt64? = parts.count == 3 ? UInt64(parts[2]) : nil
+        var activeOwners: [String] = []
+        if cur.userHeld || cur.shouldRestoreOnLaunch { activeOwners.append("user") }
+        if cur.scheduleHeldWindowID != nil { activeOwners.append("schedule") }
+        if cur.cliLeaseCount > 0 { activeOwners.append("cli(\(cur.cliLeaseCount))") }
+        let boundary = cliServer.checkIdleBoundary()
+        if boundary.activeCount > 0 && cur.cliLeaseCount == 0 { activeOwners.append("cli(\(boundary.activeCount))") }
+        let genChanged = expectedGen.map { !cliServer.isIdleAtGeneration($0) } ?? !boundary.idle
+        if !activeOwners.isEmpty || genChanged {
+            if activeOwners.isEmpty { activeOwners.append("cli") }
+            reply("OK busy owners=\(activeOwners.joined(separator: ","))")
+            return
+        }
+        if cur.isCliLingering || (cur.isOn && cur.isRecoveringOwnerlessDisable) {
+            guard let expectedGen, cliServer.reserveIdleOff(expectedGeneration: expectedGen) else {
+                reply("OK busy owners=active")
+                return
+            }
+            dispatchCancelLinger()
+            let after = state()
+            if !after.isBusy { cliServer.clearCommitPhase() }
+            reply(after.isBusy ? "OK accepted" : "ERR busy")
+        } else if !cur.isOn && !cur.isPaused {
+            reply("OK off")
+        } else {
+            reply("OK busy owners=active")
+        }
+    }
+
+    static func executeSetSleepDisabledEffect(
+        on: Bool,
+        disableReason: OffReason?,
+        cliServer: CLIServer,
+        workQueue: DispatchQueue,
+        armWatchdog: @escaping () -> Void,
+        performSetSleepDisabled: @escaping (Bool) -> (ok: Bool, confirmedEnabled: Bool),
+        ruleAvailable: @escaping () -> Bool,
+        onCommittedAutomaticDisable: @escaping (_ post: (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64), _ ok: Bool, _ confirmed: Bool, _ ruleAvailable: Bool) -> Void,
+        onSkippedAutomaticDisable: @escaping (_ latest: (labels: [String], generation: UInt64), _ ruleAvailable: Bool) -> Void,
+        onDirectCompleted: @escaping (_ on: Bool, _ ok: Bool, _ confirmed: Bool) -> Void
+    ) {
+        let isAutomaticNonSafetyDisable = !on && (disableReason == .cli || disableReason == .timer || disableReason == .schedule || disableReason == .lidOpened)
+        let expectedOwnershipGen = cliServer.currentOwnershipGeneration()
+        workQueue.async {
+            if on { armWatchdog() }
+            if isAutomaticNonSafetyDisable {
+                switch cliServer.tryCommitAutomaticDisable(expectedGeneration: expectedOwnershipGen) {
+                case .commit:
+                    let res = performSetSleepDisabled(false)
+                    let post = cliServer.completeAutomaticDisable()
+                    DispatchQueue.main.async {
+                        onCommittedAutomaticDisable(post, res.ok, res.confirmedEnabled, ruleAvailable())
+                    }
+                    return
+                case .skipDueToAdmission:
+                    DispatchQueue.main.async {
+                        let latest = cliServer.leaseOwnershipSnapshot()
+                        onSkippedAutomaticDisable(latest, ruleAvailable())
+                    }
+                    return
+                }
+            }
+            let res = performSetSleepDisabled(on)
+            DispatchQueue.main.async {
+                onDirectCompleted(on, res.ok, res.confirmedEnabled)
+            }
+        }
+    }
+
+    func dispatch(_ event: StayLidEvent, sampleHardware: Bool = true, lingerDeadlineMono: TimeInterval? = nil) {
         switch event { case .wake, .systemSync, .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .powerOffRequested, .powerOffGraceElapsed, .exitCleanup, .uninstallCommit: sleepSyncVer &+= 1; default: break }
         let nowDate = Date(); now = nowDate; var next = state
         if sampleHardware && !next.uninstalled {
@@ -3312,7 +3670,20 @@ final class AppStore: NSObject, ObservableObject {
         }
         let priorOp = state.op
         let monoNow = MonotonicClock.continuousNowSeconds()
-        let fx = StayLidCore.reduce(&next, event: event, now: nowDate.timeIntervalSince1970, lingerNow: monoNow)
+        let effectiveEvent: StayLidEvent
+        if case .cliLeaseChanged(let count, let ruleAvailable, let cleanFinalRelease, _) = event,
+           let deadline = lingerDeadlineMono {
+            effectiveEvent = Self.resolveCliLeaseEvent(
+                count: count,
+                ruleAvailable: ruleAvailable,
+                cleanFinalRelease: cleanFinalRelease,
+                lingerDeadlineMono: deadline,
+                monoNow: monoNow
+            )
+        } else {
+            effectiveEvent = event
+        }
+        let fx = StayLidCore.reduce(&next, event: effectiveEvent, now: nowDate.timeIntervalSince1970, lingerNow: monoNow)
         if !next.canDimNow { next.pendingDimAt = nil }
         if next != state { state = next }
         let isExpiringUserTimerOnly: Bool
@@ -3467,49 +3838,41 @@ final class AppStore: NSObject, ObservableObject {
         case .persistState: persistState()
         case .setSleepDisabled(let on):
             let disableReason: OffReason? = { if case .disabling(let r, _) = state.op { return r }; return nil }()
-            let isAutomaticNonSafetyDisable = !on && (disableReason == .cli || disableReason == .timer || disableReason == .schedule || disableReason == .lidOpened)
-            let expectedOwnershipGen = cliServer.currentOwnershipGeneration()
-            workQueue.async { [weak self] in
-                guard let self = self else { return }
-                if on { self.watchdog.arm() }
-                if isAutomaticNonSafetyDisable {
-                    switch self.cliServer.tryCommitAutomaticDisable(expectedGeneration: expectedOwnershipGen) {
-                    case .commit:
-                        let ok = Privileged.setSleepDisabled(false)
-                        let confirmed = Power.sleepConfirmedEnabled
-                        let post = self.cliServer.completeAutomaticDisable()
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self = self else { return }
-                            if post.activeCount > 0 && post.leaseGeneration > self.appliedCliLeaseGeneration {
-                                self.cliLeaseLabels = post.labels
-                                self.appliedCliLeaseGeneration = post.leaseGeneration
-                                self.dispatch(.cliLeaseChanged(count: post.activeCount, ruleAvailable: Privileged.anyRuleAvailable, cleanFinalRelease: false, lingerSeconds: 0), sampleHardware: false)
-                            }
-                            self.dispatch(.disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
-                        }
-                        return
-                    case .skipDueToAdmission:
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self = self else { return }
-                            let latest = self.cliServer.leaseOwnershipSnapshot()
-                            self.cliLeaseLabels = latest.labels
-                            self.appliedCliLeaseGeneration = latest.generation
-                            self.dispatch(.disableSkippedDueToAdmission(
-                                activeCliLeaseCount: latest.labels.count, ruleAvailable: Privileged.anyRuleAvailable))
-                        }
-                        return
-                    }
-                }
-                let ok = Privileged.setSleepDisabled(on)
-                let confirmed = !on && Power.sleepConfirmedEnabled
-                DispatchQueue.main.async { [weak self] in
+            Self.executeSetSleepDisabledEffect(
+                on: on,
+                disableReason: disableReason,
+                cliServer: cliServer,
+                workQueue: workQueue,
+                armWatchdog: { [weak self] in self?.watchdog.arm() },
+                performSetSleepDisabled: { flag in
+                    let ok = Privileged.setSleepDisabled(flag)
+                    let confirmed = !flag && Power.sleepConfirmedEnabled
+                    return (ok, confirmed)
+                },
+                ruleAvailable: { Privileged.anyRuleAvailable },
+                onCommittedAutomaticDisable: { [weak self] post, ok, confirmed, ruleAvail in
                     guard let self = self else { return }
-                    self.dispatch(on ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
-                    if on && ok && self.state.unplugReminderEnabled {
+                    if post.activeCount > 0 && post.leaseGeneration > self.appliedCliLeaseGeneration {
+                        self.cliLeaseLabels = post.labels
+                        self.appliedCliLeaseGeneration = post.leaseGeneration
+                        self.dispatch(.cliLeaseChanged(count: post.activeCount, ruleAvailable: ruleAvail, cleanFinalRelease: false, lingerSeconds: 0), sampleHardware: false)
+                    }
+                    self.dispatch(.disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
+                },
+                onSkippedAutomaticDisable: { [weak self] latest, ruleAvail in
+                    guard let self = self else { return }
+                    self.cliLeaseLabels = latest.labels
+                    self.appliedCliLeaseGeneration = latest.generation
+                    self.dispatch(.disableSkippedDueToAdmission(activeCliLeaseCount: latest.labels.count, ruleAvailable: ruleAvail))
+                },
+                onDirectCompleted: { [weak self] flag, ok, confirmed in
+                    guard let self = self else { return }
+                    self.dispatch(flag ? .enableCompleted(ok: ok) : .disableCompleted(ok: ok, sleepConfirmedEnabled: confirmed))
+                    if flag && ok && self.state.unplugReminderEnabled {
                         self.requestNotificationAuthIfNeeded()
                     }
                 }
-            }
+            )
         case .syncDisableSleepOnExit(let interactive):
             persistState()
             if !Privileged.setSleepDisabled(false) && !Power.sleepConfirmedEnabled, interactive {
@@ -3755,32 +4118,13 @@ final class AppStore: NSObject, ObservableObject {
                 reply("ERR usage")
             }
         case "OFF" where isOffIfIdle:
-            let expectedGen: UInt64? = parts.count == 3 ? UInt64(parts[2]) : nil
-            var activeOwners: [String] = []
-            if state.userHeld || state.shouldRestoreOnLaunch { activeOwners.append("user") }
-            if state.scheduleHeldWindowID != nil { activeOwners.append("schedule") }
-            if state.cliLeaseCount > 0 { activeOwners.append("cli(\(state.cliLeaseCount))") }
-            let boundary = cliServer.checkIdleBoundary()
-            if boundary.activeCount > 0 && state.cliLeaseCount == 0 { activeOwners.append("cli(\(boundary.activeCount))") }
-            let genChanged = expectedGen.map { !cliServer.isIdleAtGeneration($0) } ?? !boundary.idle
-            if !activeOwners.isEmpty || genChanged {
-                if activeOwners.isEmpty { activeOwners.append("cli") }
-                reply("OK busy owners=\(activeOwners.joined(separator: ","))")
-                return
-            }
-            if state.isCliLingering || (state.isOn && state.isRecoveringOwnerlessDisable) {
-                guard let expectedGen, cliServer.reserveIdleOff(expectedGeneration: expectedGen) else {
-                    reply("OK busy owners=active")
-                    return
-                }
-                dispatch(.cancelCliLinger)
-                if !state.isBusy { cliServer.clearCommitPhase() }
-                reply(state.isBusy ? "OK accepted" : "ERR busy")
-            } else if !state.isOn && !state.isPaused {
-                reply("OK off")
-            } else {
-                reply("OK busy owners=active")
-            }
+            Self.handleOffIfIdleCommand(
+                parts: parts,
+                state: { self.state },
+                cliServer: cliServer,
+                dispatchCancelLinger: { self.dispatch(.cancelCliLinger) },
+                reply: reply
+            )
         case "OFF",
              "TOGGLE" where state.isOn:
             guard parts.count == 1 else { reply("ERR usage"); return }
@@ -5295,6 +5639,7 @@ struct AboutPage: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static func main() {
         if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == CrashWatchdog.flag { CrashWatchdog.runChild() }
+        if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == CLIClient.execHelperFlag { CLIClient.runExecHelper() }
         if CLIProtocol.shouldRunAsCLI() { CLIClient.main() }
         signal(SIGPIPE, SIG_IGN)
         WatchdogController.enabled = true; AppStore.cliServerEnabled = true
