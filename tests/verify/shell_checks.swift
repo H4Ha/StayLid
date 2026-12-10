@@ -1,5 +1,77 @@
 // Shell & Packaging Integration Checks (Zero host mutations)
 import Cocoa
+import IOKit.pwr_mgt
+
+final class MockWakeSchedulerBackend: WakeSchedulerBackend {
+    private let lock = NSLock()
+    private var events: [OSScheduledPowerEvent] = []
+    var extraRawUnparsedEntries: Int = 0
+    var failNextSchedule: WakeSchedulerBackendError? = nil
+    var failNextCancel: WakeSchedulerBackendError? = nil
+    var failCancelEpochs: Set<Int64> = []
+    var copyReturnsNil = false
+    var nowEpochSec: () -> Int64
+    var onBeforeSchedule: (() -> Void)?
+    var onBeforeCancel: (() -> Void)?
+    private(set) var scheduleCalls = 0
+    private(set) var cancelCalls = 0
+
+    init(nowEpochSec: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970) }) {
+        self.nowEpochSec = nowEpochSec
+    }
+
+    func seedEvents(_ list: [OSScheduledPowerEvent]) {
+        lock.lock(); events = list; lock.unlock()
+    }
+
+    func currentEvents() -> [OSScheduledPowerEvent] {
+        lock.lock(); defer { lock.unlock() }; return events
+    }
+
+    private func snapshotLocked() -> OSScheduledPowerEventsSnapshot? {
+        if copyReturnsNil { return nil }
+        return OSScheduledPowerEventsSnapshot(
+            rawCount: events.count + extraRawUnparsedEntries,
+            events: events,
+            decodeFailureCount: extraRawUnparsedEntries
+        )
+    }
+
+    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        return snapshotLocked()
+    }
+
+    func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+        onBeforeSchedule?()
+        lock.lock(); defer { lock.unlock() }
+        scheduleCalls += 1
+        if let err = failNextSchedule { failNextSchedule = nil; return .failure(err) }
+        return WakeAdminHelper.admitScheduleTransaction(
+            targetEpochSec: targetEpochSec,
+            owner: owner,
+            nowEpochSec: nowEpochSec(),
+            readSnapshot: { self.snapshotLocked() },
+            scheduleOS: { epoch, ow in
+                let ev = OSScheduledPowerEvent(timeEpochSec: epoch, type: kIOPMAutoWakeOrPowerOn as String, owner: ow)
+                self.events.append(ev)
+                return true
+            }
+        )
+    }
+
+    func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+        onBeforeCancel?()
+        lock.lock(); defer { lock.unlock() }
+        cancelCalls += 1
+        if let err = failNextCancel { failNextCancel = nil; return .failure(err) }
+        if failCancelEpochs.contains(targetEpochSec) {
+            return .failure(.failed("injected_cancel_error"))
+        }
+        events.removeAll { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }
+        return .success(())
+    }
+}
 
 @main
 enum ShellChecks {
@@ -5385,6 +5457,239 @@ enum ShellChecks {
             coord.stop()
             sCheck("Check 31: Pending/incomplete-match/nil-confirm reconciliation, .reserved & inverse cancel-all races, uninstall orphan/incomplete guard, tagged active-hold cancel, production routing & STATUS format, AC-loss/expiry during blocked auth, mismatched peer-UID refusal & 64KiB max-accepted framing",
                    restartPhasesOK && postAddNilOK && incompleteMatchOK && reservedGapCancelOK && inverseCancelRaceOK && partialFailOK && partialPersistedOK && orphanBlocksUninstall && orphanClearedOK && activeCancelOK && e2eOK)
+        }
+
+        // Check 51: Randomized CLI wire framing (512B/1024B CRLF boundaries), FastJSONWriter vs JSONSerialization bijectivity, max-frame 64KiB bound & 2,000-sample ISO-8601 oracle
+        do {
+            var rngState: UInt64 = 0x5151_2026_1209
+            func nextRand() -> UInt64 {
+                rngState &+= 0x9e3779b97f4a7c15
+                var z = rngState; z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+                return z ^ (z >> 31)
+            }
+            // 1. Wire framing CRLF / maxBytes boundary fuzzer (512B, 1024B, overflow, embedded CR)
+            var framingOK = true
+            let testLimits = [64, 512, 1024]
+            for lim in testLimits {
+                for kind in 0..<6 {
+                    var fds: [Int32] = [-1, -1]
+                    guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { framingOK = false; break }
+                    defer { Darwin.close(fds[0]); Darwin.close(fds[1]) }
+                    _ = CLIProtocol.configureSocket(fds[0]); _ = CLIProtocol.configureSocket(fds[1])
+                    let payload: String
+                    let expectOK: Bool
+                    switch kind {
+                    case 0: payload = String(repeating: "A", count: lim) + "\n"; expectOK = true
+                    case 1: payload = String(repeating: "B", count: lim - 1) + "\r\n"; expectOK = true
+                    case 2: payload = String(repeating: "C", count: lim) + "\r\n"; expectOK = false // lim+1 bytes before \n
+                    case 3: payload = String(repeating: "D", count: lim + 1) + "\n"; expectOK = false
+                    case 4: payload = "hello\rworld\n"; expectOK = false // embedded CR rejected
+                    default: payload = "\r\n"; expectOK = false // empty line rejected
+                    }
+                    let bytes = Array(payload.utf8)
+                    _ = bytes.withUnsafeBytes { Darwin.write(fds[1], $0.baseAddress!, $0.count) }
+                    let got = CLIProtocol.readLine(fd: fds[0], maxBytes: lim, timeoutMs: 500)
+                    if expectOK {
+                        let expected = String(decoding: bytes.dropLast(kind == 1 ? 2 : 1), as: UTF8.self)
+                        if got != expected { framingOK = false }
+                    } else if got != nil {
+                        framingOK = false
+                    }
+                }
+            }
+            // 2. FastJSONWriter round-trip equivalence vs JSONSerialization over 500 randomized strings (ASCII, control chars, quotes, backslashes, CJK/emoji)
+            var jsonOK = true
+            let alphabet: [UnicodeScalar] = Array("abcXYZ0123\"\\\n\r\t\u{0000}\u{0001}\u{0008}\u{000C}\u{001F}中文🚀".unicodeScalars)
+            for i in 0..<500 {
+                let len = 1 + Int(nextRand() % 40)
+                var s = ""
+                for _ in 0..<len { s.unicodeScalars.append(alphabet[Int(nextRand() % UInt64(alphabet.count))]) }
+                let encoded = FastJSONWriter.object { w in
+                    w.field("a_num", Int64(bitPattern: nextRand()) / 2)
+                    w.field("b_bool", (i & 1) == 0)
+                    w.field("c_null", nil as String?)
+                    w.field("d_str", s)
+                }
+                guard let data = encoded.data(using: .utf8),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      obj["d_str"] as? String == s,
+                      obj["b_bool"] as? Bool == ((i & 1) == 0),
+                      obj["c_null"] is NSNull else { jsonOK = false; break }
+            }
+            // Byte-for-byte parity between typed scheduledWakeRecords and dict scheduledWakes + worst-case < 64KiB proof
+            var st = StayLidState(); st.isOn = true; st.userHeld = true; st.wakeHoldActive = true; st.confirmedAC = true
+            st.battery = BatteryReading(onBattery: false, percent: 100, isCharging: false)
+            let maxLabel = String(repeating: "w", count: 32)
+            let maxReason = String(repeating: "r", count: ScheduledWakeStore.maxReasonBytes)
+            let maxLeases: [CLIServer.LeaseSnapshot] = (0..<StayLidState.maxCliLeases).map { i in
+                CLIServer.LeaseSnapshot(kind: "keyed", key: String(repeating: "k", count: 56) + String(format: "%08d", i),
+                                        incarnation: String(repeating: "a", count: 32), label: maxLabel, pid: pid_t(10000 + i),
+                                        slidingRemainingSec: 3600, hardRemainingSec: 14400, lingerSec: 600, acquiredAtWall: 1_796_900_000,
+                                        coverageIncomplete: true, acScoped: true)
+            }
+            let maxWakeRecs: [(record: ScheduledWakeRecord, osPresent: Bool?)] = (0..<(ScheduledWakeStore.maxLoadedActiveRecords + ScheduledWakeStore.maxHistoryRecords)).map { i in
+                (ScheduledWakeRecord(id: String(format: "wake-%012x", i), targetEpochSec: 1_796_900_000 + Int64(i * 60),
+                                     holdSec: 3600, label: maxLabel, owner: "io.github.h4ha.staylid.uid.501",
+                                     status: i < 9 ? .scheduled : .declined, reason: maxReason,
+                                     createdAt: 1_796_800_000, resolvedAt: 1_796_850_000), true)
+            }
+            let typedJSON = StatusJSONBuilder.encode(state: st, leases: maxLeases, admissionGeneration: 99, confirmedAC: true, scheduledWakeRecords: maxWakeRecs, now: 1_796_900_100)
+            let dictJSON = StatusJSONBuilder.encode(state: st, leases: maxLeases, admissionGeneration: 99, confirmedAC: true, scheduledWakes: maxWakeRecs.map { $0.record.toJSONObject(osPresent: $0.osPresent) }, now: 1_796_900_100)
+            let maxFrameBoundOK = (typedJSON == dictJSON) && typedJSON.utf8.count < CLIProtocol.maxReplyBytes
+
+            // 3. 2,000-sample ISO-8601 format <-> parse bijectivity + invalid calendar rejection oracle
+            var isoOK = true
+            let refFmt = ISO8601DateFormatter()
+            refFmt.timeZone = TimeZone(secondsFromGMT: 0)
+            refFmt.formatOptions = [.withInternetDateTime]
+            for i in 0..<2_000 {
+                let epoch = 86_400 + Int64(nextRand() % 4_102_200_000) // strictly inside 1970..2099 even with +-7h offset
+                let formatted = ScheduledWakeStore.formatISO8601UTC(epoch)
+                if ScheduledWakeStore.parseStrictISO8601(formatted) != epoch { isoOK = false; break }
+                if i < 200 && formatted != refFmt.string(from: Date(timeIntervalSince1970: TimeInterval(epoch))) { isoOK = false; break }
+                // Offset round-trip check (+05:30 / -0700)
+                let offMin = (i % 2 == 0) ? 330 : -420
+                let shifted = ScheduledWakeStore.formatISO8601UTC(epoch + Int64(offMin * 60))
+                let withTZ = String(shifted.dropLast()) + (i % 2 == 0 ? "+05:30" : "-0700")
+                if ScheduledWakeStore.parseStrictISO8601(withTZ) != epoch { isoOK = false; break }
+            }
+            let badDates = ["2026-02-29T12:00:00Z", "2100-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-12-09T12:00:00", "2026-12-09T24:00:00Z", "2026-12-09T12:00:00+25:00"]
+            for bd in badDates where ScheduledWakeStore.parseStrictISO8601(bd) != nil { isoOK = false }
+            if ScheduledWakeStore.parseStrictISO8601("2024-02-29T23:59:59.123456Z") == nil { isoOK = false }
+            sCheck("Check 51: Wire framing 512B/1024B CRLF fuzzer, FastJSONWriter vs JSONSerialization bijectivity, <64KiB max-payload proof & 2,000-sample ISO-8601 oracle",
+                   framingOK && jsonOK && maxFrameBoundOK && isoOK)
+        }
+
+        // Check 52: Randomized CLIServer ownership-generation monotonicity & ProcessScopeWatcher listPIDs/self-watch invariants
+        do {
+            let dir = NSTemporaryDirectory() + "sl52-\(getpid())-\(UUID().uuidString.prefix(6))"
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let srv = CLIServer(socketPath: dir + "/cli.sock")
+            var rng: UInt64 = 0x5252_2026_1209
+            func rnd() -> UInt64 { rng &+= 0x9e3779b97f4a7c15; var z = rng; z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9; return z ^ (z >> 27) }
+            var monoOK = true
+            var prevOwnerGen = srv.currentOwnershipGeneration()
+            var prevLeaseGen = srv.currentLeaseGeneration()
+            for _ in 0..<100 {
+                let awake = (rnd() & 1) == 1
+                let nonCli = (rnd() & 1) == 1
+                let wakeHold = (rnd() & 1) == 1
+                let evict = (rnd() & 3) == 0
+                let snap = srv.syncAppOwnership(isAwake: awake, hasNonCLIOwner: nonCli || wakeHold, isLingering: false, isPaused: !awake && (rnd() & 1) == 1, isBusy: false, wakeHoldActive: wakeHold, hasNonWakeNonCLIOwner: nonCli, evictAcScopedLeases: evict)
+                if snap.ownershipGeneration < prevOwnerGen || snap.generation < prevLeaseGen { monoOK = false; break }
+                prevOwnerGen = snap.ownershipGeneration; prevLeaseGen = snap.generation
+                if evict && snap.acScopedCount != 0 { monoOK = false; break }
+            }
+            // ProcessScopeWatcher.listPIDs scratch-reuse equivalence + errno handling + self-watch exclusion
+            var listOK = true
+            var scratch = [pid_t](repeating: 0, count: 4)
+            for trial in 0..<40 {
+                let count = Int(rnd() % 180)
+                let expected = (0..<count).map { pid_t(2000 + trial * 200 + $0) }
+                let fn: (pid_t, UnsafeMutableRawPointer?, Int32) -> Int32 = { _, buf, bytes in
+                    let cap = Int(bytes) / MemoryLayout<pid_t>.stride
+                    let toWrite = min(cap, expected.count)
+                    if let p = buf?.assumingMemoryBound(to: pid_t.self) {
+                        for i in 0..<toWrite { p[i] = expected[i] }
+                    }
+                    return Int32(toWrite)
+                }
+                let r1 = ProcessScopeWatcher.listPIDs(target: 42, scratch: &scratch, initialCapacity: 4, using: fn)
+                let r2 = ProcessScopeWatcher.listPIDs(target: 42, initialCapacity: 4, using: fn)
+                if case .pids(let a) = r1, case .pids(let b) = r2, a == expected && b == expected {} else { listOK = false; break }
+            }
+            // Zero-with-errno & EOVERFLOW cap
+            let errRes = ProcessScopeWatcher.listPIDs(target: 42, initialCapacity: 4) { _, _, _ in errno = EPERM; return 0 }
+            if case .error(EPERM) = errRes {} else { listOK = false }
+            let ovRes = ProcessScopeWatcher.listPIDs(target: 42, initialCapacity: 4, maxCapacity: 8) { _, _, bytes in
+                Int32(Int(bytes) / MemoryLayout<pid_t>.stride)
+            }
+            if case .error(EOVERFLOW) = ovRes {} else { listOK = false }
+            let selfExcluded = CLIClient.PIDWatcher(getpid()) == nil
+                && ProcessScopeWatcher(mode: .tree(getpid())) == nil
+            sCheck("Check 52: CLIServer ownership-generation monotonicity, ProcessScopeWatcher scratch-reuse/errno/EOVERFLOW & self-watch exclusion",
+                   monoOK && listOK && selfExcluded)
+        }
+
+        // Check 53: Randomized 300-step ScheduledWakeStore journal bijectivity & 9-record active-cap prover + off-main AppKit-free adminRunner check
+        do {
+            let dir = NSTemporaryDirectory() + "sl53-\(getpid())-\(UUID().uuidString.prefix(6))"
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let storeURL = URL(fileURLWithPath: dir).appendingPathComponent("fuzz_wakes.json")
+            let owner = ScheduledWakeStore.ownerForUID()
+            let store = ScheduledWakeStore(fileURL: storeURL)
+            let baseNow: Int64 = 1_796_900_000
+            var rng: UInt64 = 0x5353_2026_1209
+            func rnd() -> UInt64 { rng &+= 0x9e3779b97f4a7c15; var z = rng; z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9; return z ^ (z >> 27) }
+            var storeInvariantsOK = true
+            var epochCursor = baseNow + 600
+            for step in 0..<300 {
+                let op = Int(rnd() % 7)
+                let recs = store.allRecords()
+                switch op {
+                case 0, 1:
+                    epochCursor += 120
+                    _ = store.createPendingAdd(targetEpochSec: epochCursor, holdSec: 60 + Int(rnd() % 3540), label: "fuzz-\(step)", owner: owner, nowEpochSec: baseNow)
+                case 2:
+                    if let p = recs.first(where: { $0.status == .pendingAdd }) {
+                        if (rnd() & 1) == 0 { _ = store.promotePendingAdd(id: p.id, owner: owner) }
+                        else { _ = store.removePendingAdd(id: p.id, owner: owner) }
+                    }
+                case 3:
+                    if let sc = recs.first(where: { $0.status == .scheduled }) {
+                        _ = store.reserveRecord(id: sc.id, owner: owner, nowEpochSec: baseNow + 10)
+                    }
+                case 4:
+                    if let rv = recs.first(where: { $0.status == .reserved }) {
+                        let st: ScheduledWakeStatus = (rnd() & 2) == 0 ? .fired : ((rnd() & 1) == 0 ? .declined : .missed)
+                        _ = store.finalizeRecord(id: rv.id, owner: owner, fromReservedOnly: true, status: st, reason: st == .fired ? nil : "fuzz_end", nowEpochSec: baseNow + 20)
+                    }
+                case 5:
+                    if let c = recs.first(where: { $0.status == .scheduled || $0.status == .pendingAdd }) {
+                        _ = store.markPendingCancel(id: c.id, owner: owner)
+                    }
+                default:
+                    if let pc = recs.first(where: { $0.status == .pendingCancel }) {
+                        _ = store.markCancelled(id: pc.id, owner: owner, nowEpochSec: baseNow + 30)
+                    }
+                }
+                let after = store.allRecords()
+                let active = after.filter { $0.status == .pendingAdd || $0.status == .scheduled || $0.status == .pendingCancel || $0.status == .reserved }
+                let quota = after.filter { $0.status == .pendingAdd || $0.status == .scheduled || $0.status == .pendingCancel }
+                let history = after.count - active.count
+                // Invariants: active <= 9, quota <= 8, history <= 64, unique IDs, unique active (owner, epoch)
+                if active.count > ScheduledWakeStore.maxLoadedActiveRecords
+                    || quota.count > ScheduledWakeStore.maxActivePerUID
+                    || history > ScheduledWakeStore.maxHistoryRecords
+                    || Set(after.map(\.id)).count != after.count
+                    || Set(active.map { "\($0.owner)#\($0.targetEpochSec)" }).count != active.count {
+                    storeInvariantsOK = false; break
+                }
+                // Bijective persistence check every 15 steps
+                if step % 15 == 0 && !after.isEmpty {
+                    let reloaded = ScheduledWakeStore(fileURL: storeURL)
+                    if reloaded.allRecords() != after { storeInvariantsOK = false; break }
+                }
+            }
+            // Verify InteractiveWakeSchedulerBackend default adminRunner does not touch Alerts.dismissSurface/modalDepth off-main
+            var dismissTouched = false
+            let prevDismiss = Alerts.dismissSurface
+            Alerts.dismissSurface = { dismissTouched = true }
+            defer { Alerts.dismissSurface = prevDismiss }
+            let bgDone = DispatchSemaphore(value: 0)
+            var modalDepthWasZero = false
+            DispatchQueue.global().async {
+                let backend = InteractiveWakeSchedulerBackend(executablePathProvider: { nil })
+                _ = backend.scheduleWake(targetEpochSec: baseNow + 600, owner: owner)
+                modalDepthWasZero = (Alerts.modalDepth == 0)
+                bgDone.signal()
+            }
+            _ = bgDone.wait(timeout: .now() + .seconds(2))
+            let offMainSafeOK = !dismissTouched && modalDepthWasZero
+            sCheck("Check 53: 300-step ScheduledWakeStore journal bijectivity & 9-record writer/loader cap prover + AppKit-free off-main backend check",
+                   storeInvariantsOK && offMainSafeOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

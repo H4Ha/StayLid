@@ -396,11 +396,33 @@ struct StayLidState: Equatable, Hashable {
             revokeWakeHoldAndReleaseIfLast(reason: thermal == .critical ? .thermal : .wakeHold, sink: &sink)
         }
     }
+    @inline(__always) fileprivate mutating func dropAllCliLeases<S: StayLidEffectSink>(sink: inout S) {
+        let had = cliLeaseCount > 0
+        cliLeaseCount = 0; acScopedCliLeaseCount = 0
+        if had { sink.emit(.dropCliLeases) }
+    }
+    @inline(__always) fileprivate mutating func admitCliLeasesIfNeeded<S: StayLidEffectSink>(hasAcScoped: Bool, now: TimeInterval, sink: inout S) {
+        clearLinger(); clearOwnerlessDisableRecovery()
+        if !isOn && !isBusy {
+            runTimerTick(now: now, sink: &sink)
+            if let blocker = blockingSafetyReason(fromPause: nil, immediateBattery: false) {
+                holdPause(blocker, notify: pauseReason != blocker && (userHeld || scheduleHeldWindowID != nil), sink: &sink)
+            } else if ruleAvailable {
+                if hasAcScoped { powerWatcherActive = true }
+                startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink)
+            } else {
+                dropAllCliLeases(sink: &sink)
+                if !wantsAwake && !shouldRestoreOnLaunch { resetIntent(.missingRule, sink: &sink) }
+                else { sink.emit(.notify(.missingRule)) }
+            }
+        } else if hasAcScoped {
+            powerWatcherActive = true
+        }
+    }
     @inline(__always) fileprivate mutating func resetIntent<S: StayLidEffectSink>(_ notify: NotifyKind? = nil, sink: inout S) {
         clearTimer(); clearOneShot(); clearLinger(); clearOwnerlessDisableRecovery(); pauseReason = nil; shouldRestoreOnLaunch = false; powerWatcherActive = !terminating && schedule.isValid
         userHeld = false; scheduleHeldWindowID = nil; wakeHoldActive = false; manualDimActive = false; pendingManualDimOnEnable = false
-        if cliLeaseCount > 0 { cliLeaseCount = 0; acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
-        else { acScopedCliLeaseCount = 0 }
+        dropAllCliLeases(sink: &sink)
         sink.emit(.persistState); if let n = notify { sink.emit(.notify(n)) }
     }
     @inline(__always) fileprivate mutating func holdPause<S: StayLidEffectSink>(_ reason: PauseReason, notify: Bool, sink: inout S) {
@@ -782,17 +804,16 @@ enum StayLidCore {
         guard usedUnit && !hasDigit && total >= 1 else { return nil }
         return min(1440, total)
     }
-    static func parseDurationMinutes(_ raw: String) -> Int? {
-        if let outer = raw.utf8.withContiguousStorageIfAvailable({ buf -> Int?? in
+    @inline(__always)
+    private static func parseDurationASCII(_ raw: String, allowSeconds: Bool, allowZero: Bool, maxVal: Int, cap: Int) -> Int?? {
+        raw.utf8.withContiguousStorageIfAvailable { buf -> Int?? in
             var lo = 0, hi = buf.count
             while lo < hi {
-                let b = buf[lo]
-                if b >= 0x80 { return nil }
+                let b = buf[lo]; if b >= 0x80 { return nil }
                 if b == 0x20 || (b >= 0x09 && b <= 0x0D) { lo &+= 1 } else { break }
             }
             while hi > lo {
-                let b = buf[hi &- 1]
-                if b >= 0x80 { return nil }
+                let b = buf[hi &- 1]; if b >= 0x80 { return nil }
                 if b == 0x20 || (b >= 0x09 && b <= 0x0D) { hi &-= 1 } else { break }
             }
             guard lo < hi else { return .some(nil) }
@@ -800,40 +821,42 @@ enum StayLidCore {
                 var i = lo &+ 1, val = 0
                 guard i < hi else { return .some(nil) }
                 while i < hi {
-                    let b = buf[i]
-                    if b >= 0x80 { return nil }
+                    let b = buf[i]; if b >= 0x80 { return nil }
                     guard b >= 48 && b <= 57 else { return .some(nil) }
                     let (m, ov1) = val.multipliedReportingOverflow(by: 10)
                     let (a, ov2) = m.addingReportingOverflow(Int(b &- 48))
                     guard !ov1 && !ov2 else { return .some(nil) }
                     val = a; i &+= 1
                 }
-                return val >= 1 ? .some(min(1440, val)) : .some(nil)
+                return (allowZero || val >= 1) ? .some(min(maxVal, val)) : .some(nil)
             }
-            var plainVal = 0, plainOverflow = false
-            var total = 0, num = 0, hasDigit = false, usedUnit = false
-            var i = lo
+            var plainVal = 0, plainOverflow = false, total = 0, num = 0, hasDigit = false, usedUnit = false, i = lo
+            let hMult = allowSeconds ? 3600 : 60, mMult = allowSeconds ? 60 : 1
             while i < hi {
-                let b = buf[i]
-                if b >= 0x80 { return nil }
+                let b = buf[i]; if b >= 0x80 { return nil }
                 if b >= 48 && b <= 57 {
                     let d = Int(b &- 48)
-                    num = min(100_000, num * 10 + d); hasDigit = true
+                    num = min(cap, num * 10 + d); hasDigit = true
                     if !usedUnit && !plainOverflow {
                         let (m, ov1) = plainVal.multipliedReportingOverflow(by: 10)
                         let (a, ov2) = m.addingReportingOverflow(d)
                         if ov1 || ov2 { plainOverflow = true } else { plainVal = a }
                     }
                 } else if (b == 104 || b == 72) && hasDigit {
-                    total = min(100_000, total + num * 60); num = 0; hasDigit = false; usedUnit = true
+                    total = min(cap, total + num * hMult); num = 0; hasDigit = false; usedUnit = true
                 } else if (b == 109 || b == 77) && hasDigit {
-                    total = min(100_000, total + num); num = 0; hasDigit = false; usedUnit = true
+                    total = min(cap, total + num * mMult); num = 0; hasDigit = false; usedUnit = true
+                } else if allowSeconds && (b == 115 || b == 83) && hasDigit {
+                    total = min(cap, total + num); num = 0; hasDigit = false; usedUnit = true
                 } else { return .some(nil) }
                 i &+= 1
             }
-            if !usedUnit { return (!plainOverflow && hasDigit && plainVal >= 1) ? .some(min(1440, plainVal)) : .some(nil) }
-            return (!hasDigit && total >= 1) ? .some(min(1440, total)) : .some(nil)
-        }), let fast = outer { return fast }
+            if !usedUnit { return (!plainOverflow && hasDigit && (allowZero || plainVal >= 1)) ? .some(min(maxVal, plainVal)) : .some(nil) }
+            return (!hasDigit && (allowZero || total >= 1)) ? .some(min(maxVal, total)) : .some(nil)
+        } ?? nil
+    }
+    static func parseDurationMinutes(_ raw: String) -> Int? {
+        if let fast = parseDurationASCII(raw, allowSeconds: false, allowZero: false, maxVal: 1440, cap: 100_000) { return fast }
         return parseDurationMinutesReference(raw)
     }
     static func parseDurationSecondsReference(_ raw: String, maxSeconds: Int = 86_400) -> Int? {
@@ -853,81 +876,22 @@ enum StayLidCore {
     }
     static func parseDurationSeconds(_ raw: String, maxSeconds: Int = 86_400) -> Int? {
         guard maxSeconds >= 0 else { return nil }
-        if let outer = raw.utf8.withContiguousStorageIfAvailable({ buf -> Int?? in
-            var lo = 0, hi = buf.count
-            while lo < hi {
-                let b = buf[lo]
-                if b >= 0x80 { return nil }
-                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { lo &+= 1 } else { break }
-            }
-            while hi > lo {
-                let b = buf[hi &- 1]
-                if b >= 0x80 { return nil }
-                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { hi &-= 1 } else { break }
-            }
-            guard lo < hi else { return .some(nil) }
-            if buf[lo] == 0x2B {
-                var i = lo &+ 1, val = 0
-                guard i < hi else { return .some(nil) }
-                while i < hi {
-                    let b = buf[i]
-                    if b >= 0x80 { return nil }
-                    guard b >= 48 && b <= 57 else { return .some(nil) }
-                    let (m, ov1) = val.multipliedReportingOverflow(by: 10)
-                    let (a, ov2) = m.addingReportingOverflow(Int(b &- 48))
-                    guard !ov1 && !ov2 else { return .some(nil) }
-                    val = a; i &+= 1
-                }
-                return .some(min(maxSeconds, val))
-            }
-            var plainVal = 0, plainOverflow = false
-            var total = 0, num = 0, hasDigit = false, usedUnit = false
-            var i = lo
-            while i < hi {
-                let b = buf[i]
-                if b >= 0x80 { return nil }
-                if b >= 48 && b <= 57 {
-                    let d = Int(b &- 48)
-                    num = min(100_000_000, num * 10 + d); hasDigit = true
-                    if !usedUnit && !plainOverflow {
-                        let (m, ov1) = plainVal.multipliedReportingOverflow(by: 10)
-                        let (a, ov2) = m.addingReportingOverflow(d)
-                        if ov1 || ov2 { plainOverflow = true } else { plainVal = a }
-                    }
-                } else if (b == 104 || b == 72) && hasDigit {
-                    total = min(100_000_000, total + num * 3600); num = 0; hasDigit = false; usedUnit = true
-                } else if (b == 109 || b == 77) && hasDigit {
-                    total = min(100_000_000, total + num * 60); num = 0; hasDigit = false; usedUnit = true
-                } else if (b == 115 || b == 83) && hasDigit {
-                    total = min(100_000_000, total + num); num = 0; hasDigit = false; usedUnit = true
-                } else { return .some(nil) }
-                i &+= 1
-            }
-            if !usedUnit { return (!plainOverflow && hasDigit && plainVal >= 0) ? .some(min(maxSeconds, plainVal)) : .some(nil) }
-            return (!hasDigit && total >= 0) ? .some(min(maxSeconds, total)) : .some(nil)
-        }), let fast = outer { return fast }
+        if let fast = parseDurationASCII(raw, allowSeconds: true, allowZero: true, maxVal: maxSeconds, cap: 100_000_000) { return fast }
         return parseDurationSecondsReference(raw, maxSeconds: maxSeconds)
     }
-    static func isValidLeaseKey(_ raw: String) -> Bool {
+    @inline(__always)
+    private static func isValidASCIIToken(_ raw: String, allowDotColon: Bool) -> Bool {
         let bytes = raw.utf8
         guard !bytes.isEmpty && bytes.count <= 64 else { return false }
         for b in bytes {
             let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-                || b == 45 || b == 46 || b == 58 || b == 95
+                || b == 45 || b == 95 || (allowDotColon && (b == 46 || b == 58))
             if !ok { return false }
         }
         return true
     }
-    static func isValidIncarnationToken(_ raw: String) -> Bool {
-        let bytes = raw.utf8
-        guard !bytes.isEmpty && bytes.count <= 64 else { return false }
-        for b in bytes {
-            let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-                || b == 45 || b == 95
-            if !ok { return false }
-        }
-        return true
-    }
+    static func isValidLeaseKey(_ raw: String) -> Bool { isValidASCIIToken(raw, allowDotColon: true) }
+    static func isValidIncarnationToken(_ raw: String) -> Bool { isValidASCIIToken(raw, allowDotColon: false) }
     static func sanitizeLeaseLabelReference(_ raw: String) -> String {
         let scalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         let clean = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1037,7 +1001,7 @@ enum StayLidCore {
     static func reduceInto<S: StayLidEffectSink>(_ s: inout StayLidState, event: StayLidEvent, now: TimeInterval, lingerNow: TimeInterval? = nil, sink: inout S) {
         let cooldownNow = lingerNow ?? now
         defer {
-            if !s.shouldHoldDisplayAssertion && s.displayAssertionHeld {
+            if s.displayAssertionHeld && !s.shouldHoldDisplayAssertion {
                 s.displayAssertionHeld = false; sink.emit(.releaseDisplayAssertion)
             }
         }
@@ -1083,8 +1047,7 @@ enum StayLidCore {
                 s.clearTimer(); s.clearOneShot()
                 if let wid = s.currentScheduleWindowID { s.suppressedScheduleWindowID = wid }
                 s.scheduleHeldWindowID = nil
-                if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
-                else { s.acScopedCliLeaseCount = 0 }
+                s.dropAllCliLeases(sink: &sink)
                 s.unownedEnableReason = .user
                 sink.emit(.persistState)
             } else if case .disabling(let reason, let th) = s.op, reason != .user {
@@ -1162,52 +1125,15 @@ enum StayLidCore {
             let acScopedAllowed = s.confirmedAC && !s.isPaused && s.thermal != .critical && !(s.batteryThreshold > 0 && s.battery == nil)
             if reqAcScoped > 0 && !acScopedAllowed {
                 let keptCount = nextCount - reqAcScoped
-                s.cliLeaseCount = keptCount
-                s.acScopedCliLeaseCount = 0
+                s.cliLeaseCount = keptCount; s.acScopedCliLeaseCount = 0
                 sink.emit(.dropAcScopedWakeLeases)
-                if keptCount > 0 {
-                    s.clearLinger(); s.clearOwnerlessDisableRecovery()
-                    if !s.isOn && !s.isBusy {
-                        s.runTimerTick(now: now, sink: &sink)
-                        if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) { s.holdPause(blocker, notify: s.pauseReason != blocker && (s.userHeld || s.scheduleHeldWindowID != nil), sink: &sink) }
-                        else if s.ruleAvailable { s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink) }
-                        else {
-                            s.cliLeaseCount = 0; sink.emit(.dropCliLeases)
-                            if !s.wantsAwake && !s.shouldRestoreOnLaunch {
-                                s.resetIntent(.missingRule, sink: &sink)
-                            } else {
-                                sink.emit(.notify(.missingRule))
-                            }
-                        }
-                    }
-                } else if prevCount > 0 {
-                    s.clearLinger()
-                    s.releaseLastOwner(reason: .wakeHold, sink: &sink)
-                }
+                if keptCount > 0 { s.admitCliLeasesIfNeeded(hasAcScoped: false, now: now, sink: &sink) }
+                else if prevCount > 0 { s.clearLinger(); s.releaseLastOwner(reason: .wakeHold, sink: &sink) }
                 return
             }
-            s.cliLeaseCount = nextCount
-            s.acScopedCliLeaseCount = reqAcScoped
+            s.cliLeaseCount = nextCount; s.acScopedCliLeaseCount = reqAcScoped
             if nextCount > 0 {
-                s.clearLinger(); s.clearOwnerlessDisableRecovery()
-                if !s.isOn && !s.isBusy {
-                    s.runTimerTick(now: now, sink: &sink)
-                    if let blocker = s.blockingSafetyReason(fromPause: nil, immediateBattery: false) {
-                        s.holdPause(blocker, notify: s.pauseReason != blocker && (s.userHeld || s.scheduleHeldWindowID != nil), sink: &sink)
-                    } else if s.ruleAvailable {
-                        if reqAcScoped > 0 { s.powerWatcherActive = true }
-                        s.startEnable(consent: false, fromPause: nil, silentResume: true, attempt: 0, immediate: false, now: now, sink: &sink)
-                    } else {
-                        s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases)
-                        if !s.wantsAwake && !s.shouldRestoreOnLaunch {
-                            s.resetIntent(.missingRule, sink: &sink)
-                        } else {
-                            sink.emit(.notify(.missingRule))
-                        }
-                    }
-                } else if reqAcScoped > 0 {
-                    s.powerWatcherActive = true
-                }
+                s.admitCliLeasesIfNeeded(hasAcScoped: reqAcScoped > 0, now: now, sink: &sink)
             } else if prevCount > 0 {
                 let wasOnlyAcScoped = prevAcScoped > 0 && prevAcScoped == prevCount
                 let clampedLinger = lingerSeconds.isFinite ? min(StayLidState.maxCliLingerSeconds, lingerSeconds) : 0
@@ -1275,7 +1201,7 @@ enum StayLidCore {
             }
         case .wakeHoldStarted(let rule, let watchdogArmed):
             s.ruleAvailable = rule
-            guard !s.terminating, !s.uninstalled, !s.isPaused, !s.isBusy, !s.wakeHoldActive,
+            guard !s.terminating, !s.uninstalled, !s.isPaused, !s.isBusy, s.pendingRestore == nil, !s.wakeHoldActive,
                   s.confirmedAC, watchdogArmed, s.ruleAvailable,
                   s.thermal == .nominal || s.thermal == .fair,
                   s.batteryThreshold == 0 || s.battery != nil,
@@ -1452,13 +1378,8 @@ enum StayLidCore {
                 s.pauseReason = nil
                 s.userHeld = false; s.shouldRestoreOnLaunch = false
                 s.clearTimer(); s.clearOneShot()
-                if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
-                else { s.acScopedCliLeaseCount = 0 }
-                s.isOn = true
-                s.lidWatcherActive = true
-                s.powerWatcherActive = true
-                s.batteryArmed = true
-                s.thermalArmed = true
+                s.dropAllCliLeases(sink: &sink)
+                s.isOn = true; s.lidWatcherActive = true; s.powerWatcherActive = true; s.batteryArmed = true; s.thermalArmed = true
                 s.ownerlessDisableFailedReason = wakeScoped ? .wakeHold : (unownedReason ?? .user)
                 s.disableRetryAttempt = 1
                 s.disableRetryAt = now + StayLidState.ownerlessDisableBackoff[0]
@@ -1486,8 +1407,7 @@ enum StayLidCore {
                         if !s.wantsAwake && !s.shouldRestoreOnLaunch { s.resetIntent(sink: &sink) }
                     } else {
                         s.userHeld = false; s.scheduleHeldWindowID = nil; if !s.shouldRestoreOnLaunch { s.clearTimer() }; s.clearOneShot()
-                        if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
-                        else { s.acScopedCliLeaseCount = 0 }
+                        s.dropAllCliLeases(sink: &sink)
                     }
                 }
                 sink.emit(.alert(.enableFailed))
@@ -1630,8 +1550,7 @@ enum StayLidCore {
             s.unownedEnableReason = nil; s.pendingAutoOffOnEnable = false; s.pendingManualDimOnEnable = false
             s.wakeHoldActive = false; s.confirmedAC = false
             s.clearLinger(); s.clearOwnerlessDisableRecovery()
-            if s.cliLeaseCount > 0 { s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0; sink.emit(.dropCliLeases) }
-            else { s.acScopedCliLeaseCount = 0 }
+            s.dropAllCliLeases(sink: &sink)
             s.schedule.enabled = false; s.keepDisplayAwakeWhileOpen = false; s.resetIntent(sink: &sink); s.stopProtection(restoreWhileClosed: true, keepPowerWatcher: false, sink: &sink); s.lidWatcherActive = false
         }
     }

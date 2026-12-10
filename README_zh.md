@@ -275,11 +275,11 @@ staylid version
 休眠、定时、电量/仅插电、过热保护、主动息屏、拔电提醒、合盖锁屏、一次性开盖关、每日日程、CLI 租约所有权、会话摘要、URL 解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`）中，并在每次构建前自动校验：
 
 - **134** 项确定性回归检查（`S1`–`S134`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4 实验性仅插电定时唤醒保活/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
-- **25,000** 组固定种子随机轨迹（**948,235** 次状态转移）+ **133,631** 次纯函数与历史缺陷属性测试（`B1`–`B53`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **67** 条步进不变量（`I1`–`I67`）
-- 四层多核 BFS 模型检验（3A–3D）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i67)。
-- **50** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复/就绪握手与 `arm() -> Bool` 拒绝、`SystemPowerWakeMonitor` 异步派发与停止失效、按记录绑定的 OS 限时 `DarkWakeBridgeAssertion`、实验性 `staylid wake` 默认失败关闭后端、存储/配额/窄窗口/特权提交事务、4 时机拔电与温控撤销集成及线协议校验、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、统一 `CLILeaseRegistry` 双过期/代际令牌/缓冲下限/崩溃绕过语义、原子 `ownershipGeneration` 关闭/休眠/`off --if-idle` 提交边界、代际绑定 `SharedPIDWatcher`（`kqueue EVFILT_PROC` + `proc_pidinfo` 身份验证）、真实进程 `staylid watch --tree` 与 `--pgid` 连续性/身份校验/复用根 PID 与复用 PGID 防护/256 上限与 `coverage_incomplete` 报告、`STATUS JSON` v1、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
+- **25,000** 组固定种子随机轨迹（**949,719** 次状态转移）+ **153,676** 次纯函数与历史缺陷属性测试（`B1`–`B63`，含 5,000 组多时区夏令时日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **79** 条步进不变量（`I1`–`I79`）
+- 四层多核 BFS 模型检验（3A–3D，共 **2,647,204 个抽象状态 / 164,500,672 次状态转移**）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i79)。
+- **53** 项离线壳层与安全集成校验（含原有 50 项安全/协议/监控/唤醒校验，以及新增随机线协议/JSON/ISO-8601、监控器与 300 步定时唤醒日志双射及 9 条活跃上限属性验证器 Check 51–53）
 
-以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。67 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
+以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。79 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)** 与 **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)**。
 
 ### 已知限制与安全提示
 
@@ -327,11 +327,12 @@ StayLid/
 │   └── bench.sh                       # 只读真机 CPU、内存与空闲唤醒采集脚本
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 129 项回归、25k 随机序列、B1–B53 属性与 3A–3D 多核 BFS 检验
-│       └── shell_checks.swift         # 50 项壳层、唤醒/桥接/电源、CLI 套接字/租约/kqueue/JSON、CLI 识别/模糊测试、HeroModel、通知与 IOKit 校验
+│       ├── main.swift                 # 134 项回归、25k 随机序列、B1–B63 属性、I1–I79 与 3A–3D 多核 BFS 检验
+│       └── shell_checks.swift         # 53 项壳层、唤醒/桥接/电源、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、实验性定时唤醒、JSON 状态、Hook 与 URL 自动化指南
-│   ├── VERIFICATION.md                # 67 条不变量、3A–3D 边界、真机毕业矩阵与历史缺陷记录
+│   ├── QUALITY_CHALLENGE.md           # 热路径性能基准、结构化精简、历史缺陷属性化与隐式不变量验证报告
+│   ├── VERIFICATION.md                # 79 条不变量、3A–3D 边界、真机毕业矩阵与历史缺陷记录
 │   ├── wordmark-{light,dark}.svg      # StayLid 官方浅/深色矢量字标
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg
