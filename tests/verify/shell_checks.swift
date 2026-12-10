@@ -5192,9 +5192,12 @@ enum ShellChecks {
                 // Valid WAKE_ADD + deferred-blocking admin check: block admin backend on wakeAdminQueue while expiry & AC loss execute on main!
                 let adminEntered = DispatchSemaphore(value: 0)
                 let adminRelease = DispatchSemaphore(value: 0)
+                let adminReleasedOnTime = DispatchSemaphore(value: 0)
                 backend.onBeforeSchedule = {
                     adminEntered.signal()
-                    adminRelease.wait()
+                    if adminRelease.wait(timeout: .now() + .seconds(5)) == .success {
+                        adminReleasedOnTime.signal()
+                    }
                 }
                 let bgLock = NSLock()
                 var deferredAddReply: String? = nil
@@ -5238,6 +5241,7 @@ enum ShellChecks {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
                 }
                 adminQueue.sync { backend.onBeforeSchedule = nil }
+                let adminBarrierOK = adminReleasedOnTime.wait(timeout: .now()) == .success
                 bgLock.lock(); let addReply = deferredAddReply; bgLock.unlock()
 
                 var wakeID: String? = nil
@@ -5374,7 +5378,7 @@ enum ShellChecks {
                 maxSrv.stop()
                 maxCoord.stop()
 
-                e2eOK = wireStrictOK && mainResponsiveWhileBlocked && addOK && listOK && plainStatusOK
+                e2eOK = wireStrictOK && mainResponsiveWhileBlocked && adminBarrierOK && addOK && listOK && plainStatusOK
                     && idleBusyOK && cancelOK && peerUIDRefusalOK && clientClassOK && maxFrameOK
             }
             srv.stop()
