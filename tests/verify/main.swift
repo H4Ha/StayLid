@@ -1,16 +1,17 @@
 // ============================================================
-//  StayLid v1.3.1 Model-Check & Property-Based Test Engine
+//  StayLid v1.4.0 Model-Check & Property-Based Test Engine
 //  (Compiled directly with Sources/StayLidCore.swift)
 //
-//  1. Deterministic regression scenarios S1–S117 (virtual clock)
-//  2. Property-based tests covering all 50 historical & newly found bugs (B1–B50)
-//     and 63 invariants (I1–I63) across 25,000 randomized traces + helper checks
+//  1. Deterministic regression scenarios S1–S129 (virtual clock)
+//  2. Property-based tests covering all 53 historical & newly found bugs (B1–B53)
+//     and 67 invariants (I1–I67) across 25,000 randomized traces + helper checks
 //  3. Multi-core bit-packed BFS model check over a canonicalized abstraction of
 //     the reducer state:
 //     - 3A: v1.0.2-domain speed benchmark vs v1.0.2 (5.80s baseline)
 //     - 3B: v1.1 domain (Thermal Guard + AC-Only + persisted-launch seeds) +
 //           bounded SafeOff reachability check
 //     - 3C: v1.3.0 composition domain (Schedule + CLI + Linger + Recovery + One-Shot + Manual Dim + Wake)
+//     - 3D: v1.4.0 wake-hold domain (AC-Scoped Wake Hold + Inherited AC-Scoped Leases + Safety + CLI + Schedule)
 // ============================================================
 
 import Dispatch
@@ -62,6 +63,7 @@ struct Harness {
         case .reassertBacklightSoon: log.append("reassert")
         case .lockScreen: log.append("lockScreen")
         case .dropCliLeases: log.append("dropCliLeases")
+        case .dropAcScopedWakeLeases: log.append("dropAcScopedWakeLeases")
         case .notify(let n): log.append("notify:\(n)")
         case .alert(let a): log.append("alert:\(a)")
         case .schedulePowerOffGrace(let tok): log.append("powerOffGrace:\(tok)")
@@ -1548,6 +1550,190 @@ func runRegressionScenarios() {
                   thmRec1 && thmEarlyNoop && thmMixedBeforeRetryOK && thmExhausted && thmAfterExhNoop
                   && batRec1 && batEarlyNoop && batMixedBeforeRetryOK && batExhausted && batAfterExhNoop)
         }
+
+        // MARK: - v1.4.0 Experimental AC-Scoped Wake-Hold Regressions (S122–S129)
+
+        // S122: wakeHoldStarted fail-closed admission gates (AC, watchdog, rule, thermal, unreadable battery, paused)
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 100)
+            let onBat = BatteryReading(onBattery: true, percent: 90)
+            // 1. Rejects when confirmedAC == false (even if battery.onBattery == false, simulating providing == nil!)
+            var s1 = StayLidState(); s1.battery = acBat; s1.confirmedAC = false; s1.lidClosed = true
+            let fx1 = StayLidCore.reduce(&s1, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let rejectNoAC = !s1.wakeHoldActive && !s1.isBusy && !fx1.contains(.setSleepDisabled(true))
+            // 2. Rejects when watchdogArmed == false
+            var s2 = StayLidState(); s2.battery = acBat; s2.confirmedAC = true; s2.lidClosed = true
+            let fx2 = StayLidCore.reduce(&s2, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: false), now: 100)
+            let rejectNoWd = !s2.wakeHoldActive && !s2.isBusy && !fx2.contains(.setSleepDisabled(true))
+            // 3. Rejects when ruleAvailable == false
+            var s3 = StayLidState(); s3.battery = acBat; s3.confirmedAC = true
+            let fx3 = StayLidCore.reduce(&s3, event: .wakeHoldStarted(ruleAvailable: false, watchdogArmed: true), now: 100)
+            let rejectNoRule = !s3.wakeHoldActive && !s3.isBusy && !fx3.contains(.setSleepDisabled(true))
+            // 4. Rejects when thermal is .serious or .critical
+            var s4 = StayLidState(); s4.battery = acBat; s4.confirmedAC = true; s4.thermal = .serious
+            let fx4 = StayLidCore.reduce(&s4, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let rejectSerious = !s4.wakeHoldActive && !s4.isBusy && !fx4.contains(.setSleepDisabled(true))
+            // 5. Rejects when batteryThreshold > 0 and battery == nil
+            var s5 = StayLidState(); s5.battery = nil; s5.confirmedAC = true; s5.batteryThreshold = 20
+            let fx5 = StayLidCore.reduce(&s5, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let rejectNilBat = !s5.wakeHoldActive && !s5.isBusy && !fx5.contains(.setSleepDisabled(true))
+            // 6. Rejects when safety-paused
+            var s6 = StayLidState(); s6.battery = onBat; s6.confirmedAC = true; s6.pauseReason = .battery; s6.userHeld = true
+            let fx6 = StayLidCore.reduce(&s6, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let rejectPaused = !s6.wakeHoldActive && !s6.isBusy && !fx6.contains(.setSleepDisabled(true))
+            // 7. Admits cleanly when all gates pass (confirmedAC, watchdogArmed, ruleAvailable, thermal <= fair, readable battery)
+            var s7 = StayLidState(); s7.battery = acBat; s7.confirmedAC = true; s7.thermal = .fair; s7.lidClosed = true
+            let fx7 = StayLidCore.reduce(&s7, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let en7 = StayLidCore.reduce(&s7, event: .enableCompleted(ok: true), now: 101)
+            let admitOK = fx7.contains(.setSleepDisabled(true)) && s7.isOn && s7.wakeHoldActive && s7.wantsAwake && !s7.userHeld && !s7.shouldRestoreOnLaunch && !en7.contains(.setSleepDisabled(false))
+            check("S122 wakeHoldStarted enforces all fail-closed admission gates and admits cleanly on confirmed AC",
+                  rejectNoAC && rejectNoWd && rejectNoRule && rejectSerious && rejectNilBat && rejectPaused && admitOK)
+        }
+
+        // S123: Unplug or unknown power source (providing == nil) during active wake hold revokes immediately and sleeps
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 95)
+            let hiBat = BatteryReading(onBattery: true, percent: 95)
+            // Case A: unplug at 95% battery (well above 20% threshold)
+            var sa = StayLidState(); sa.battery = acBat; sa.confirmedAC = true; sa.lidClosed = true; sa.unplugReminderEnabled = true
+            _ = StayLidCore.reduce(&sa, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&sa, event: .enableCompleted(ok: true), now: 101)
+            let unFx = StayLidCore.reduce(&sa, event: .batteryChanged(hiBat, ruleAvailable: true, confirmedAC: false), now: 120)
+            let unDone = StayLidCore.reduce(&sa, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 121)
+            let unplugOK = !sa.wakeHoldActive && !sa.confirmedAC && unFx.contains(.setSleepDisabled(false))
+                && !unFx.contains(.notify(.unplugReminder(percent: 95)))
+                && !sa.isOn && !sa.isPaused && unDone.contains(.sleepNow) && sa.lastSession?.reason == .wakeHoldEnded
+            // Case B: providing == nil (battery.onBattery == false, confirmedAC == false)
+            var sb = StayLidState(); sb.battery = acBat; sb.confirmedAC = true; sb.lidClosed = true
+            _ = StayLidCore.reduce(&sb, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&sb, event: .enableCompleted(ok: true), now: 101)
+            let unkFx = StayLidCore.reduce(&sb, event: .batteryChanged(acBat, ruleAvailable: true, confirmedAC: false), now: 120)
+            let unkDone = StayLidCore.reduce(&sb, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 121)
+            let unknownOK = !sb.wakeHoldActive && !sb.confirmedAC && unkFx.contains(.setSleepDisabled(false))
+                && !sb.isOn && !sb.isPaused && unkDone.contains(.sleepNow)
+            check("S123 unplug or unknown power source (providing == nil) during active wake hold revokes immediately and re-sleeps",
+                  unplugOK && unknownOK)
+        }
+
+        // S124: AC loss during in-flight wakeHold enable immediately disables upon enableCompleted and sleeps
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 100)
+            var s = StayLidState(); s.battery = acBat; s.confirmedAC = true; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            let lossFx = StayLidCore.reduce(&s, event: .powerConfirmationChanged(confirmedAC: false), now: 100.5)
+            let enFx = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 101)
+            let disIsWakeHold: Bool = { if case .disabling(.wakeHold, _) = s.op { return true }; return false }()
+            let disFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 102)
+            check("S124 AC loss during in-flight wakeHold enable disables immediately on completion and sleeps",
+                  !s.wakeHoldActive && lossFx.isEmpty && enFx.contains(.setSleepDisabled(false)) && !enFx.contains(.dimBacklight)
+                  && disIsWakeHold && !s.isOn && !s.isPaused && disFx.contains(.sleepNow))
+        }
+
+        // S125: Thermal critical trip during wakeHold or inherited AC-scoped leases revokes immediately and never enters safety pause
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 100)
+            var s = StayLidState(); s.battery = acBat; s.confirmedAC = true; s.lidClosed = true; s.thermalGuardEnabled = true
+            _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: 110)
+            let thermFx = StayLidCore.reduce(&s, event: .thermalChanged(.critical, ruleAvailable: true), now: 120)
+            let disFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 121)
+            check("S125 thermal critical trip during wakeHold + inherited AC-scoped lease revokes directly to thermalOff + sleepNow without pausing",
+                  !s.wakeHoldActive && s.cliLeaseCount == 0 && s.acScopedCliLeaseCount == 0
+                  && thermFx.contains(.dropAcScopedWakeLeases) && thermFx.contains(.setSleepDisabled(false))
+                  && !s.isOn && !s.isPaused && disFx.contains(.sleepNow) && s.lastSession?.reason == .thermalOff)
+        }
+
+        // S126: Inherited AC-scoped CLI lease handoff stays awake after wakeHoldEnded on AC, then revokes immediately on unplug (and cancels AC-scoped linger)
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 90)
+            let hiBat = BatteryReading(onBattery: true, percent: 90)
+            var s = StayLidState(); s.battery = acBat; s.confirmedAC = true; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: 120)
+            let endFx = StayLidCore.reduce(&s, event: .wakeHoldEnded, now: 400)
+            let handoffKeptAwake = !s.wakeHoldActive && s.isOn && !s.isBusy && s.cliLeaseCount == 1 && s.acScopedCliLeaseCount == 1 && endFx.isEmpty
+            // Unplug during inherited lease handoff -> immediate drop & disable & sleepNow!
+            let unplugFx = StayLidCore.reduce(&s, event: .batteryChanged(hiBat, ruleAvailable: true, confirmedAC: false), now: 450)
+            let disFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 451)
+            let handoffRevokedOK = unplugFx.contains(.dropAcScopedWakeLeases) && unplugFx.contains(.setSleepDisabled(false))
+                && s.cliLeaseCount == 0 && s.acScopedCliLeaseCount == 0 && !s.isOn && disFx.contains(.sleepNow)
+
+            // Also verify AC-scoped linger cancels immediately on AC loss
+            var sl = StayLidState(); sl.battery = acBat; sl.confirmedAC = true; sl.lidClosed = true
+            _ = StayLidCore.reduce(&sl, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&sl, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&sl, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: 110)
+            _ = StayLidCore.reduce(&sl, event: .wakeHoldEnded, now: 200)
+            _ = StayLidCore.reduce(&sl, event: .cliLeaseChanged(count: 0, ruleAvailable: true, cleanFinalRelease: true, lingerSeconds: 60), now: 220)
+            let acLingerCreated = sl.isCliLingering && sl.cliLingerAcScoped && sl.isOn
+            let lossLingerFx = StayLidCore.reduce(&sl, event: .powerConfirmationChanged(confirmedAC: false), now: 230)
+            let lossLingerDone = StayLidCore.reduce(&sl, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 231)
+            let acLingerRevokedOK = acLingerCreated && !sl.isCliLingering && !sl.cliLingerAcScoped
+                && lossLingerFx.contains(.setSleepDisabled(false)) && !sl.isOn && lossLingerDone.contains(.sleepNow)
+
+            check("S126 inherited AC-scoped lease handoff and AC-scoped linger revoke immediately on AC loss",
+                  handoffKeptAwake && handoffRevokedOK && acLingerRevokedOK)
+        }
+
+        // S127: Manual Off preempts wakeHold with .user semantics & zero sleepNow; cancelCliLinger refuses while wakeHoldActive
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 100)
+            var s = StayLidState(); s.battery = acBat; s.confirmedAC = true; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 101)
+            let idleCancelFx = StayLidCore.reduce(&s, event: .cancelCliLinger, now: 105)
+            let idleRefused = idleCancelFx.isEmpty && s.isOn && s.wakeHoldActive
+            let offFx = StayLidCore.reduce(&s, event: .requestDisable, now: 110)
+            let doneFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 111)
+            check("S127 manual Off preempts wakeHold cleanly without sleepNow and cancelCliLinger refuses while wakeHoldActive",
+                  idleRefused && offFx.contains(.setSleepDisabled(false)) && !s.isOn && !s.wakeHoldActive && !doneFx.contains(.sleepNow))
+        }
+
+        // S128: Overlap with user hold / non-AC-scoped CLI lease preserves non-wake owners when wakeHold ends or AC is lost
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 90)
+            let hiBat = BatteryReading(onBattery: true, percent: 90)
+            var s = StayLidState(); s.battery = acBat; s.confirmedAC = true; s.lidClosed = true
+            _ = StayLidCore.reduce(&s, event: .requestEnable(safetyConsent: false, timerDuration: nil), now: 100)
+            _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 110)
+            // 2 leases: 1 regular + 1 AC-scoped inherited
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 2, ruleAvailable: true, acScopedCount: 1), now: 120)
+            let lossFx = StayLidCore.reduce(&s, event: .batteryChanged(hiBat, ruleAvailable: true, confirmedAC: false), now: 130)
+            check("S128 AC loss clears only wakeHold and AC-scoped leases while preserving userHold and regular CLI lease",
+                  !s.wakeHoldActive && s.acScopedCliLeaseCount == 0 && s.cliLeaseCount == 1
+                  && s.userHeld && s.isOn && !s.isBusy
+                  && lossFx.contains(.dropAcScopedWakeLeases) && !lossFx.contains(.setSleepDisabled(false)))
+        }
+
+        // S129: Exit, powerOffRequested, uninstallCommit, and external disable clear wakeHoldActive and never resurrect it
+        do {
+            let acBat = BatteryReading(onBattery: false, percent: 100)
+            var s1 = StayLidState(); s1.battery = acBat; s1.confirmedAC = true
+            _ = StayLidCore.reduce(&s1, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s1, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s1, event: .powerOffRequested(beforeCleanupSleepDisabled: true), now: 110)
+            let clearedOnPowerOff = !s1.wakeHoldActive && !s1.shouldRestoreOnLaunch
+            _ = StayLidCore.reduce(&s1, event: .powerOffGraceElapsed(token: s1.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: 135)
+            let noResurrectAfterGrace = !s1.wakeHoldActive && !s1.isOn && !s1.isBusy && !s1.wantsAwake
+
+            var s2 = StayLidState(); s2.battery = acBat; s2.confirmedAC = true
+            _ = StayLidCore.reduce(&s2, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s2, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s2, event: .systemSync(sleepDisabled: false, ruleAvailable: true), now: 120)
+            let clearedOnExternal = !s2.wakeHoldActive && !s2.isOn && !s2.wantsAwake
+
+            var s3 = StayLidState(); s3.battery = acBat; s3.confirmedAC = true
+            _ = StayLidCore.reduce(&s3, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 100)
+            _ = StayLidCore.reduce(&s3, event: .enableCompleted(ok: true), now: 101)
+            _ = StayLidCore.reduce(&s3, event: .uninstallCommit(sleepConfirmedEnabled: true, ruleRemoved: true), now: 120)
+            let clearedOnUninstall = s3.uninstalled && !s3.wakeHoldActive && !s3.confirmedAC && !s3.wantsAwake
+
+            check("S129 powerOffRequested/grace, external disable, and uninstall clear wakeHoldActive without resurrection",
+                  clearedOnPowerOff && noResurrectAfterGrace && clearedOnExternal && clearedOnUninstall)
+        }
     }
 }
 
@@ -1569,6 +1755,7 @@ struct EffectMask: StayLidEffectSink {
     static let unplugNotify: UInt32             = 1 << 10
     static let acquireDisplayAssertion: UInt32  = 1 << 11
     static let releaseDisplayAssertion: UInt32  = 1 << 12
+    static let dropAcScopedWakeLeases: UInt32   = 1 << 13
 
     @inline(__always) mutating func emit(_ e: StayLidEffect) {
         switch e {
@@ -1586,6 +1773,7 @@ struct EffectMask: StayLidEffectSink {
         case .releaseDisplayAssertion: bits |= Self.releaseDisplayAssertion
         case .lockScreen: bits |= Self.lockScreen
         case .dropCliLeases: bits |= Self.dropCliLeases
+        case .dropAcScopedWakeLeases: bits |= Self.dropAcScopedWakeLeases
         case .notify(.unplugReminder): bits |= Self.unplugNotify
         default: break
         }
@@ -1610,7 +1798,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         switch event {
         case .requestEnable, .setTimer: break
         default:
-            if before.timerExpired(at: now) && (after.userHeld || after.deadline != nil || (after.cliLeaseCount == 0 && after.scheduleHeldWindowID == nil)) { return 6 }
+            if before.timerExpired(at: now) && (after.userHeld || after.deadline != nil || (after.cliLeaseCount == 0 && after.scheduleHeldWindowID == nil && !after.wakeHoldActive)) { return 6 }
             if after.thermalGuardEnabled {
                 if after.thermal == .critical { return 24 }
                 if after.thermal == .serious {
@@ -1620,10 +1808,10 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
             }
         }
     }
-    if case .batteryChanged(let reading, _) = event, before.pausedForLowBattery, !before.isOn,
+    if case .batteryChanged(let reading, _, _) = event, before.pausedForLowBattery, !before.isOn,
        before.batteryThreshold > 0, let b = reading, b.onBattery,
        (before.isAcOnly || b.percent < before.batteryResumePercent), fx.has(EffectMask.setSleepOn) { return 7 }
-    if case .batteryChanged(nil, _) = event, before.pausedForLowBattery, !before.isOn, before.batteryThreshold > 0, fx.has(EffectMask.setSleepOn) { return 8 }
+    if case .batteryChanged(nil, _, _) = event, before.pausedForLowBattery, !before.isOn, before.batteryThreshold > 0, fx.has(EffectMask.setSleepOn) { return 8 }
     if !after.isOn && after.idleAssertionHeld { return 9 }
     if case .uninstallCommit(let confirmed, let removed) = event, !before.uninstalled, !(confirmed && removed), after.uninstalled { return 11 }
     if after.backlightDimmed && !after.terminating && !after.uninstalled && !after.lidWatcherActive { return 13 }
@@ -1649,7 +1837,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     if case .backlightDimResult(true) = event, before.terminating, !before.uninstalled,
        !(fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse)) { return 22 }
     if !after.uninstalled {
-        let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened || r == .schedule }; return false }()
+        let isTransientDisabling: Bool = { if case .disabling(let r, _)? = after.op { return r == .cli || r == .lidOpened || r == .schedule || r == .wakeHold }; return false }()
         let mayRestore = after.userHeld && !after.autoOffOnLidOpen && !isTransientDisabling
         if after.isOn && !after.terminating && !(after.powerWatcherActive && after.lidWatcherActive && (!after.shouldRestoreOnLaunch || mayRestore)) { return 25 }
         if after.isOn && after.thermalGuardEnabled && after.thermal != .critical && !after.thermalArmed { return 26 }
@@ -1664,8 +1852,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         // I32: unplugReminder only on AC->battery edge (batteryChanged or wake) while active, unpaused, non-AC-Only
         if fx.has(EffectMask.unplugNotify) {
             var ok = false
-            if case .batteryChanged(let b?, _) = event, b.onBattery { ok = true }
-            if case .wake(_, let b?, _, _, _, _) = event, b.onBattery { ok = true }
+            if case .batteryChanged(let b?, _, _) = event, b.onBattery { ok = true }
+            if case .wake(_, let b?, _, _, _, _, _) = event, b.onBattery { ok = true }
             if ok && before.unplugReminderEnabled && before.isOn && !before.isAcOnly && before.battery?.onBattery == false && !after.isBusy && after.isOn {} else { return 32 }
         }
         // I33: no dangling CLI leases when completely off, idle, not retrying restore, and unpaused
@@ -1691,7 +1879,7 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         // I42: valid schedule keeps powerWatcherActive while running
         if after.schedule.isValid && !after.terminating && !after.powerWatcherActive { return 42 }
         // I43: waking from schedule-only pause after window ended or AC-blocked never re-enables sleep disable
-        if case .wake(let wakeOn, let wakeBat, _, _, _, let widOpt) = event,
+        if case .wake(let wakeOn, let wakeBat, _, _, _, let widOpt, _) = event,
            before.isPaused, !before.isBusy, !before.terminating,
            !before.userHeld, before.cliLeaseCount == 0, !before.shouldRestoreOnLaunch, before.schedule.isValid {
             let effWid = widOpt ?? before.currentScheduleWindowID
@@ -1701,8 +1889,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         // I44: no dangling awake owner while completely off, unpaused, idle, not restoring, and not terminating
         if !after.isOn && !after.isPaused && !after.isBusy && after.pendingRestore == nil && !after.terminating && after.wantsAwake { return 44 }
     } else {
-        // I30: uninstalled clears all v1.2+ and v1.3+ state
-        if after.cliLeaseCount > 0 || after.cliLingerDeadline != nil || after.lidClosedSeenDuringLinger || after.ownerlessDisableFailedReason != nil || after.disableRetryAt != nil || after.disableRetryAttempt != 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.keepDisplayAwakeWhileOpen || after.displayAssertionHeld || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
+        // I30: uninstalled clears all v1.2+, v1.3+, and v1.4+ state
+        if after.cliLeaseCount > 0 || after.acScopedCliLeaseCount > 0 || after.wakeHoldActive || after.cliLingerDeadline != nil || after.lidClosedSeenDuringLinger || after.cliLingerAcScoped || after.ownerlessDisableFailedReason != nil || after.disableRetryAt != nil || after.disableRetryAttempt != 0 || after.manualDimActive || after.autoOffOnLidOpen || after.schedule.enabled || after.keepDisplayAwakeWhileOpen || after.displayAssertionHeld || after.lastSession != nil || after.unownedEnableReason != nil || after.pendingAutoOffOnEnable || after.pendingManualDimOnEnable || after.pendingTimerDurationOnEnable != nil || after.pendingTimerDeadlineOnEnable != nil { return 30 }
     }
     // I45: lidClosedSeenWhileArmed only exists while one-shot is armed or pending enable
     if after.lidClosedSeenWhileArmed && !after.autoOffOnLidOpen && !after.pendingAutoOffOnEnable { return 45 }
@@ -1724,8 +1912,8 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
         || (fx.has(EffectMask.acquireAssertion) && fx.has(EffectMask.releaseAssertion))
         || (fx.has(EffectMask.acquireDisplayAssertion) && fx.has(EffectMask.releaseDisplayAssertion))
         || (fx.has(EffectMask.dimBacklight) && (fx.has(EffectMask.restoreWakeTrue) || fx.has(EffectMask.restoreWakeFalse))) { return 52 }
-    // I53: terminating state never retains active, busy, watcher, assertion, linger, recovery, or pending timer/restore state
-    if after.terminating && (after.isOn || after.isBusy || after.idleAssertionHeld || after.displayAssertionHeld || after.powerWatcherActive || after.lidWatcherActive || after.pendingDimAt != nil || after.pendingRestore != nil || after.timerRetryAt != nil || after.cliLingerDeadline != nil || after.lidClosedSeenDuringLinger || after.ownerlessDisableFailedReason != nil || after.disableRetryAt != nil || after.disableRetryAttempt != 0) { return 53 }
+    // I53: terminating state never retains active, busy, watcher, assertion, linger, recovery, wakeHold, or pending timer/restore state
+    if after.terminating && (after.isOn || after.isBusy || after.idleAssertionHeld || after.displayAssertionHeld || after.powerWatcherActive || after.lidWatcherActive || after.pendingDimAt != nil || after.pendingRestore != nil || after.timerRetryAt != nil || after.cliLingerDeadline != nil || after.lidClosedSeenDuringLinger || after.cliLingerAcScoped || after.wakeHoldActive || after.acScopedCliLeaseCount > 0 || after.ownerlessDisableFailedReason != nil || after.disableRetryAt != nil || after.disableRetryAttempt != 0) { return 53 }
     // I54: timerTotalDuration is never negative and is 0 whenever deadline is nil
     if after.timerTotalDuration < 0 || (after.deadline == nil && after.timerTotalDuration != 0) { return 54 }
     // I55: scheduleHeldWindowID is never held while terminating
@@ -1740,14 +1928,15 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
             || fx.has(EffectMask.dimBacklight) || fx.has(EffectMask.sleepNow) || fx.has(EffectMask.lockScreen) { return 58 }
     }
     // I59: cliLingerDeadline only exists in steady On with no other owner, no safety pause, no ownerless recovery, and not terminating/uninstalled
-    if after.cliLingerDeadline != nil && (!after.isOn || after.isBusy || after.cliLeaseCount > 0 || after.userHeld || after.scheduleHeldWindowID != nil || after.terminating || after.uninstalled || after.isPaused || after.isRecoveringOwnerlessDisable) { return 59 }
+    if after.cliLingerDeadline != nil && (!after.isOn || after.isBusy || after.cliLeaseCount > 0 || after.userHeld || after.scheduleHeldWindowID != nil || after.wakeHoldActive || after.terminating || after.uninstalled || after.isPaused || after.isRecoveringOwnerlessDisable) { return 59 }
     if after.lidClosedSeenDuringLinger && after.cliLingerDeadline == nil { return 59 }
+    if after.cliLingerAcScoped && (after.cliLingerDeadline == nil || !after.confirmedAC) { return 59 }
     // I60: no non-manual path emits setSleepDisabled(true) solely for an expired cliLingerDeadline <= now
     if fx.has(EffectMask.setSleepOn) {
         switch event {
         case .requestEnable, .setTimer: break
         default:
-            if before.cliLingerDeadline != nil && before.cliLingerDeadline! <= now && !after.userHeld && after.cliLeaseCount == 0 && after.scheduleHeldWindowID == nil { return 60 }
+            if before.cliLingerDeadline != nil && before.cliLingerDeadline! <= now && !after.userHeld && after.cliLeaseCount == 0 && after.scheduleHeldWindowID == nil && !after.wakeHoldActive { return 60 }
         }
     }
     // I61: safety trip on a linger-only state invalidates cliLingerDeadline on acceptance and never leaves isPaused without a real owner
@@ -1768,6 +1957,24 @@ func checkStepInvariantsCode(before: StayLidState, event: StayLidEvent, after: S
     } else if after.disableRetryAt != nil || after.disableRetryAttempt != 0 {
         return 63
     }
+    // I64: wakeHoldActive requires positive confirmedAC, not terminating/uninstalled/paused, and either isOn or isEnabling
+    if after.wakeHoldActive {
+        if !after.confirmedAC || after.terminating || after.uninstalled || after.isPaused || (!after.isOn && !after.isEnabling) { return 64 }
+    }
+    // I65: acScopedCliLeaseCount stays in 0...cliLeaseCount and requires confirmedAC, not terminating/uninstalled/paused
+    if after.acScopedCliLeaseCount < 0 || after.acScopedCliLeaseCount > after.cliLeaseCount { return 65 }
+    if after.acScopedCliLeaseCount > 0 && (!after.confirmedAC || after.terminating || after.uninstalled || after.isPaused) { return 65 }
+    // I66: wakeHoldStarted never enables SleepDisabled or activates wakeHoldActive when any fail-closed pre-enable gate fails
+    if case .wakeHoldStarted(let rule, let wd) = event {
+        let gatesOK = !before.terminating && !before.uninstalled && !before.isPaused
+            && before.confirmedAC && wd && rule
+            && before.thermal.rawValue <= ThermalLevel.fair.rawValue
+            && !(before.batteryThreshold > 0 && before.battery == nil)
+            && !before.needsLowBatteryConsent()
+        if !gatesOK && (fx.has(EffectMask.setSleepOn) || (!before.wakeHoldActive && after.wakeHoldActive)) { return 66 }
+    }
+    // I67: Loss of confirmedAC immediately clears all AC-scoped wake ownership (wakeHoldActive, acScopedCliLeaseCount, cliLingerAcScoped)
+    if !after.confirmedAC && (after.wakeHoldActive || after.acScopedCliLeaseCount > 0 || after.cliLingerAcScoped) { return 67 }
     return 0
 }
 
@@ -1809,7 +2016,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
         let initBat: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
         let launchEv = StayLidEvent.launch(
             sleepDisabled: rng.bool(), backlightDimmed: rng.bool(), lidClosed: [nil, false, true][rng.int(3)],
-            clamshellCausesSleep: rng.bool(), battery: initBat, thermal: thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0
+            clamshellCausesSleep: rng.bool(), battery: initBat, thermal: thermals[rng.int(thermals.count)], ruleAvailable: rng.int(5) != 0,
+            confirmedAC: initBat?.onBattery == false && rng.bool()
         )
         let beforeLaunch = s
         var lfx = EffectMask()
@@ -1826,7 +2034,7 @@ func runPropertyTests(traceCount: Int = 25_000) {
             var before = s
             now += [0.0, 0.2, 0.5, 1.0, 5.0, 30.0, 120.0][rng.int(7)]
             let ev: StayLidEvent
-            switch rng.int(45) {
+            switch rng.int(49) {
             case 0:
                 let durOpt: TimeInterval? = [nil, -10.0, 0.0, 60.0][rng.int(4)]
                 let dlOpt: TimeInterval? = rng.int(4) == 0 ? now + [-5.0, 60.0][rng.int(2)] : nil
@@ -1851,7 +2059,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 14: ev = .assertionResult(held: rng.bool())
             case 15:
                 let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: batPercents[rng.int(batPercents.count)])
-                ev = .batteryChanged(b, ruleAvailable: rng.int(5) != 0)
+                let confOpt: Bool? = [nil, false, true][rng.int(3)]
+                ev = .batteryChanged(b, ruleAvailable: rng.int(5) != 0, confirmedAC: confOpt)
             case 16: ev = .systemSync(sleepDisabled: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0)
             case 17: ev = .timerTick
             case 18: ev = .restoreRetryFired(ruleAvailable: rng.int(4) != 0)
@@ -1862,7 +2071,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 23:
                 let b: BatteryReading? = rng.int(5) == 0 ? nil : BatteryReading(onBattery: rng.bool(), percent: [15, 22, 25, 80, 100][rng.int(5)])
                 let swid: Int?? = [nil, .some(nil), .some(1), .some(2)][rng.int(4)]
-                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, thermal: thermals[rng.int(thermals.count)], lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0, scheduleWindowID: swid)
+                let confOpt: Bool? = [nil, false, true][rng.int(3)]
+                ev = .wake(sleepDisabled: [nil, false, true][rng.int(3)], battery: b, thermal: thermals[rng.int(thermals.count)], lidClosed: [nil, false, true][rng.int(3)], ruleAvailable: rng.int(5) != 0, scheduleWindowID: swid, confirmedAC: confOpt)
             case 24: ev = .displayWake(lidClosed: [nil, false, true][rng.int(3)])
             case 25: ev = .exitCleanup(interactive: false, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
             case 26: ev = .exitCleanup(interactive: true, beforeCleanupSleepDisabled: [nil, false, true][rng.int(3)])
@@ -1876,7 +2086,8 @@ func runPropertyTests(traceCount: Int = 25_000) {
                 let c = [0, 1, 2][rng.int(3)]
                 let clean = c == 0 && rng.bool()
                 let linger: TimeInterval = clean ? [0, 30, 60, 600][rng.int(4)] : 0
-                ev = .cliLeaseChanged(count: c, ruleAvailable: rng.int(5) != 0, cleanFinalRelease: clean, lingerSeconds: linger)
+                let acC = c > 0 && rng.bool() ? rng.int(c + 1) : 0
+                ev = .cliLeaseChanged(count: c, ruleAvailable: rng.int(5) != 0, cleanFinalRelease: clean, lingerSeconds: linger, acScopedCount: acC)
             case 34:
                 let sched = DailySchedule(enabled: rng.bool(), startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: rng.bool())
                 ev = .setSchedule(sched, windowID: sched.isValid && rng.bool() ? 1 : nil)
@@ -1889,6 +2100,10 @@ func runPropertyTests(traceCount: Int = 25_000) {
             case 41: ev = .disableRetryFired(ruleAvailable: rng.int(5) != 0)
             case 42: ev = .disableSkippedDueToAdmission(activeCliLeaseCount: [nil, 0, 1][rng.int(3)], ruleAvailable: rng.int(5) != 0)
             case 43: ev = .cliLeaseChanged(count: 0, ruleAvailable: rng.int(5) != 0, cleanFinalRelease: true, lingerSeconds: 60)
+            case 44: ev = .wakeHoldStarted(ruleAvailable: rng.int(5) != 0, watchdogArmed: rng.int(4) != 0)
+            case 45: ev = .wakeHoldEnded
+            case 46: ev = .wakeHoldRevoked
+            case 47: ev = .powerConfirmationChanged(confirmedAC: rng.bool())
             default:
                 if s.uninstalled { ev = .timerTick; break } // uninstalled app never relaunches
                 var persisted = StayLidState()
@@ -2678,6 +2893,62 @@ func runPropertyTests(traceCount: Int = 25_000) {
         }
         helperChecks += 1
     }
+    // B51 (I64/I66): wakeHoldStarted always fails closed whenever any pre-enable gate fails (unconfirmed AC, watchdog failure, serious/critical thermal, unreadable battery)
+    for _ in 0..<1_000 {
+        var s = StayLidState()
+        let acBat = BatteryReading(onBattery: false, percent: 100)
+        s.battery = rng.int(4) == 0 ? nil : (rng.bool() ? acBat : BatteryReading(onBattery: true, percent: 90))
+        s.batteryThreshold = [0, 20, 100][rng.int(3)]
+        s.confirmedAC = (s.battery?.onBattery != true) && rng.bool()
+        s.thermal = ThermalLevel.allCases[rng.int(4)]
+        let wd = rng.bool(), rule = rng.bool()
+        let expectOK = s.confirmedAC && wd && rule && s.thermal.rawValue <= ThermalLevel.fair.rawValue && !(s.batteryThreshold > 0 && s.battery == nil)
+        let fx = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: rule, watchdogArmed: wd), now: 5000)
+        if expectOK {
+            guard s.wakeHoldActive && fx.contains(.setSleepDisabled(true)) else {
+                propertyFailure = "B51a VIOLATED: valid wakeHoldStarted was rejected"; return
+            }
+        } else {
+            guard !s.wakeHoldActive && !fx.contains(.setSleepDisabled(true)) else {
+                propertyFailure = "B51b VIOLATED: invalid wakeHoldStarted failed open"; return
+            }
+        }
+        helperChecks += 1
+    }
+    // B52 (I65/I67): Loss of confirmedAC (unplug or providing == nil) immediately revokes wakeHoldActive, inherited AC-scoped CLI leases, and AC-scoped linger
+    for _ in 0..<1_000 {
+        var s = StayLidState(); s.lidClosed = true
+        s.battery = BatteryReading(onBattery: false, percent: 95); s.confirmedAC = true
+        _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 5000)
+        _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 5001)
+        let withInherited = rng.bool()
+        if withInherited {
+            _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: 5002)
+            if rng.bool() { _ = StayLidCore.reduce(&s, event: .wakeHoldEnded, now: 5003) }
+        }
+        let lossEv: StayLidEvent = rng.bool()
+            ? .batteryChanged(BatteryReading(onBattery: false, percent: 95), ruleAvailable: true, confirmedAC: false)
+            : .batteryChanged(BatteryReading(onBattery: true, percent: 95), ruleAvailable: true, confirmedAC: false)
+        let fx = StayLidCore.reduce(&s, event: lossEv, now: 5010)
+        guard !s.wakeHoldActive && s.acScopedCliLeaseCount == 0 && s.cliLeaseCount == 0 && !s.confirmedAC && fx.contains(.setSleepDisabled(false)) else {
+            propertyFailure = "B52 VIOLATED: AC loss failed to immediately revoke wakeHold/inherited leases"; return
+        }
+        helperChecks += 1
+    }
+    // B53 (I64/I65): Thermal critical during wakeHold or inherited AC-scoped leases never enters safety pause
+    for _ in 0..<500 {
+        var s = StayLidState(); s.lidClosed = true; s.thermalGuardEnabled = true
+        s.battery = BatteryReading(onBattery: false, percent: 100); s.confirmedAC = true
+        _ = StayLidCore.reduce(&s, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: 5000)
+        _ = StayLidCore.reduce(&s, event: .enableCompleted(ok: true), now: 5001)
+        if rng.bool() { _ = StayLidCore.reduce(&s, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: 5002) }
+        _ = StayLidCore.reduce(&s, event: .thermalChanged(.critical, ruleAvailable: true), now: 5005)
+        let doneFx = StayLidCore.reduce(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: 5006)
+        guard !s.isOn && !s.isPaused && !s.wakeHoldActive && s.acScopedCliLeaseCount == 0 && doneFx.contains(.sleepNow) else {
+            propertyFailure = "B53 VIOLATED: thermal trip on wakeHold entered pause or failed to sleepNow"; return
+        }
+        helperChecks += 1
+    }
 }
 
 // MARK: - Part 3: Multi-Core Bit-Packed BFS Model Check (Canonical Abstraction)
@@ -2762,7 +3033,7 @@ func packCanonical(_ s: StayLidState, at eventTime: TimeInterval, includeThermal
             opCode = 1 + (consent ? 1 : 0) + (imm ? 2 : 0) + (silent ? 4 : 0) + fpC * 8 + attC * 24
             if thermConsent { k |= 1 << 49 }
         case .disabling(let reason, let th):
-            let rC: UInt64 = { switch reason { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6 } }()
+            let rC: UInt64 = { switch reason { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6; case .wakeHold: return 7 } }()
             let thC: UInt64 = th == 0 ? 0 : (th == StayLidState.acOnlyThreshold ? 2 : 1)
             opCode = 97 + rC * 3 + thC
         }
@@ -2812,7 +3083,7 @@ func packCanonical(_ s: StayLidState, at eventTime: TimeInterval, includeThermal
     k |= (prst & 0x7F) << 42
     @inline(__always) func rCode(_ r: OffReason?) -> UInt64 {
         guard let r = r else { return 0 }
-        switch r { case .user: return 1; case .timer: return 2; case .battery: return 3; case .thermal: return 4; case .lidOpened: return 5; case .schedule: return 6; case .cli: return 7 }
+        switch r { case .user: return 1; case .timer: return 2; case .battery: return 3; case .thermal: return 4; case .lidOpened: return 5; case .schedule: return 6; case .cli, .wakeHold: return 7 }
     }
     k |= rCode(s.ownerlessDisableFailedReason) << 51 // bits 51..53
     k |= tCode(s.disableRetryAt) << 54               // bits 54..55
@@ -3299,8 +3570,8 @@ func packV130(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
             opC = 1 + (c ? 1 : 0) + (sil ? 2 : 0) + fpC * 4 // 1..12
             enAtt = UInt64(min(3, max(0, att)))
         case .disabling(let r, _):
-            let rC: UInt64 = { switch r { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6 } }()
-            opC = 13 + rC // 13..19
+            let rC: UInt64 = { switch r { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6; case .wakeHold: return 7 } }()
+            opC = 13 + rC // 13..20
         }
     }
     k |= (opC & 0x1F) << 9 // bits 9..13
@@ -3347,7 +3618,7 @@ func packV130(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
     if s.lidClosedSeenDuringLinger { k |= 1 << 50 } // bit 50
     let recC: UInt64 = {
         guard let r = s.ownerlessDisableFailedReason else { return 0 }
-        switch r { case .user: return 1; case .timer: return 2; case .battery: return 3; case .thermal: return 4; case .lidOpened: return 5; case .schedule: return 6; case .cli: return 7 }
+        switch r { case .user: return 1; case .timer: return 2; case .battery: return 3; case .thermal: return 4; case .lidOpened: return 5; case .schedule: return 6; case .cli, .wakeHold: return 7 }
     }()
     k |= recC << 51 // 51..53
     let retryC: UInt64 = s.disableRetryAt == nil ? 0 : (s.disableRetryAt! <= t ? 1 : 2)
@@ -3662,6 +3933,375 @@ func runV130FormalVerifier(maxStates: Int = 4_000_000) -> FormalResult {
     return res
 }
 
+// MARK: - Layer 3D: Finite v1.4.0 AC-Scoped Wake-Hold Composition Model Check
+
+struct WakeHoldFormalResult {
+    var visitedStates = 0
+    var transitionsChecked = 0
+    var completed = false
+    var counterexample: String? = nil
+    var unreachableSafeOffStates = 0
+    var wakeHoldStatesReached = 0
+    var acScopedLeaseStatesReached = 0
+    var acLossRevokeStuck = 0
+    var bfsElapsed: Double = 0
+    var livenessElapsed: Double = 0
+}
+
+/// 52-bit canonical abstraction for v1.4.0 wake-hold composition:
+/// encodes wakeHoldActive, confirmedAC, regular+AC-scoped CLI leases, cliLingerAcScoped,
+/// userHeld, schedule (on/acOnly), safety pauses, battery buckets, thermal (.nominal/.serious/.critical),
+/// op (.enabling/.disabling including .wakeHold), unownedEnableReason, ownerlessDisableRecovery, and lidClosed.
+@inline(__always)
+func packV140(_ s: StayLidState, at t: TimeInterval) -> UInt64 {
+    var k: UInt64 = 0
+    if s.isOn { k |= 1 << 0 }
+    if s.terminating { k |= 1 << 1 }
+    if s.shouldRestoreOnLaunch { k |= 1 << 2 }
+    if s.userHeld { k |= 1 << 3 }
+    if s.wakeHoldActive { k |= 1 << 4 }
+    if s.confirmedAC { k |= 1 << 5 }
+    // cli lease composition: 0=none, 1=regular(1,0), 2=acScoped(1,1), 3=mixed(2,1)
+    let cliC: UInt64 = s.cliLeaseCount == 0 ? 0 : (s.acScopedCliLeaseCount == 0 ? 1 : (s.cliLeaseCount == s.acScopedCliLeaseCount ? 2 : 3))
+    k |= cliC << 6 // bits 6..7
+    let prC: UInt64 = s.pauseReason == nil ? 0 : (s.pauseReason == .battery ? 1 : 2)
+    k |= prC << 8 // bits 8..9
+    var opC: UInt64 = 0
+    if let op = s.op {
+        switch op {
+        case .enabling(let c, let fp, let sil, let att, _, _):
+            let fpC: UInt64 = fp == nil ? 0 : (fp == .battery ? 1 : 2)
+            opC = 1 + (c ? 1 : 0) + (sil ? 2 : 0) + fpC * 4 // 1..12
+            k |= UInt64(min(3, max(0, att))) << 45 // bits 45..46
+        case .disabling(let r, _):
+            let rC: UInt64 = { switch r { case .user: return 0; case .timer: return 1; case .battery: return 2; case .thermal: return 3; case .lidOpened: return 4; case .schedule: return 5; case .cli: return 6; case .wakeHold: return 7 } }()
+            opC = 13 + rC // 13..20
+        }
+    }
+    k |= (opC & 0x1F) << 10 // bits 10..14
+    let uorC: UInt64 = {
+        guard let r = s.unownedEnableReason else { return 0 }
+        switch r { case .cli: return 1; case .schedule: return 2; case .lidOpened: return 3; case .user: return 4; case .wakeHold: return 5; default: return 1 }
+    }()
+    k |= (uorC & 0x7) << 15 // bits 15..17
+    if s.lidClosed == true { k |= 1 << 18 }
+    if s.backlightDimmed { k |= 1 << 19 }
+    if s.idleAssertionHeld { k |= 1 << 20 }
+    if s.lidWatcherActive { k |= 1 << 21 }
+    if s.powerWatcherActive { k |= 1 << 22 }
+    let batC: UInt64 = s.battery == nil ? 0 : (!s.battery!.onBattery ? 1 : (s.battery!.percent <= 20 ? 2 : 3))
+    k |= batC << 23 // bits 23..24
+    let thmC: UInt64 = s.thermal == .critical ? 2 : (s.thermal == .serious ? 1 : 0)
+    k |= thmC << 25 // bits 25..26
+    if s.ruleAvailable { k |= 1 << 27 }
+    if !s.isOn || s.batteryArmed { k |= 1 << 28 }
+    if !s.isOn || s.thermalArmed { k |= 1 << 29 }
+    let lingerC: UInt64 = s.cliLingerDeadline == nil ? 0 : (s.cliLingerDeadline! <= t ? 1 : 2)
+    k |= lingerC << 30 // bits 30..31
+    if s.lidClosedSeenDuringLinger { k |= 1 << 32 }
+    if s.cliLingerAcScoped { k |= 1 << 33 }
+    let recC: UInt64 = {
+        guard let r = s.ownerlessDisableFailedReason else { return 0 }
+        switch r { case .user: return 1; case .timer: return 2; case .battery: return 3; case .thermal: return 4; case .lidOpened: return 5; case .schedule: return 6; case .cli: return 7; case .wakeHold: return 8 }
+    }()
+    k |= (recC & 0xF) << 34 // bits 34..37
+    let retryC: UInt64 = s.disableRetryAt == nil ? 0 : (s.disableRetryAt! <= t ? 1 : 2)
+    k |= retryC << 38 // bits 38..39
+    k |= UInt64(min(4, max(0, s.disableRetryAttempt))) << 40 // bits 40..42
+    let prAtt: UInt64 = s.pendingRestore.map { UInt64(min(3, max(1, $0.attempt))) } ?? 0
+    k |= prAtt << 43 // bits 43..44
+    if s.schedule.enabled { k |= 1 << 47 }
+    if s.scheduleHeldWindowID != nil { k |= 1 << 48 }
+    if s.currentScheduleWindowID != nil { k |= 1 << 49 }
+    if s.suppressedScheduleWindowID != nil { k |= 1 << 50 }
+    return k
+}
+
+@inline(__always)
+func unpackV140(_ k: UInt64, origin: TimeInterval) -> StayLidState {
+    var s = StayLidState()
+    s.isOn = (k & (1 << 0)) != 0
+    s.terminating = (k & (1 << 1)) != 0
+    s.powerOffToken = s.terminating ? 1 : 0
+    s.shouldRestoreOnLaunch = (k & (1 << 2)) != 0
+    s.userHeld = (k & (1 << 3)) != 0
+    s.wakeHoldActive = (k & (1 << 4)) != 0
+    s.confirmedAC = (k & (1 << 5)) != 0
+    switch (k >> 6) & 0x3 {
+    case 1: s.cliLeaseCount = 1; s.acScopedCliLeaseCount = 0
+    case 2: s.cliLeaseCount = 1; s.acScopedCliLeaseCount = 1
+    case 3: s.cliLeaseCount = 2; s.acScopedCliLeaseCount = 1
+    default: s.cliLeaseCount = 0; s.acScopedCliLeaseCount = 0
+    }
+    let prC = (k >> 8) & 0x3
+    s.pauseReason = prC == 0 ? nil : (prC == 1 ? .battery : .thermal)
+    let opC = (k >> 10) & 0x1F
+    if opC >= 1 && opC <= 12 {
+        let v = opC - 1
+        let c = (v & 1) != 0, sil = (v & 2) != 0, att = Int((k >> 45) & 0x3)
+        let fpC = v / 4
+        let fp: PauseReason? = fpC == 0 ? nil : (fpC == 1 ? .battery : .thermal)
+        s.op = .enabling(safetyConsent: c, fromPause: fp, silentResume: sil, attempt: att, allowImmediateResume: false)
+    } else if opC >= 13 {
+        let reasons: [OffReason] = [.user, .timer, .battery, .thermal, .lidOpened, .schedule, .cli, .wakeHold]
+        s.op = .disabling(reason: reasons[min(7, Int(opC - 13))], thresholdAtStart: 20)
+    }
+    switch (k >> 15) & 0x7 {
+    case 1: s.unownedEnableReason = .cli
+    case 2: s.unownedEnableReason = .schedule
+    case 3: s.unownedEnableReason = .lidOpened
+    case 4: s.unownedEnableReason = .user
+    case 5: s.unownedEnableReason = .wakeHold
+    default: s.unownedEnableReason = nil
+    }
+    s.lidClosed = (k & (1 << 18)) != 0
+    s.backlightDimmed = (k & (1 << 19)) != 0
+    s.idleAssertionHeld = (k & (1 << 20)) != 0
+    s.lidWatcherActive = (k & (1 << 21)) != 0
+    s.powerWatcherActive = (k & (1 << 22)) != 0
+    switch (k >> 23) & 0x3 {
+    case 1: s.battery = BatteryReading(onBattery: false, percent: 100)
+    case 2: s.battery = BatteryReading(onBattery: true, percent: 15)
+    case 3: s.battery = BatteryReading(onBattery: true, percent: 90)
+    default: s.battery = nil
+    }
+    switch (k >> 25) & 0x3 {
+    case 1: s.thermal = .serious
+    case 2: s.thermal = .critical
+    default: s.thermal = .nominal
+    }
+    s.ruleAvailable = (k & (1 << 27)) != 0
+    s.batteryArmed = (k & (1 << 28)) != 0
+    s.thermalArmed = (k & (1 << 29)) != 0
+    let lingerC = (k >> 30) & 0x3
+    s.cliLingerDeadline = lingerC == 0 ? nil : (lingerC == 1 ? origin : origin + 60)
+    s.lidClosedSeenDuringLinger = (k & (1 << 32)) != 0
+    s.cliLingerAcScoped = (k & (1 << 33)) != 0
+    let recC = (k >> 34) & 0xF
+    if recC > 0 && recC <= 8 {
+        let reasons: [OffReason] = [.user, .timer, .battery, .thermal, .lidOpened, .schedule, .cli, .wakeHold]
+        s.ownerlessDisableFailedReason = reasons[Int(recC - 1)]
+    }
+    let retryC = (k >> 38) & 0x3
+    s.disableRetryAt = retryC == 0 ? nil : (retryC == 1 ? origin : origin + 5)
+    s.disableRetryAttempt = Int((k >> 40) & 0x7)
+    let prAtt = Int((k >> 43) & 0x3)
+    if prAtt > 0 { s.pendingRestore = PendingRestore(at: origin, attempt: prAtt, fromPause: s.pauseReason, silentResume: true, immediate: false) }
+    s.schedule = DailySchedule(enabled: (k & (1 << 47)) != 0, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+    s.scheduleHeldWindowID = (k & (1 << 48)) != 0 ? 1 : nil
+    s.currentScheduleWindowID = (k & (1 << 49)) != 0 ? 1 : nil
+    s.suppressedScheduleWindowID = (k & (1 << 50)) != 0 ? 1 : nil
+    s.batteryThreshold = 20; s.thermalGuardEnabled = true; s.clamshellCausesSleep = true
+    return s
+}
+
+func runV140WakeHoldFormalVerifier(maxStates: Int = 2_000_000) -> WakeHoldFormalResult {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let origin: TimeInterval = 10_000
+    var res = WakeHoldFormalResult()
+    let workers = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+    let shardCount = 8
+    let rawTables = UnsafeMutablePointer<FlatUInt64Set>.allocate(capacity: shardCount)
+    for sh in 0..<shardCount { rawTables.advanced(by: sh).initialize(to: FlatUInt64Set(capacityPow2: 1 << 17)) }
+    defer { for sh in 0..<shardCount { rawTables[sh].destroy() }; rawTables.deinitialize(count: shardCount); rawTables.deallocate() }
+    let shardTables = ShardPtrBox(ptr: rawTables)
+    let batAC = BatteryReading(onBattery: false, percent: 100)
+    let batHi = BatteryReading(onBattery: true, percent: 90)
+    let batLow = BatteryReading(onBattery: true, percent: 15)
+    let schedOn = DailySchedule(enabled: true, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+    let schedOff = DailySchedule(enabled: false, startMinute: 540, endMinute: 1080, weekdayMask: DailySchedule.maskEveryDay, acOnly: true)
+
+    var frontier = ContiguousArray<UInt64>(); frontier.reserveCapacity(32_768)
+    var allStates = ContiguousArray<UInt64>(); allStates.reserveCapacity(262_144)
+    for initOn in [false, true] {
+        for initLid in [false, true] {
+            for (initBat, initConf) in [(batAC, true), (batAC, false), (batHi, false), (nil, false)] as [(BatteryReading?, Bool)] {
+                var s = StayLidState()
+                var fx = EffectMask()
+                StayLidCore.reduceInto(&s, event: .launch(sleepDisabled: initOn, backlightDimmed: false, lidClosed: initLid, clamshellCausesSleep: true, battery: initBat, thermal: .nominal, ruleAvailable: true, confirmedAC: initConf), now: origin, sink: &fx)
+                let key = packV140(s, at: origin)
+                let sh = Int((key &* 0x9e3779b97f4a7c15) >> 61)
+                if shardTables.ptr[sh].insert(key) { frontier.append(key); allStates.append(key) }
+            }
+        }
+    }
+
+    let wBoxes = (0..<workers).map { _ in BFSShardWorkerBox(shardCount: shardCount, cap: 2048) }
+    let nextShards = (0..<shardCount).map { _ in BFSShardWorkerBox(shardCount: 1, cap: 8192) }
+
+    while !frontier.isEmpty && res.visitedStates < maxStates {
+        let levelCount = frontier.count
+        res.visitedStates += levelCount
+        let activeW = levelCount < 128 ? 1 : workers
+        let chunk = (levelCount + activeW - 1) / activeW
+        frontier.withUnsafeBufferPointer { fBuf in
+            DispatchQueue.concurrentPerform(iterations: activeW) { w in
+                let box = wBoxes[w]; box.trans = 0; box.ce = nil
+                var s0 = ContiguousArray<UInt64>(); swap(&s0, &box.shards[0]); s0.removeAll(keepingCapacity: true)
+                var s1 = ContiguousArray<UInt64>(); swap(&s1, &box.shards[1]); s1.removeAll(keepingCapacity: true)
+                var s2 = ContiguousArray<UInt64>(); swap(&s2, &box.shards[2]); s2.removeAll(keepingCapacity: true)
+                var s3 = ContiguousArray<UInt64>(); swap(&s3, &box.shards[3]); s3.removeAll(keepingCapacity: true)
+                var s4 = ContiguousArray<UInt64>(); swap(&s4, &box.shards[4]); s4.removeAll(keepingCapacity: true)
+                var s5 = ContiguousArray<UInt64>(); swap(&s5, &box.shards[5]); s5.removeAll(keepingCapacity: true)
+                var s6 = ContiguousArray<UInt64>(); swap(&s6, &box.shards[6]); s6.removeAll(keepingCapacity: true)
+                var s7 = ContiguousArray<UInt64>(); swap(&s7, &box.shards[7]); s7.removeAll(keepingCapacity: true)
+                defer {
+                    swap(&s0, &box.shards[0]); swap(&s1, &box.shards[1]); swap(&s2, &box.shards[2]); swap(&s3, &box.shards[3])
+                    swap(&s4, &box.shards[4]); swap(&s5, &box.shards[5]); swap(&s6, &box.shards[6]); swap(&s7, &box.shards[7])
+                }
+                let lo = w * chunk, hi = min(levelCount, lo + chunk)
+                guard lo < hi else { return }
+                var tCount = 0, ce: String? = nil
+                let tblPtr = shardTables.ptr
+
+                for i in lo..<hi {
+                    let curKey = fBuf[i]
+                    let state = unpackV140(curKey, origin: origin)
+                    var lastSeen = curKey
+                    @inline(__always) func enqueueKey(_ nk: UInt64) {
+                        if nk != curKey && nk != lastSeen {
+                            lastSeen = nk
+                            let sh = Int((nk &* 0x9e3779b97f4a7c15) >> 61)
+                            if !tblPtr[sh].contains(nk) {
+                                switch sh { case 0: s0.append(nk); case 1: s1.append(nk); case 2: s2.append(nk); case 3: s3.append(nk); case 4: s4.append(nk); case 5: s5.append(nk); case 6: s6.append(nk); default: s7.append(nk) }
+                            }
+                        }
+                    }
+                    @inline(__always) func step(_ ev: StayLidEvent, _ tNow: TimeInterval = origin) -> Bool {
+                        var next = state; var fx = EffectMask()
+                        StayLidCore.reduceInto(&next, event: ev, now: tNow, sink: &fx)
+                        tCount += 1
+                        let vc = checkStepInvariantsCode(before: state, event: ev, after: next, fx: fx, now: tNow)
+                        if vc != 0 { ce = "\(invariantMessage(vc)) on \(ev)\n   BEFORE: \(state)\n   AFTER: \(next)"; return false }
+                        enqueueKey(packV140(next, at: tNow))
+                        return true
+                    }
+                    if (state.cliLingerDeadline.map { $0 > origin } ?? false) || (state.disableRetryAt.map { $0 > origin } ?? false) {
+                        enqueueKey(packV140(state, at: origin + 200))
+                    }
+                    // Wake-hold lifecycle + power confirmation
+                    if !step(.wakeHoldStarted(ruleAvailable: state.ruleAvailable, watchdogArmed: true)) { break }
+                    if !step(.wakeHoldStarted(ruleAvailable: state.ruleAvailable, watchdogArmed: false)) { break }
+                    if !step(.wakeHoldEnded) { break }
+                    if !step(.wakeHoldRevoked) { break }
+                    if !step(.powerConfirmationChanged(confirmedAC: !state.confirmedAC)) { break }
+                    // User & schedule overlap
+                    if !step(.requestEnable(safetyConsent: false, timerDuration: nil)) { break }
+                    if !step(.requestDisable) { break }
+                    if !step(.cancelSafetyPause) { break }
+                    if !step(.setSchedule(state.schedule.enabled ? schedOff : schedOn, windowID: state.schedule.enabled ? nil : 1)) { break }
+                    // CLI leases: regular, inherited AC-scoped, mixed, clean release, crash release
+                    if !step(.cliLeaseChanged(count: 1, ruleAvailable: state.ruleAvailable, acScopedCount: 0)) { break }
+                    if !step(.cliLeaseChanged(count: 1, ruleAvailable: state.ruleAvailable, acScopedCount: 1)) { break }
+                    if !step(.cliLeaseChanged(count: 2, ruleAvailable: state.ruleAvailable, acScopedCount: 1)) { break }
+                    if state.cliLeaseCount > 0 {
+                        if !step(.cliLeaseChanged(count: 0, ruleAvailable: state.ruleAvailable, cleanFinalRelease: false, lingerSeconds: 0)) { break }
+                        if !step(.cliLeaseChanged(count: 0, ruleAvailable: state.ruleAvailable, cleanFinalRelease: true, lingerSeconds: 60)) { break }
+                    }
+                    if state.cliLingerDeadline != nil {
+                        if !step(.cliLingerTick, origin + 100) { break }
+                        if !step(.cancelCliLinger) { break }
+                    }
+                    if state.disableRetryAt != nil {
+                        if !step(.disableRetryFired(ruleAvailable: state.ruleAvailable), origin + 5) { break }
+                    }
+                    // Power / thermal / lid / wake / power-off
+                    if !step(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable, confirmedAC: true)) { break }
+                    if !step(.batteryChanged(batAC, ruleAvailable: state.ruleAvailable, confirmedAC: false)) { break } // providing == nil
+                    if !step(.batteryChanged(batHi, ruleAvailable: state.ruleAvailable, confirmedAC: false)) { break }
+                    if !step(.batteryChanged(batLow, ruleAvailable: state.ruleAvailable, confirmedAC: false)) { break }
+                    if !step(.batteryChanged(nil, ruleAvailable: state.ruleAvailable, confirmedAC: false)) { break }
+                    if !step(.thermalChanged(.nominal, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.thermalChanged(.serious, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.thermalChanged(.critical, ruleAvailable: state.ruleAvailable)) { break }
+                    if !step(.lidChanged(closed: !(state.lidClosed == true), clamshellCausesSleep: true)) { break }
+                    if !step(.wake(sleepDisabled: false, battery: batAC, thermal: .nominal, lidClosed: state.lidClosed, ruleAvailable: true, confirmedAC: true)) { break }
+                    if !step(.wake(sleepDisabled: true, battery: batHi, thermal: .nominal, lidClosed: state.lidClosed, ruleAvailable: true, confirmedAC: false)) { break }
+                    if !step(.powerOffRequested(beforeCleanupSleepDisabled: state.isOn)) { break }
+                    if state.terminating {
+                        if !step(.powerOffGraceElapsed(token: state.powerOffToken, sleepDisabled: false, ruleAvailable: true), origin + 25) { break }
+                    }
+                    if case .enabling = state.op {
+                        if !step(.enableCompleted(ok: true)) { break }
+                        if !step(.enableCompleted(ok: false)) { break }
+                    }
+                    if case .disabling = state.op {
+                        if !step(.disableCompleted(ok: true, sleepConfirmedEnabled: true)) { break }
+                        if !step(.disableCompleted(ok: false, sleepConfirmedEnabled: false)) { break }
+                        if !step(.disableSkippedDueToAdmission(activeCliLeaseCount: 0, ruleAvailable: state.ruleAvailable)) { break }
+                        if !step(.disableSkippedDueToAdmission(activeCliLeaseCount: 1, ruleAvailable: state.ruleAvailable)) { break }
+                    }
+                    if state.pendingRestore != nil { if !step(.restoreRetryFired(ruleAvailable: true), origin + 5) { break } }
+                }
+                box.trans = tCount; box.ce = ce
+            }
+        }
+        for w in 0..<activeW {
+            res.transitionsChecked += wBoxes[w].trans
+            if res.counterexample == nil, let ce = wBoxes[w].ce { res.counterexample = ce }
+        }
+        if res.counterexample != nil { break }
+        mergeBFSShards(shardTables: shardTables, workerBoxes: wBoxes, nextShards: nextShards, activeWorkers: activeW, shardCount: shardCount, frontier: &frontier, allStates: &allStates, collectAll: true)
+    }
+    res.completed = frontier.isEmpty && res.counterexample == nil
+    res.bfsElapsed = CFAbsoluteTimeGetCurrent() - t0
+    let tLive = CFAbsoluteTimeGetCurrent()
+    if res.completed {
+        let total = allStates.count, chunk = (total + workers - 1) / workers
+        allStates.withUnsafeBufferPointer { buf in
+            DispatchQueue.concurrentPerform(iterations: workers) { w in
+                let lo = min(total, w * chunk), hi = min(total, lo + chunk)
+                var stuck = 0, wakeCnt = 0, acLeaseCnt = 0, acRevokeStuck = 0, ns = NullSink()
+                for i in lo..<hi {
+                    let k = buf[i]
+                    if (k & (1 << 4)) != 0 { wakeCnt += 1 }
+                    if ((k >> 6) & 0x3) >= 2 { acLeaseCnt += 1 }
+                    let s0 = unpackV140(k, origin: origin)
+                    // Autonomous AC-loss revocation check: from any wake-hold/AC-scoped-only state (no user/schedule/regular-CLI owner),
+                    // losing confirmedAC + completing async pmset ops MUST autonomously reach Off without manual Off!
+                    if !s0.terminating && s0.hasAcScopedWakeOwnership && !s0.userHeld && s0.scheduleHeldWindowID == nil && s0.cliLeaseCount == s0.acScopedCliLeaseCount && !s0.shouldRestoreOnLaunch {
+                        var sr = s0; let tr = origin + 1
+                        StayLidCore.reduceInto(&sr, event: .powerConfirmationChanged(confirmedAC: false), now: tr, sink: &ns)
+                        for _ in 0..<3 {
+                            if case .enabling = sr.op { StayLidCore.reduceInto(&sr, event: .enableCompleted(ok: true), now: tr, sink: &ns) }
+                            if case .disabling = sr.op { StayLidCore.reduceInto(&sr, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: tr, sink: &ns) }
+                        }
+                        if sr.isOn || sr.isBusy || sr.wakeHoldActive || sr.acScopedCliLeaseCount > 0 || sr.cliLingerAcScoped || sr.isPaused {
+                            acRevokeStuck += 1
+                        }
+                    }
+                    // Cooperative SafeOff reachability across every reachable state
+                    var s = s0; var t = origin
+                    if s.terminating { t += 25; StayLidCore.reduceInto(&s, event: .powerOffGraceElapsed(token: s.powerOffToken, sleepDisabled: false, ruleAvailable: true), now: t, sink: &ns) }
+                    for _ in 0..<2 {
+                        if case .enabling = s.op { StayLidCore.reduceInto(&s, event: .enableCompleted(ok: false), now: t, sink: &ns) }
+                        if case .disabling = s.op { StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns) }
+                    }
+                    if s.isOn {
+                        StayLidCore.reduceInto(&s, event: .requestDisable, now: t, sink: &ns)
+                        StayLidCore.reduceInto(&s, event: .disableCompleted(ok: true, sleepConfirmedEnabled: true), now: t, sink: &ns)
+                    } else if s.isPaused || s.pendingRestore != nil || s.cliLeaseCount > 0 {
+                        StayLidCore.reduceInto(&s, event: .cancelSafetyPause, now: t, sink: &ns)
+                    }
+                    if s.lidClosed == true { StayLidCore.reduceInto(&s, event: .lidChanged(closed: false, clamshellCausesSleep: true), now: t, sink: &ns) }
+                    if s.backlightDimmed { StayLidCore.reduceInto(&s, event: .backlightRestoreResult(ok: true), now: t, sink: &ns) }
+                    if s.isOn || s.isBusy || s.isPaused || s.backlightDimmed || s.idleAssertionHeld || s.terminating || s.cliLeaseCount > 0 || s.wakeHoldActive || s.acScopedCliLeaseCount > 0 || s.isCliLingering || s.isRecoveringOwnerlessDisable { stuck += 1 }
+                }
+                wBoxes[w].stuck = stuck
+                wBoxes[w].lingerCount = wakeCnt
+                wBoxes[w].recoveryCount = acLeaseCnt
+                wBoxes[w].autoStuck = acRevokeStuck
+            }
+        }
+        res.unreachableSafeOffStates = wBoxes.reduce(0) { $0 + $1.stuck }
+        res.wakeHoldStatesReached = wBoxes.reduce(0) { $0 + $1.lingerCount }
+        res.acScopedLeaseStatesReached = wBoxes.reduce(0) { $0 + $1.recoveryCount }
+        res.acLossRevokeStuck = wBoxes.reduce(0) { $0 + $1.autoStuck }
+    }
+    res.livenessElapsed = CFAbsoluteTimeGetCurrent() - tLive
+    return res
+}
+
 // MARK: - Run All Verification Layers
 
 runRegressionScenarios()
@@ -3677,15 +4317,17 @@ let bench = runParallelFormalVerifier(maxStates: 1_000_000, includeThermalAndAcO
 let full = runParallelFormalVerifier(maxStates: 6_000_000, includeThermalAndAcOnly: true, verifyMultiStepLiveness: true)
 // 3C: Finite v1.3.0 composition model check (Schedule + CLI + Linger + Recovery + One-Shot + Manual Dim + Wake + Safety)
 let v130mc = runV130FormalVerifier(maxStates: 4_000_000)
+// 3D: Finite v1.4.0 AC-scoped wake-hold composition model check (WakeHold + ConfirmedAC + Inherited AC-Scoped Leases + Safety)
+let v140mc = runV140WakeHoldFormalVerifier(maxStates: 2_000_000)
 
 let totalTime = CFAbsoluteTimeGetCurrent() - tStart
 let v102BaselineSeconds = 5.7967
 let speedup = v102BaselineSeconds / max(0.0001, bench.bfsElapsed)
 
-print("=== StayLid v1.3.1 Verification Report ===")
-print(String(format: "1. Regression Scenarios (S1–S121): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
+print("=== StayLid v1.4.0 Verification Report ===")
+print(String(format: "1. Regression Scenarios (S1–S129): %d/%d passed (%.4fs)", passCount, passCount + failMessages.count, tReg))
 for f in failMessages { print("   ❌ FAIL: \(f)") }
-print(String(format: "2. Property-Based Tests (B1–B50, I1–I63): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
+print(String(format: "2. Property-Based Tests (B1–B53, I1–I67): %d traces / %d transitions + %d helper props -> %@ (%.4fs)",
              propertyTraces, propertyTransitions, helperChecks, propertyFailure == nil ? "PASS (0 failures)" : "FAIL: \(propertyFailure!)", tProp))
 print(String(format: "3A. Multi-Core Bit-Packed BFS (v1.0.2 domain + SafeOff reachability): %d states / %d transitions / recovery=%d / stuck=%d -> %@ (BFS %.4fs [%.1fx faster than v1.0.2 5.80s], reachability %.4fs)",
              bench.visitedStates, bench.transitionsChecked, bench.livenessViolations, bench.unreachableSafeOffStates,
@@ -3700,13 +4342,20 @@ print(String(format: "3C. Finite v1.3.0 composition model check (Schedule + CLI 
              v130mc.unreachableSafeOffStates, v130mc.autonomousLingerStuck,
              (v130mc.completed && v130mc.counterexample == nil && v130mc.unreachableSafeOffStates == 0 && v130mc.autonomousLingerStuck == 0 && v130mc.lingerStatesReached > 0) ? "PASS (no counterexample in explored finite abstraction)" : (v130mc.counterexample != nil ? "COUNTEREXAMPLE" : (!v130mc.completed ? "STATE-LIMIT" : "FAIL")),
              v130mc.bfsElapsed, v130mc.livenessElapsed))
+print(String(format: "3D. Finite v1.4.0 wake-hold model check (AC-Scoped WakeHold + Inherited AC-Scoped Leases + Safety + CLI + Schedule): %d states (%d wakeHold, %d acScopedLeases) / %d transitions / stuck=%d / acLossRevokeStuck=%d -> %@ (BFS %.4fs, reachability %.4fs)",
+             v140mc.visitedStates, v140mc.wakeHoldStatesReached, v140mc.acScopedLeaseStatesReached, v140mc.transitionsChecked,
+             v140mc.unreachableSafeOffStates, v140mc.acLossRevokeStuck,
+             (v140mc.completed && v140mc.counterexample == nil && v140mc.unreachableSafeOffStates == 0 && v140mc.acLossRevokeStuck == 0 && v140mc.wakeHoldStatesReached > 0 && v140mc.acScopedLeaseStatesReached > 0) ? "PASS (no counterexample in explored finite abstraction)" : (v140mc.counterexample != nil ? "COUNTEREXAMPLE" : (!v140mc.completed ? "STATE-LIMIT" : "FAIL")),
+             v140mc.bfsElapsed, v140mc.livenessElapsed))
 for (label, r) in [("3A", bench), ("3B", full), ("3C", v130mc)] {
     if let ce = r.counterexample { print("   🔍 Counterexample (\(label)): \(ce)") }
 }
+if let ce = v140mc.counterexample { print("   🔍 Counterexample (3D): \(ce)") }
 print(String(format: "Total verification runtime: %.4fs", totalTime))
 
 let allOK = failMessages.isEmpty && propertyFailure == nil
     && bench.completed && bench.counterexample == nil && bench.livenessViolations == 0 && bench.unreachableSafeOffStates == 0
     && full.completed && full.counterexample == nil && full.livenessViolations == 0 && full.unreachableSafeOffStates == 0
     && v130mc.completed && v130mc.counterexample == nil && v130mc.unreachableSafeOffStates == 0 && v130mc.autonomousLingerStuck == 0 && v130mc.lingerStatesReached > 0
+    && v140mc.completed && v140mc.counterexample == nil && v140mc.unreachableSafeOffStates == 0 && v140mc.acLossRevokeStuck == 0 && v140mc.wakeHoldStatesReached > 0 && v140mc.acScopedLeaseStatesReached > 0
 exit(allOK ? 0 : 1)

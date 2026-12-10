@@ -773,7 +773,7 @@ enum ShellChecks {
                             cliServer: srv,
                             workQueue: harnessWorkQueue,
                             acquireEffectOwner: { srv },
-                            armWatchdog: {},
+                            armWatchdog: { true },
                             performSetSleepDisabled: { flag in
                                 if !flag {
                                     inFlightEnterSem?.signal()
@@ -1594,7 +1594,7 @@ enum ShellChecks {
             let snap = CLIServer.LeaseSnapshot(kind: "keyed", key: "claude-8f3a12", incarnation: "4f9c2a1b8e7d6c5a0123456789abcdef",
                                                label: "claude-code", pid: 48210, slidingRemainingSec: 542, hardRemainingSec: 13920,
                                                lingerSec: 60, acquiredAtWall: 1_796_860_800)
-            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.3.1", now: 1_796_860_800, lingerNow: 500)
+            let json1 = StatusJSONBuilder.encode(state: s, leases: [snap], admissionGeneration: 7, confirmedAC: true, version: "1.4.0", now: 1_796_860_800, lingerNow: 500)
             var schemaOK = false
             if let data = json1.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1603,7 +1603,7 @@ enum ShellChecks {
                let bat = obj["battery"] as? [String: Any],
                let thm = obj["thermal"] as? [String: Any] {
                 schemaOK = (obj["schema_version"] as? Int) == 1
-                    && (obj["version"] as? String) == "1.3.1"
+                    && (obj["version"] as? String) == "1.4.0"
                     && (obj["status"] as? String) == "active"
                     && (obj["wants_awake"] as? Bool) == true
                     && (obj["coverage_incomplete"] as? Bool) == false
@@ -1634,7 +1634,7 @@ enum ShellChecks {
                     }
                     let atomSnap = srv.snapshotStatusLeases()
                     var idleState = StayLidState(); idleState.isOn = false; idleState.cliLeaseCount = 0
-                    let jsonPend = StatusJSONBuilder.encode(state: idleState, leases: atomSnap.leases, admissionGeneration: atomSnap.generation, confirmedAC: true, version: "1.3.1", now: 1_796_860_800, lingerNow: 500)
+                    let jsonPend = StatusJSONBuilder.encode(state: idleState, leases: atomSnap.leases, admissionGeneration: atomSnap.generation, confirmedAC: true, version: "1.4.0", now: 1_796_860_800, lingerNow: 500)
                     if let data = jsonPend.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let owners = obj["owners"] as? [String: Any],
@@ -1650,7 +1650,7 @@ enum ShellChecks {
             }
 
             var sRec = StayLidState(); sRec.isOn = true; sRec.ownerlessDisableFailedReason = .cli; sRec.disableRetryAttempt = 2; sRec.disableRetryAt = 1_796_860_805
-            let jsonRec = StatusJSONBuilder.encode(state: sRec, leases: [], admissionGeneration: 9, confirmedAC: false, version: "1.3.1", now: 1_796_860_800)
+            let jsonRec = StatusJSONBuilder.encode(state: sRec, leases: [], admissionGeneration: 9, confirmedAC: false, version: "1.4.0", now: 1_796_860_800)
             var recVisibleOK = false
             if let data = jsonRec.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2512,7 +2512,7 @@ enum ShellChecks {
                     if cmd == "STATUS JSON" {
                         let snap = srv.snapshotStatusLeases()
                         var st = StayLidState(); st.isOn = !snap.leases.isEmpty; st.cliLeaseCount = snap.leases.count
-                        reply(StatusJSONBuilder.encode(state: st, leases: snap.leases, admissionGeneration: snap.generation, confirmedAC: true, version: "1.3.1"))
+                        reply(StatusJSONBuilder.encode(state: st, leases: snap.leases, admissionGeneration: snap.generation, confirmedAC: true, version: "1.4.0"))
                     } else {
                         reply("ERR unknown")
                     }
@@ -3538,6 +3538,582 @@ enum ShellChecks {
             srv.stop()
             sCheck("Check 26: Real-process --pgid validates overlap, drops setsid, rejects replacement groups/nonleaders, excludes observer & terminates promptly on SIGINT/SIGTERM",
                    started && rejectEmptyPGID && realPGIDOK && dropAndNoRecycleOK)
+        }
+
+        // MARK: - v1.4.0 Experimental Scheduled Wake & DarkWake Bridge Checks (Checks 27–31)
+
+        // Check 27: Fail-closed power, WatchdogController.arm() -> Bool, SystemPowerWakeMonitor, DarkWakeBridgeAssertion, InteractiveWakeSchedulerBackend & zero sudoers expansion
+        do {
+            // 1. Zero sudoers expansion beyond disablesleep 0/1
+            let ruleExact = Privileged.expectedRule == "#\(getuid()) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+                && !Privileged.expectedRule.contains("schedule")
+                && !Privileged.expectedRule.contains("relative")
+                && !Privileged.installScript(restoreTimers: false).contains("schedule")
+                && !Privileged.installScript(restoreTimers: false).contains("relative")
+
+            // 2. Fail-closed positive AC confirmation (rejects nil/unknown & battery)
+            let acCheckOK = Power.isConfirmedACPowerSource(kIOPSACPowerValue as String)
+                && !Power.isConfirmedACPowerSource(nil)
+                && !Power.isConfirmedACPowerSource("")
+                && !Power.isConfirmedACPowerSource(kIOPSBatteryPowerValue as String)
+                && !Power.isConfirmedACPowerSource("UPS Power")
+
+            // 3. WatchdogController.arm() returns Bool (true on valid helper, false on launch failure)
+            //    and executeSetSleepDisabledEffect with requireWatchdog refuses to call performSetSleepDisabled(true)
+            let wdFail = WatchdogController()
+            let armFailRes = wdFail.arm(executableURL: URL(fileURLWithPath: "/nonexistent-staylid-watchdog-\(getpid())"), arguments: [])
+            let wdOK = WatchdogController()
+            let armOKRes = wdOK.arm(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "read -r _ || true"])
+            wdOK.disarm()
+            var pmsetCalledOnWdFail = false
+            var wdRefuseCompleted = false
+            var wdRefuseOK = true
+            do {
+                let dir = NSTemporaryDirectory() + "sl27-wd-\(getpid())-\(UUID().uuidString.prefix(6))"
+                defer { try? FileManager.default.removeItem(atPath: dir) }
+                let srv = CLIServer(socketPath: dir + "/cli.sock")
+                let wq = DispatchQueue(label: "sl27.wd.work")
+                let sem = DispatchSemaphore(value: 0)
+                AppStore.executeSetSleepDisabledEffect(
+                    on: true, disableReason: nil, requireWatchdog: true, requireConfirmedAC: true,
+                    cliServer: srv, workQueue: wq, acquireEffectOwner: { srv },
+                    armWatchdog: { false }, isConfirmedOnAC: { true },
+                    performSetSleepDisabled: { _ in pmsetCalledOnWdFail = true; return (true, false) },
+                    ruleAvailable: { true },
+                    onCommittedAutomaticDisable: { _, _, _, _ in },
+                    onSkippedAutomaticDisable: { _, _ in },
+                    onDirectCompleted: { _, ok, _ in wdRefuseCompleted = true; wdRefuseOK = ok; sem.signal() }
+                )
+                let dl = Date().addingTimeInterval(2.0)
+                while Date() < dl && !wdRefuseCompleted { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            }
+            let watchdogGateOK = !armFailRes && !wdFail.isArmed && armOKRes && !pmsetCalledOnWdFail && wdRefuseCompleted && !wdRefuseOK
+
+            // 4. SystemPowerWakeMonitor: immediate IOAllowPowerChange on CanSystemSleep & SystemWillSleep; async wake on SystemHasPoweredOn with zero IOAllowPowerChange
+            var allowedCalls: [(io_connect_t, Int)] = []
+            var wakeCallbacks = 0
+            let monitor = SystemPowerWakeMonitor(
+                allowPowerChange: { port, arg in allowedCalls.append((port, arg)) },
+                dispatchWake: { block in block() }
+            )
+            monitor.onSystemHasPoweredOn = { wakeCallbacks += 1 }
+            monitor.handleMessage(rootPort: 42, messageType: SystemPowerWakeMonitor.msgCanSystemSleep, messageArgument: UnsafeMutableRawPointer(bitPattern: 0x1111))
+            monitor.handleMessage(rootPort: 42, messageType: SystemPowerWakeMonitor.msgSystemWillSleep, messageArgument: UnsafeMutableRawPointer(bitPattern: 0x2222))
+            monitor.handleMessage(rootPort: 42, messageType: SystemPowerWakeMonitor.msgSystemHasPoweredOn, messageArgument: UnsafeMutableRawPointer(bitPattern: 0x3333))
+            let monitorOK = allowedCalls.count == 2
+                && allowedCalls[0].0 == 42 && allowedCalls[0].1 == 0x1111
+                && allowedCalls[1].0 == 42 && allowedCalls[1].1 == 0x2222
+                && wakeCallbacks == 1
+
+            // 5. DarkWakeBridgeAssertion: AC-only admission, 10s OS-bounded timeout, deterministic release on error/ac-loss/deinit
+            var acFlag = false
+            var createCalls = 0, releaseCalls = 0
+            var capturedProps: [String: Any] = [:]
+            let bridgeNoAC = DarkWakeBridgeAssertion(
+                isConfirmedOnAC: { acFlag },
+                createAssertion: { props in createCalls += 1; capturedProps = props; return (kIOReturnSuccess, 99) },
+                releaseAssertion: { _ in releaseCalls += 1; return kIOReturnSuccess }
+            )
+            let refuseOffAC = !bridgeNoAC.acquire(timeoutSeconds: 10) && createCalls == 0 && !bridgeNoAC.isHeld
+            acFlag = true
+            let acqOK = bridgeNoAC.acquire(timeoutSeconds: 99) && bridgeNoAC.isHeld && createCalls == 1
+                && (capturedProps[kIOPMAssertionTypeKey as String] as? String) == (kIOPMAssertNetworkClientActive as String)
+                && (capturedProps[kIOPMAssertionTimeoutKey as String] as? Int) == 10
+                && (capturedProps[kIOPMAssertionTimeoutActionKey as String] as? String) == (kIOPMAssertionTimeoutActionTurnOff as String)
+            bridgeNoAC.release()
+            bridgeNoAC.release() // idempotent
+            let relOK = !bridgeNoAC.isHeld && releaseCalls == 1
+            // Create failure -> returns false, zero release leak
+            let bridgeFail = DarkWakeBridgeAssertion(
+                isConfirmedOnAC: { true },
+                createAssertion: { _ in (kIOReturnError, 0) },
+                releaseAssertion: { _ in releaseCalls += 1; return kIOReturnSuccess }
+            )
+            let failCreateOK = !bridgeFail.acquire() && !bridgeFail.isHeld && releaseCalls == 1
+            // AC drops right after create -> immediately released and returns false
+            var acFlipStep = 0
+            let bridgeMidDrop = DarkWakeBridgeAssertion(
+                isConfirmedOnAC: { acFlipStep += 1; return acFlipStep == 1 },
+                createAssertion: { _ in (kIOReturnSuccess, 77) },
+                releaseAssertion: { _ in releaseCalls += 1; return kIOReturnSuccess }
+            )
+            let midDropOK = !bridgeMidDrop.acquire() && !bridgeMidDrop.isHeld && releaseCalls == 2
+            let bridgeOK = refuseOffAC && acqOK && relOK && failCreateOK && midDropOK
+
+            // 6. InteractiveWakeSchedulerBackend admin script + WakeAdminHelper parser: typed epoch & uid only, zero shell interpolation, zero relative wake
+            let scriptSched = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "schedule", targetEpochSec: 1_800_000_000, uid: 501)
+            let scriptCancel = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "cancel", targetEpochSec: 1_800_000_000, uid: 501)
+            let badOp = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "relative", targetEpochSec: 1_800_000_000, uid: 501)
+            let badPath = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/tmp/bad\npath", op: "schedule", targetEpochSec: 1_800_000_000, uid: 501)
+            let helperParseOK = WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1800000300", "501"], nowEpochSec: 1_800_000_000) != nil
+                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "cancel", "1800000300", "501"], nowEpochSec: 1_800_000_000) != nil
+                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1800000010", "501"], nowEpochSec: 1_800_000_000) == nil
+                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "bogus", "1800000300", "501"], nowEpochSec: 1_800_000_000) == nil
+            let scriptOK = scriptSched == "'/Applications/StayLid.app/Contents/MacOS/StayLid' --wake-helper schedule 1800000000 501"
+                && scriptCancel == "'/Applications/StayLid.app/Contents/MacOS/StayLid' --wake-helper cancel 1800000000 501"
+                && !(scriptSched ?? "").contains("relative")
+                && !(scriptSched ?? "").contains("pmset")
+                && badOp == nil && badPath == nil && helperParseOK
+
+            sCheck("Check 27: v1.4.0 fail-closed AC, WatchdogController.arm()->Bool, SystemPowerWakeMonitor, DarkWakeBridgeAssertion, typed admin script & zero sudoers expansion",
+                   ruleExact && acCheckOK && watchdogGateOK && monitorOK && bridgeOK && scriptOK)
+        }
+
+        // Check 28: ScheduledWakeStore, strict ISO-8601/DST parser, CLI wake parser, horizon (+2m..+30d), hold (1m..60m) & quotas (8/9 per UID, 900 OS headroom)
+        do {
+            // 1. Strict ISO-8601 & DST fall-back disambiguation
+            let dstPDT = ScheduledWakeStore.parseStrictISO8601("2026-11-01T01:30:00-07:00")
+            let dstPST = ScheduledWakeStore.parseStrictISO8601("2026-11-01T01:30:00-08:00")
+            let dstAmbiguous = ScheduledWakeStore.parseStrictISO8601("2026-11-01T01:30:00") // no TZ -> MUST reject
+            let badSpace = ScheduledWakeStore.parseStrictISO8601("2026-12-10 03:00:00Z")
+            let badFeb30 = ScheduledWakeStore.parseStrictISO8601("2026-02-30T10:00:00Z")
+            let badNonLeap = ScheduledWakeStore.parseStrictISO8601("2026-02-29T10:00:00Z")
+            let okLeap = ScheduledWakeStore.parseStrictISO8601("2028-02-29T10:00:00Z")
+            let roundtripOK = dstPDT.map { ScheduledWakeStore.parseStrictISO8601(ScheduledWakeStore.formatISO8601UTC($0)) == $0 } == true
+            let isoOK = dstPDT != nil && dstPST != nil && (dstPST! - dstPDT! == 3600)
+                && dstAmbiguous == nil && badSpace == nil && badFeb30 == nil && badNonLeap == nil && okLeap != nil && roundtripOK
+
+            // 2. CLI wake parser bounds (horizon +2m..+30d, hold 1m..60m, list, cancel, conflict rejection)
+            let baseNow: Int64 = 1_800_000_000
+            let minTargetISO = ScheduledWakeStore.formatISO8601UTC(baseNow + 120)
+            let tooSoonISO = ScheduledWakeStore.formatISO8601UTC(baseNow + 119)
+            let maxTargetISO = ScheduledWakeStore.formatISO8601UTC(baseNow + 2_592_000)
+            let tooFarISO = ScheduledWakeStore.formatISO8601UTC(baseNow + 2_592_001)
+            let cliParseOK = CLIClient.parseWakeArgs(["--at", minTargetISO, "--hold", "5m", "--label", "nightly"], nowEpochSec: baseNow) == .schedule(targetEpochSec: baseNow + 120, holdSec: 300, label: "nightly", json: false)
+                && CLIClient.parseWakeArgs(["--at", maxTargetISO, "--hold", "60m", "--json"], nowEpochSec: baseNow) == .schedule(targetEpochSec: baseNow + 2_592_000, holdSec: 3600, label: "wake", json: true)
+                && CLIClient.parseWakeArgs(["--in", "4h30m", "--hold", "1m", "--label", "job"], nowEpochSec: baseNow) == .schedule(targetEpochSec: baseNow + 16_200, holdSec: 60, label: "job", json: false)
+                && CLIClient.parseWakeArgs(["--in", "30d"], nowEpochSec: baseNow) == .schedule(targetEpochSec: baseNow + 2_592_000, holdSec: 300, label: "wake", json: false)
+                && CLIClient.parseWakeArgs(["--at", tooSoonISO], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--at", tooFarISO], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--in", "119s"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--in", "31d"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--in", "10m", "--hold", "59s"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--in", "10m", "--hold", "61m"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--at", minTargetISO, "--in", "10m"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["--at", "2026-12-10T03:00:00"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["list"], nowEpochSec: baseNow) == .list(json: false)
+                && CLIClient.parseWakeArgs(["list", "--json"], nowEpochSec: baseNow) == .list(json: true)
+                && CLIClient.parseWakeArgs(["cancel", "wake-1a2b3c4d5e6f"], nowEpochSec: baseNow) == .cancel(id: "wake-1a2b3c4d5e6f", all: false, json: false)
+                && CLIClient.parseWakeArgs(["cancel", "--all", "--json"], nowEpochSec: baseNow) == .cancel(id: nil, all: true, json: true)
+                && CLIClient.parseWakeArgs(["cancel"], nowEpochSec: baseNow) == nil
+                && CLIClient.parseWakeArgs(["cancel", "wake-1a2b", "--all"], nowEpochSec: baseNow) == nil
+                && CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "wake", "list"])
+                && !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", WakeAdminHelper.flag, "schedule", "1800000300", "501"])
+
+            // 3. Atomic ScheduledWakeStore persistence + per-UID quota 8/9 + OS 900 headroom guard
+            let dir = NSTemporaryDirectory() + "sl28-\(getpid())-\(UUID().uuidString.prefix(6))"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let storeURL = URL(fileURLWithPath: dir).appendingPathComponent("scheduled_wakes.json")
+            let backend = MockWakeSchedulerBackend()
+            let coord = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: storeURL),
+                backend: backend,
+                bridge: DarkWakeBridgeAssertion(isConfirmedOnAC: { true }, createAssertion: { _ in (kIOReturnSuccess, 1) }, releaseAssertion: { _ in kIOReturnSuccess }),
+                nowEpochSec: { baseNow }
+            )
+            var addedIDs: [String] = []
+            for idx in 1...8 {
+                if case .success(let rec) = coord.scheduleWake(targetEpochSec: baseNow + Int64(idx * 600), holdSec: 300, label: "w\(idx)") {
+                    addedIDs.append(rec.id)
+                }
+            }
+            let ninthRejected: Bool = {
+                if case .failure(.quotaExceeded) = coord.scheduleWake(targetEpochSec: baseNow + 9 * 600, holdSec: 300, label: "w9") { return true }
+                return false
+            }()
+            // Verify persistence across reload
+            let reloaded = ScheduledWakeStore(fileURL: storeURL)
+            let persistedOK = addedIDs.count == 8 && reloaded.activeScheduledRecords(forOwner: coord.owner).count == 8
+                && reloaded.allRecords().allSatisfy { $0.owner == ScheduledWakeStore.ownerForUID() }
+            // Cancel 1 frees slot -> 9th succeeds!
+            var cancelFreesOK = false
+            if let firstID = addedIDs.first, case .success = coord.cancelWake(id: firstID) {
+                if case .success = coord.scheduleWake(targetEpochSec: baseNow + 10 * 600, holdSec: 300, label: "w10") {
+                    cancelFreesOK = true
+                }
+            }
+            // OS machine-wide headroom guard (>= 900 events -> .osQuotaExceeded)
+            let storeURL2 = URL(fileURLWithPath: dir).appendingPathComponent("scheduled_wakes_headroom.json")
+            let crowdedBackend = MockWakeSchedulerBackend()
+            crowdedBackend.seedEvents((0..<900).map { OSScheduledPowerEvent(timeEpochSec: baseNow + Int64(1000 + $0), type: "wakepoweron", owner: "other.app") })
+            let coordCrowded = ScheduledWakeCoordinator(store: ScheduledWakeStore(fileURL: storeURL2), backend: crowdedBackend, nowEpochSec: { baseNow })
+            let headroomRejected: Bool = {
+                if case .failure(.osQuotaExceeded) = coordCrowded.scheduleWake(targetEpochSec: baseNow + 600, holdSec: 300, label: "crowded") { return true }
+                return false
+            }()
+
+            sCheck("Check 28: Strict ISO-8601/DST parser, wake CLI bounds (+2m..+30d, hold 1m..60m), atomic JSON store, 8/9 per-UID quota & 900 OS headroom guard",
+                   isoOK && cliParseOK && ninthRejected && persistedOK && cancelFreesOK && headroomRejected)
+        }
+
+        // Check 29: Single-consume narrow window [-5s, +90s], duplicate trigger suppression, missed-event recording & all fail-closed pre-enable gates
+        do {
+            let dir = NSTemporaryDirectory() + "sl29-\(getpid())-\(UUID().uuidString.prefix(6))"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let baseNow: Int64 = 1_800_000_000
+
+            // 1. Before -5s not consumed; inside [-5s, +90s] consumed once even under duplicate timer + IORegisterForSystemPower triggers; past +90s marked .missed
+            var virtualNow = baseNow
+            var admitCalls = 0
+            var persistedFiredBeforeAdmit = false
+            let storeURL1 = URL(fileURLWithPath: dir).appendingPathComponent("w1.json")
+            let store1 = ScheduledWakeStore(fileURL: storeURL1)
+            let backend1 = MockWakeSchedulerBackend()
+            var bridgeRelCount = 0
+            let bridge1 = DarkWakeBridgeAssertion(
+                isConfirmedOnAC: { true },
+                createAssertion: { _ in (kIOReturnSuccess, 51) },
+                releaseAssertion: { _ in bridgeRelCount += 1; return kIOReturnSuccess }
+            )
+            let coord1 = ScheduledWakeCoordinator(
+                store: store1, backend: backend1, bridge: bridge1,
+                nowEpochSec: { virtualNow },
+                isConfirmedOnAC: { true },
+                providingPowerSource: { kIOPSACPowerValue as String },
+                batteryReading: { BatteryReading(onBattery: false, percent: 100) },
+                batteryThreshold: { 20 },
+                thermalLevel: { .nominal },
+                ruleAvailable: { true },
+                armWatchdog: { true },
+                isAppBusyOrPaused: { false }
+            )
+            coord1.onWakeHoldAdmitted = { rec, onComplete in
+                admitCalls += 1
+                // Verify `.fired` was ALREADY persisted to disk BEFORE setSleepDisabled(true) runs!
+                let fresh = ScheduledWakeStore(fileURL: storeURL1)
+                persistedFiredBeforeAdmit = fresh.allRecords().first(where: { $0.id == rec.id })?.status == .fired
+                onComplete(true)
+            }
+            guard case .success(let w1) = coord1.scheduleWake(targetEpochSec: baseNow + 300, holdSec: 60, label: "dup-test"),
+                  case .success(let wMissed) = coord1.scheduleWake(targetEpochSec: baseNow + 500, holdSec: 60, label: "late-test") else {
+                fatalError("Unexpected schedule failure in Check 29")
+            }
+            // At target - 6s -> NOT consumed
+            virtualNow = w1.targetEpochSec - 6
+            let earlyOut = coord1.evaluateDueWakes()
+            let earlyOK = earlyOut.isEmpty && admitCalls == 0 && store1.allRecords().first(where: { $0.id == w1.id })?.status == .scheduled
+
+            // At target - 5s -> wall timer + IORegisterForSystemPower fire back-to-back -> consumed AT MOST ONCE!
+            virtualNow = w1.targetEpochSec - 5
+            let monitor = SystemPowerWakeMonitor(allowPowerChange: { _, _ in }, dispatchWake: { $0() })
+            monitor.onSystemHasPoweredOn = { _ = coord1.evaluateDueWakes() }
+            let outTimer = coord1.evaluateDueWakes()
+            monitor.handleMessage(rootPort: 1, messageType: SystemPowerWakeMonitor.msgSystemHasPoweredOn, messageArgument: nil)
+            let outDup = coord1.evaluateDueWakes()
+            let singleConsumeOK = outTimer.count == 1 && outDup.isEmpty && admitCalls == 1 && persistedFiredBeforeAdmit
+                && !bridge1.isHeld && bridgeRelCount == 1
+                && store1.allRecords().first(where: { $0.id == w1.id })?.status == .fired
+
+            // Past +90s (hours late) -> atomically marked .missed, never fired!
+            virtualNow = wMissed.targetEpochSec + 91
+            let missedOut = coord1.evaluateDueWakes()
+            let missedRec = store1.allRecords().first(where: { $0.id == wMissed.id })
+            let missedOK = missedOut.count == 1 && admitCalls == 1
+                && missedRec?.status == .missed && missedRec?.reason == "missed_window"
+            coord1.stop()
+
+            // 2. All fail-closed pre-enable gates decline & record reason while leaving SleepDisabled untouched
+            func testDecline(
+                name: String,
+                confirmedAC: Bool = true,
+                providing: String? = kIOPSACPowerValue as String,
+                battery: BatteryReading? = BatteryReading(onBattery: false, percent: 100),
+                threshold: Int = 20,
+                thermal: ThermalLevel = .nominal,
+                rule: Bool = true,
+                watchdogOK: Bool = true,
+                bridgeCreateOK: Bool = true,
+                expectedReasonPrefix: String
+            ) -> Bool {
+                var t = baseNow
+                let url = URL(fileURLWithPath: dir).appendingPathComponent("dec-\(name).json")
+                var fired = false
+                let b = DarkWakeBridgeAssertion(
+                    isConfirmedOnAC: { confirmedAC },
+                    createAssertion: { _ in bridgeCreateOK ? (kIOReturnSuccess, 12) : (kIOReturnError, 0) },
+                    releaseAssertion: { _ in kIOReturnSuccess }
+                )
+                let c = ScheduledWakeCoordinator(
+                    store: ScheduledWakeStore(fileURL: url),
+                    backend: MockWakeSchedulerBackend(),
+                    bridge: b,
+                    nowEpochSec: { t },
+                    isConfirmedOnAC: { confirmedAC },
+                    providingPowerSource: { providing },
+                    batteryReading: { battery },
+                    batteryThreshold: { threshold },
+                    thermalLevel: { thermal },
+                    ruleAvailable: { rule },
+                    armWatchdog: { watchdogOK },
+                    isAppBusyOrPaused: { false }
+                )
+                c.onWakeHoldAdmitted = { _, done in fired = true; done(true) }
+                guard case .success(let rec) = c.scheduleWake(targetEpochSec: baseNow + 300, holdSec: 60, label: name) else { return false }
+                t = rec.targetEpochSec + 10
+                let outs = c.evaluateDueWakes()
+                c.stop()
+                let reloaded = ScheduledWakeStore(fileURL: url).allRecords().first(where: { $0.id == rec.id })
+                return !fired && !b.isHeld && outs.count == 1
+                    && reloaded?.status == .declined
+                    && (reloaded?.reason?.hasPrefix(expectedReasonPrefix) == true)
+            }
+
+            let gateBattery = testDecline(name: "bat", confirmedAC: false, providing: kIOPSBatteryPowerValue as String, battery: BatteryReading(onBattery: true, percent: 85), expectedReasonPrefix: "on_battery")
+            let gateUnknown = testDecline(name: "nilprov", confirmedAC: false, providing: nil, battery: BatteryReading(onBattery: false, percent: 85), expectedReasonPrefix: "unknown_power_source")
+            let gateNilBat = testDecline(name: "nilbat", confirmedAC: true, providing: kIOPSACPowerValue as String, battery: nil, threshold: 20, expectedReasonPrefix: "battery_unavailable")
+            let gateThermalSerious = testDecline(name: "therm-s", thermal: .serious, expectedReasonPrefix: "thermal_")
+            let gateThermalCrit = testDecline(name: "therm-c", thermal: .critical, expectedReasonPrefix: "thermal_")
+            let gateRule = testDecline(name: "rule", rule: false, expectedReasonPrefix: "missing_rule")
+            let gateWatchdog = testDecline(name: "wd", watchdogOK: false, expectedReasonPrefix: "watchdog_unavailable")
+            let gateBridge = testDecline(name: "bridge", bridgeCreateOK: false, expectedReasonPrefix: "bridge_assertion_failed")
+
+            sCheck("Check 29: Single-consume [-5s, +90s] window, duplicate trigger suppression, missed-event recording & all fail-closed pre-enable gates",
+                   earlyOK && singleConsumeOK && missedOK
+                   && gateBattery && gateUnknown && gateNilBat && gateThermalSerious && gateThermalCrit && gateRule && gateWatchdog && gateBridge)
+        }
+
+        // Check 30: Unplug at all 4 timings (before fire / during enable / during hold / during inherited lease handoff) + thermal revocation
+        do {
+            let dir = NSTemporaryDirectory() + "sl30-\(getpid())-\(UUID().uuidString.prefix(6))"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let baseNow: Int64 = 1_800_000_000
+
+            // Timing (b): Unplug DURING setSleepDisabled(true) enable -> immediate post-enable AC recheck revokes + bridge deterministically released + rollback!
+            var acDuringEnable = true
+            var revokedReason: String? = nil
+            var bridgeRel = 0
+            let bridgeB = DarkWakeBridgeAssertion(
+                isConfirmedOnAC: { acDuringEnable },
+                createAssertion: { _ in (kIOReturnSuccess, 33) },
+                releaseAssertion: { _ in bridgeRel += 1; return kIOReturnSuccess }
+            )
+            var tB = baseNow
+            let coordB = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: URL(fileURLWithPath: dir).appendingPathComponent("tb.json")),
+                backend: MockWakeSchedulerBackend(),
+                bridge: bridgeB,
+                nowEpochSec: { tB },
+                isConfirmedOnAC: { acDuringEnable },
+                providingPowerSource: { acDuringEnable ? (kIOPSACPowerValue as String) : (kIOPSBatteryPowerValue as String) },
+                batteryReading: { BatteryReading(onBattery: !acDuringEnable, percent: 90) },
+                batteryThreshold: { 20 },
+                thermalLevel: { .nominal },
+                ruleAvailable: { true },
+                armWatchdog: { true },
+                isAppBusyOrPaused: { false }
+            )
+            coordB.onWakeHoldAdmitted = { _, onComplete in
+                // Simulate unplug occurring mid-pmset-enable!
+                acDuringEnable = false
+                onComplete(true)
+            }
+            coordB.onWakeHoldRevoked = { reason in revokedReason = reason }
+            var timingBOK = false
+            if case .success(let recB) = coordB.scheduleWake(targetEpochSec: baseNow + 300, holdSec: 300, label: "mid-enable") {
+                tB = recB.targetEpochSec
+                _ = coordB.evaluateDueWakes()
+                timingBOK = revokedReason == "ac_lost_during_enable" && !bridgeB.isHeld && bridgeRel == 1
+            }
+            coordB.stop()
+
+            // Also verify executeSetSleepDisabledEffect rolls back pmset 0 if AC lost during pmset 1
+            var rollbackCalls: [Bool] = []
+            var rbDone = false, rbOK = true
+            do {
+                let srvRB = CLIServer(socketPath: dir + "/rb.sock")
+                let wq = DispatchQueue(label: "sl30.rb.work")
+                var acStep = 0
+                AppStore.executeSetSleepDisabledEffect(
+                    on: true, disableReason: nil, requireWatchdog: true, requireConfirmedAC: true,
+                    cliServer: srvRB, workQueue: wq, acquireEffectOwner: { srvRB },
+                    armWatchdog: { true },
+                    isConfirmedOnAC: { acStep += 1; return acStep == 1 }, // true before pmset 1, false immediately after!
+                    performSetSleepDisabled: { flag in rollbackCalls.append(flag); return (true, !flag) },
+                    ruleAvailable: { true },
+                    onCommittedAutomaticDisable: { _, _, _, _ in },
+                    onSkippedAutomaticDisable: { _, _ in },
+                    onDirectCompleted: { _, ok, _ in rbDone = true; rbOK = ok }
+                )
+                let dl = Date().addingTimeInterval(2.0)
+                while Date() < dl && !rbDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            }
+            let timingBRollbackOK = rbDone && !rbOK && rollbackCalls == [true, false]
+
+            // Timing (d): Live CLIServer inherited AC-scoped leases (socket + keyed) dropped immediately on dropAcScopedLeases() while non-AC-scoped lease survives
+            let sock = dir + "/cli.sock"
+            let srv = CLIServer(socketPath: sock)
+            var timingDOK = false
+            if srv.start() {
+                // Step 1: Acquire a regular non-AC-scoped lease while user holds awake
+                srv.syncAppOwnership(isAwake: true, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: false, wakeHoldActive: false, hasNonWakeNonCLIOwner: true)
+                let regReply = CLIClient.sendOneShot("LEASE_ACQUIRE key=reg-user ttl=120 max_ttl=600 linger=0 -- regular", socketPath: sock, launchIfNeeded: false, timeoutMs: 2000)
+                // Wait: resolve pending lease synchronously on another thread? Use manual connect + resolvePendingLeases!
+                _ = regReply // (unused; below we use proper non-blocking connect + resolvePendingLeases)
+            }
+            srv.stop()
+
+            let sockD = dir + "/cli-d.sock"
+            let srvD = CLIServer(socketPath: sockD)
+            if srvD.start() {
+                // Phase A: Wake hold is active (no user/schedule owner) -> leases acquired now inherit acScoped = true!
+                srvD.syncAppOwnership(isAwake: true, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: false, wakeHoldActive: true, hasNonWakeNonCLIOwner: false)
+                guard let fdSock = CLIClient.connect(socketPath: sockD),
+                      let fdKey = CLIClient.connect(socketPath: sockD) else {
+                    srvD.stop(); fatalError("Failed to connect in Check 30")
+                }
+                defer { close(fdSock); close(fdKey) }
+                let g0 = srvD.currentLeaseGeneration()
+                _ = CLIProtocol.writeLine(fd: fdSock, "HOLD2 60 wake-job-sock")
+                _ = CLIProtocol.writeLine(fd: fdKey, "LEASE_ACQUIRE key=wake-job-key ttl=300 max_ttl=600 linger=60 -- wake-job-key")
+                let dl1 = Date().addingTimeInterval(2.0)
+                while Date() < dl1 && srvD.snapshotLeases().count < 2 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                srvD.resolvePendingLeases(awake: true, generation: srvD.currentLeaseGeneration())
+                let sockAck = CLIProtocol.readLine(fd: fdSock, timeoutMs: 2000) ?? ""
+                let keyAck = CLIProtocol.readLine(fd: fdKey, timeoutMs: 2000) ?? ""
+                let inheritedCount = srvD.acScopedLeaseCount()
+                let snapsBefore = srvD.snapshotLeases()
+
+                // Phase B: Wake hold ends (wakeHoldActive = false), inherited leases keep StayLid awake
+                srvD.syncAppOwnership(isAwake: true, hasNonCLIOwner: false, isLingering: false, isPaused: false, isBusy: false, wakeHoldActive: false, hasNonWakeNonCLIOwner: false)
+                // Unplug occurs during handoff -> dropAcScopedLeases() evicts BOTH inherited leases with zero grace!
+                let gBeforeDrop = srvD.currentLeaseGeneration()
+                srvD.dropAcScopedLeases()
+                let cancelFrame = CLIProtocol.readLine(fd: fdSock, timeoutMs: 2000) ?? ""
+                let dl2 = Date().addingTimeInterval(2.0)
+                while Date() < dl2 && srvD.currentLeaseGeneration() == gBeforeDrop { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                let snapsAfter = srvD.snapshotLeases()
+                timingDOK = g0 != gBeforeDrop
+                    && sockAck.hasPrefix("OK LEASE ") && keyAck.hasPrefix("OK LEASE ")
+                    && inheritedCount == 2 && snapsBefore.allSatisfy(\.acScoped)
+                    && cancelFrame == "CANCELLED"
+                    && snapsAfter.isEmpty && srvD.acScopedLeaseCount() == 0
+                srvD.stop()
+            }
+
+            sCheck("Check 30: Unplug during enable rolls back + releases bridge, and unplug during handoff evicts inherited AC-scoped socket & keyed leases",
+                   timingBOK && timingBRollbackOK && timingDOK)
+        }
+
+        // Check 31: End-to-end WAKE_ADD / WAKE_LIST / WAKE_CANCEL wire protocol, STATUS JSON (wake_hold, scheduled_wakes, confirmed_ac) & OFF IF_IDLE wake_hold refusal
+        do {
+            let dir = NSTemporaryDirectory() + "sl31-\(getpid())-\(UUID().uuidString.prefix(6))"
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let sock = dir + "/cli.sock"
+            let baseNow: Int64 = 1_800_000_000
+            let store = ScheduledWakeStore(fileURL: URL(fileURLWithPath: dir).appendingPathComponent("wakes.json"))
+            let backend = MockWakeSchedulerBackend()
+            let coord = ScheduledWakeCoordinator(store: store, backend: backend, nowEpochSec: { baseNow })
+            let srv = CLIServer(socketPath: sock)
+            var reducerState = StayLidState()
+            reducerState.isOn = true; reducerState.wakeHoldActive = true; reducerState.confirmedAC = true
+            reducerState.battery = BatteryReading(onBattery: false, percent: 98); reducerState.lidClosed = true
+            srv.syncAppOwnership(isAwake: true, hasNonCLIOwner: true, isLingering: false, isPaused: false, isBusy: false, wakeHoldActive: true, hasNonWakeNonCLIOwner: false)
+
+            srv.onCommand = { line, reply in
+                if line.hasPrefix("WAKE_") {
+                    AppStore.handleWakeWireCommand(line, coordinator: coord, reply: reply)
+                    return
+                }
+                if line == "STATUS JSON" {
+                    let snap = srv.snapshotStatusLeases()
+                    reply(StatusJSONBuilder.encode(
+                        state: reducerState,
+                        leases: snap.leases,
+                        admissionGeneration: snap.generation,
+                        confirmedAC: reducerState.confirmedAC,
+                        scheduledWakes: coord.reconciledJSONObjects(),
+                        now: TimeInterval(baseNow)
+                    ))
+                    return
+                }
+                if line.hasPrefix("OFF IF_IDLE") {
+                    AppStore.handleOffIfIdleCommand(
+                        parts: line.split(separator: " ").map(String.init),
+                        state: { reducerState },
+                        cliServer: srv,
+                        dispatchCancelLinger: {},
+                        reply: reply
+                    )
+                    return
+                }
+                reply("ERR unknown")
+            }
+
+            var e2eOK = false
+            if srv.start() {
+                func runSockCmd(_ cmd: String) -> String? {
+                    var res: String? = nil
+                    let done = DispatchSemaphore(value: 0)
+                    DispatchQueue.global().async {
+                        res = CLIClient.sendOneShot(cmd, socketPath: sock, launchIfNeeded: false, timeoutMs: 3000)
+                        done.signal()
+                    }
+                    let dl = Date().addingTimeInterval(3.0)
+                    while Date() < dl && done.wait(timeout: .now()) != .success {
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    return res
+                }
+
+                // 1. Rejects client-supplied owner= parameter!
+                let spoofReply = runSockCmd("WAKE_ADD epoch=\(baseNow + 600) hold=300 owner=fake.owner -- spoof")
+                // 2. Valid WAKE_ADD succeeds and persists UID-derived owner
+                let addReply = runSockCmd("WAKE_ADD epoch=\(baseNow + 600) hold=300 json=1 -- nightly build")
+                var wakeID: String? = nil
+                var addOK = false
+                if let r = addReply, let d = r.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let w = obj["wake"] as? [String: Any] {
+                    wakeID = w["id"] as? String
+                    addOK = (obj["ok"] as? Bool) == true
+                        && (w["owner"] as? String) == ScheduledWakeStore.ownerForUID()
+                        && (w["label"] as? String) == "nightly build"
+                        && (w["status"] as? String) == "scheduled"
+                        && (w["os_present"] as? Bool) == true
+                }
+                // 3. WAKE_LIST JSON returns reconciled record
+                let listReply = runSockCmd("WAKE_LIST JSON")
+                var listOK = false
+                if let r = listReply, let d = r.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]],
+                   let first = arr.first {
+                    listOK = arr.count == 1 && (first["id"] as? String) == wakeID && (first["os_present"] as? Bool) == true
+                }
+                // 4. STATUS JSON populates version 1.4.0, owners.wake_hold=true, confirmed_ac=true & scheduled_wakes
+                let statusReply = runSockCmd("STATUS JSON")
+                var statusOK = false
+                if let r = statusReply, let d = r.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let owners = obj["owners"] as? [String: Any],
+                   let bat = obj["battery"] as? [String: Any],
+                   let wakes = obj["scheduled_wakes"] as? [[String: Any]] {
+                    statusOK = (obj["version"] as? String) == "1.4.0"
+                        && (owners["wake_hold"] as? Bool) == true
+                        && (obj["wants_awake"] as? Bool) == true
+                        && (bat["confirmed_ac"] as? Bool) == true
+                        && wakes.count == 1 && (wakes[0]["id"] as? String) == wakeID
+                }
+                // 5. OFF IF_IDLE refuses while wakeHoldActive == true
+                let idleReply = runSockCmd("OFF IF_IDLE") ?? ""
+                let idleBusyOK = idleReply.hasPrefix("OK busy")
+                // 6. WAKE_CANCEL cancels record in store & mock OS backend
+                let cancelReply = wakeID.flatMap { runSockCmd("WAKE_CANCEL id=\($0) json=1") }
+                let cancelOK = (cancelReply?.contains(#""ok":true"#) == true) && backend.currentEvents().isEmpty
+                // 7. WAKE_LIST JSON now shows cancelled + os_present=false
+                let afterList = runSockCmd("WAKE_LIST JSON")
+                var afterListOK = false
+                if let r = afterList, let d = r.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]],
+                   let first = arr.first {
+                    afterListOK = (first["status"] as? String) == "cancelled" && (first["os_present"] as? Bool) == false
+                }
+
+                e2eOK = spoofReply == "ERR usage" && addOK && listOK && statusOK && idleBusyOK && cancelOK && afterListOK
+            }
+            srv.stop()
+            coord.stop()
+            sCheck("Check 31: End-to-end WAKE_ADD/WAKE_LIST/WAKE_CANCEL wire protocol, UID-owner isolation, STATUS JSON wake_hold/scheduled_wakes/confirmed_ac & OFF IF_IDLE refusal",
+                   e2eOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

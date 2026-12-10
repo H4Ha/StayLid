@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="platform">
-  <img src="https://img.shields.io/badge/version-v1.3.1-green" alt="version">
+  <img src="https://img.shields.io/badge/version-v1.4.0-green" alt="version">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="license">
 </p>
@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-en-light.png">
-    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.3.1 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
+    <img src="docs/showcase-en-light.png" width="840" alt="StayLid v1.4.0 UI Showcase: Active Timer Ring with Turn Off Screen Now, staylid CLI, and Custom Timer with Until Lid Reopens">
   </picture>
 </p>
 
@@ -89,9 +89,9 @@ Installs both `StayLid.app` into `/Applications` and the `staylid` CLI binary in
 
 ### Download Pre-Built DMG
 
-1. Download **`StayLid_v1.3.1.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.3.1.dmg.sha256`:
+1. Download **`StayLid_v1.4.0.dmg`** (Universal Binary for Apple Silicon & Intel) from **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)**. You can optionally verify the download with `StayLid_v1.4.0.dmg.sha256`:
    ```bash
-   shasum -a 256 -c StayLid_v1.3.1.dmg.sha256
+   shasum -a 256 -c StayLid_v1.4.0.dmg.sha256
    ```
 2. Open the DMG and drag **StayLid.app** into **Applications**.
 3. Launch **StayLid** from Applications or Spotlight.
@@ -172,6 +172,12 @@ staylid lease acquire --key "agent-turn" --ttl 10m --max-ttl 4h --pid "$$" --jso
 staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
 staylid lease release --key "agent-turn" --incarnation "<token>"
 staylid lease list --json
+
+# [Experimental] Schedule an AC-scoped hardware RTC wake (strictly interactive admin auth; zero sudoers expansion)
+staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
+staylid wake --in 4h30m --hold 5m --label "nightly-build"
+staylid wake list --json
+staylid wake cancel <id | --all>
 
 # Direct control & structured status
 staylid status --json
@@ -268,12 +274,12 @@ Disabled by default for security. Enable **URL Automation** in **Settings → Au
 
 All sleep, timer, battery/AC-Only, thermal-guard, manual blackout, unplug reminder, lock-on-lid-close, one-shot, daily schedule, CLI lease ownership, session summary, URL-command, shortcut, and backlight decisions are isolated in a zero-IO pure-Swift core (`Sources/StayLidCore.swift`) and tested on every build:
 
-- **121** deterministic regression checks (`S1`–`S121`, including v1.3 CLI linger cooldown, atomic admission/disable commit, ownerless disable backoff recovery, DST, lease handoff, pause expiry, one-shot, and open-lid display assertion edge cases)
-- **25,000** seeded random traces (**951,132** state transitions) + **131,125** pure-helper & bug-regression property checks (`B1`–`B50`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `parseDurationSeconds`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **63** step invariants (`I1`–`I63`)
-- Three-layer multi-core BFS model checking covers the reducer domains documented in [Verification](docs/VERIFICATION.md#1-step-invariants-i1i63).
-- **45** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery, real Unix domain socket & `MSG_PEEK`/Pipe `readLine` fuzzing, unified `CLILeaseRegistry` dual-expiry/incarnation/grace-floor/crash-bypass semantics, atomic `ownershipGeneration` disable/sleep/`off --if-idle` commit boundaries, generation-bound `SharedPIDWatcher` (`kqueue EVFILT_PROC` + `proc_pidinfo` identity), real-process `staylid watch --tree` & `--pgid` continuity/identity/reused-root/recycled-PGID/256-PID-cap/`coverage_incomplete` checks, `STATUS JSON` schema v1, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `HeroModel` truthfulness, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
+- **129** deterministic regression checks (`S1`–`S129`, including v1.3 CLI linger cooldown, atomic admission/disable commit, ownerless disable backoff recovery, v1.4 `[Experimental]` AC-scoped wake-hold admission/revocation/inherited-lease handoff, DST, lease handoff, pause expiry, one-shot, and open-lid display assertion edge cases)
+- **25,000** seeded random traces (**949,968** state transitions) + **133,648** pure-helper & bug-regression property checks (`B1`–`B53`, including differential oracles for `DailySchedule`, `deadlineForClockTime`, `parseDurationMinutes`, `parseDurationSeconds`, `sanitizeLeaseLabel`, `URLCommand.parse`, `formatRemaining`, and `formatCompactBadge`) across **67** step invariants (`I1`–`I67`)
+- Four-layer multi-core BFS model checking (Layers 3A–3D) covers the reducer domains documented in [Verification](docs/VERIFICATION.md#1-step-invariants-i1i67).
+- **50** offline shell & security integration checks covering sudoers validation, watchdog pipe recovery & `arm() -> Bool` refusal, `SystemPowerWakeMonitor` (`IORegisterForSystemPower`), OS-bounded `DarkWakeBridgeAssertion`, `[Experimental]` `staylid wake` store/quotas/window/unplug-4-timings/wire-protocol checks, real Unix domain socket & `MSG_PEEK`/Pipe `readLine` fuzzing, unified `CLILeaseRegistry` dual-expiry/incarnation/grace-floor/crash-bypass semantics, atomic `ownershipGeneration` disable/sleep/`off --if-idle` commit boundaries, generation-bound `SharedPIDWatcher` (`kqueue EVFILT_PROC` + `proc_pidinfo` identity), real-process `staylid watch --tree` & `--pgid` continuity/identity/reused-root/recycled-PGID/256-PID-cap/`coverage_incomplete` checks, `STATUS JSON` schema v1, fail-closed Cask template, CLI install detection, POSIX shebang/CRLF wrapper fuzzing & symlink inode protection, notification policy & lock-screen category, `HeroModel` truthfulness, `PanelUI` invariants, macOS 11.0 SF Symbols, vnode caching, IOKit vs `pmset` timing, and localization
 
-These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 63 invariants, exact coverage boundaries, and defect log.
+These are automated tests over finite abstractions — **not a mathematical proof** — and the model check covers the pure core rather than macOS system frameworks. See **[docs/VERIFICATION.md](docs/VERIFICATION.md)** for all 67 invariants, exact coverage boundaries, real-hardware graduation matrix, and defect log.
 
 ### Known Limits & Safety Notes
 
@@ -281,6 +287,7 @@ These are automated tests over finite abstractions — **not a mathematical proo
 - **Watchdog Scope**: The on-demand `--watchdog` child restores normal sleep via `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` and restores dimmed brightness if the main StayLid process crashes or receives `kill -9`, provided the passwordless sudoers rule is intact. It cannot help if both processes are terminated together (for example `killall -9 StayLid`, since both share the process name) or during a kernel panic / forced power loss — in those cases reopen StayLid or run `sudo pmset -a disablesleep 0`. Your saved restorable user preference is kept for the next launch unless the timer expired or a battery/thermal guard applies.
 - **Low-Battery Override**: Low-battery protection runs only while StayLid is open; if you choose **Enable Anyway** at or below the threshold, protection stays bypassed until you plug in or charge above the threshold.
 - **Private macOS Frameworks**: Backlight dimming relies on Apple's private `DisplayServices` framework, and optional **Lock on Lid Close** relies on `SACLockScreenImmediate` in `login.framework`. If a future macOS release changes either API, StayLid still prevents sleep, shows a notice when brightness control is unavailable, and hides the lock toggle automatically if locking is unavailable.
+- **Experimental Hardware RTC Scheduled Wake (`staylid wake`, `[Experimental]`)**: Schedules typed absolute UTC `kIOPMAutoWakeOrPowerOn` events using strictly interactive administrator authorization (zero sudoers expansion beyond `disablesleep 0/1`, never `pmset relative wake`), enforces horizon (`+2m`..`+30d`), hold (`1m`..`60m`, default `5m`), per-UID cap (`8` active wakes), and machine-wide headroom (`< 900` OS events), evaluates due wakes at most once inside `[-5s, +90s]` (marking later events `missed`), and requires positive AC confirmation (`kIOPSACPowerValue`, rejecting battery and unknown `nil` power sources), nominal/fair thermals, watchdog arming, and an OS-bounded 10s `kIOPMAssertNetworkClientActive` bridge before enabling `SleepDisabled`. AC scope is continuously enforced across both the `--hold` window and any CLI leases inherited under that wake hold. **Documented OS limits:** FileVault full shutdown (`poweron`) stops at pre-boot unlock before any user session runs; a fully logged-out LoginWindow session wakes hardware without running user-session `StayLid.app`; a locked logged-in session runs user processes without Touch ID/unlocked-only Keychain or GUI prompts, and Wi-Fi/VPN reconnect typically adds 3–15 s. Remains marked `[Experimental]` until real Apple Silicon hardware evidence is recorded across all 9 graduation cases in `docs/VERIFICATION.md`.
 - **External-Display Clamshell Mode**: When macOS already turns off the built-in panel (lid closed with an external monitor connected), StayLid leaves display brightness alone.
 
 ---
@@ -320,11 +327,11 @@ StayLid/
 │   └── bench.sh                       # Read-only live CPU, memory & idle-wakeup benchmark
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 117 regressions, 25k-trace fuzzer, B1–B50 props & 3A/3B/3C multi-core BFS
-│       └── shell_checks.swift         # 41 shell, CLI socket/lease/kqueue/JSON, CLI detect/fuzz, HeroModel, notifications & IOKit checks
+│       ├── main.swift                 # 129 regressions, 25k-trace fuzzer, B1–B53 props & 3A–3D multi-core BFS
+│       └── shell_checks.swift         # 50 shell, wake/bridge/power, CLI socket/lease/kqueue/JSON, CLI detect/fuzz, HeroModel, notifications & IOKit checks
 ├── docs/
-│   ├── AGENTS.md                      # CLI lease, linger, JSON status, hooks & URL automation guide for AI agents
-│   ├── VERIFICATION.md                # 63 invariants, 3A/3B/3C coverage boundaries & defect log
+│   ├── AGENTS.md                      # CLI lease, linger, experimental wake, JSON status, hooks & URL automation guide for AI agents
+│   ├── VERIFICATION.md                # 67 invariants, 3A–3D coverage boundaries, graduation matrix & defect log
 │   ├── wordmark-{light,dark}.svg      # Official StayLid vector wordmarks
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg

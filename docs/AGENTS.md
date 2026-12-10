@@ -132,6 +132,10 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
 | `staylid lease list [--json]` | List active socket & keyed leases | `0` ok, `1` error, `2` usage |
+| `staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake at an explicit-timezone ISO-8601 instant (interactive admin auth; horizon `+2m`..`+30d`, hold `1m`..`60m`, max `8` active/UID) | `0` scheduled, `1` error/cancelled, `2` usage |
+| `staylid wake --in <dur> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake after `<dur>` (e.g. `4h30m`, `2d`; horizon `+2m`..`+30d`, hold `1m`..`60m`) | `0` scheduled, `1` error/cancelled, `2` usage |
+| `staylid wake list [--json]` | `[Experimental]` List scheduled wakes reconciled with read-only `IOPMCopyScheduledPowerEvents()` (does not auto-launch) | `0` ok, `1` error, `2` usage |
+| `staylid wake cancel <id \| --all> [--json]` | `[Experimental]` Cancel one or all scheduled wakes for the current UID (interactive admin auth; does not auto-launch) | `0` cancelled, `1` error, `2` usage |
 | `staylid version` | Print `StayLid <version>` | `0` |
 
 ### Parsing `staylid status --json` (Schema v1)
@@ -139,7 +143,7 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 ```json
 {
   "schema_version": 1,
-  "version": "1.3.1",
+  "version": "1.4.0",
   "status": "active",
   "display_phase": "on",
   "wants_awake": true,
@@ -193,6 +197,33 @@ Optional keys when active:
 - `timer_remaining_sec`: integer seconds remaining on a manual timer (or `null`).
 - `disable_recovery`: `{ "reason": "cli", "attempt": 1, "retry_in_sec": 2 }` when an automatic disable failed after all owners left and StayLid is executing bounded backoff retries (never silently promoted to `user_held: true`).
 - `coverage_incomplete`: active-lease snapshot boolean (`true` if any active watch lease found an eligible process beyond 256, encountered a `libproc` enumeration error, or lost process-watch coverage to a `kqueue` error); the affected active lease entry in `leases` (and `staylid lease list --json`) also includes `"coverage_incomplete": true`.
+- `owners.wake_hold`: `true` while an AC-scoped scheduled wake hold is active (also surfaced as `wake_hold=1` in one-line `staylid status`). Any CLI lease acquired while only a wake hold owns awake state inherits `"ac_scoped": true` and is revoked immediately if AC power is lost or becomes unknown.
+- `scheduled_wakes`: array of `[Experimental]` scheduled wake records for the current UID (`id`, `target_epoch_sec`, `target_iso8601`, `hold_sec`, `label`, `owner`, `status`: `scheduled|fired|missed|declined|cancelled`, `reason`, `created_at`, `resolved_at`, `os_present`).
+
+### [Experimental] Hardware RTC Scheduled Wake (`staylid wake`)
+
+> **Experimental Status:** `staylid wake` is explicitly marked **`[Experimental]`** in v1.4.0. It uses strictly interactive administrator authorization per schedule/cancel action (zero sudoers expansion beyond `disablesleep 0/1`, never `pmset relative wake`) and will not graduate from experimental until backed by a trusted privileged component and recorded real-hardware Apple Silicon evidence across all 9 cases in `docs/VERIFICATION.md`.
+
+```bash
+# Schedule an AC-scoped wake at an explicit-timezone ISO-8601 instant or relative duration
+staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
+staylid wake --in 4h30m --hold 5m --label "nightly-build"
+
+# Inspect scheduled wakes (reconciled with read-only IOPMCopyScheduledPowerEvents)
+staylid wake list --json
+
+# Cancel one or all scheduled wakes owned by the current UID
+staylid wake cancel wake-1a2b3c4d5e6f
+staylid wake cancel --all
+```
+
+- **Bounds & quotas:** Horizon `+2m` (`120s`) to `+30d` (`2,592,000s`); `--hold` `1m` (`60s`) to `60m` (`3600s`, default `5m`); max `8` active `.scheduled` wakes per UID (`owner` is always derived from peer UID `io.github.h4ha.staylid.uid.<uid>`, never client-supplied); machine-wide headroom guard `< 900` total OS power events.
+- **Single-consume narrow window (`[-5s, +90s]`):** Evaluated from either a `wallDeadline` timer or `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`). Each `.scheduled` record is consumed at most once via atomic disk persistence before acting; events past `+90s` are marked `missed` rather than firing hours late.
+- **Fail-closed AC-scoped hold:** Declines (recording `status: "declined"` and leaving `SleepDisabled` untouched) if positive AC power (`kIOPSACPowerValue`) is not confirmed (rejecting battery AND unknown `providing == nil`), battery is unreadable when threshold > 0, thermal state is `serious` or `critical`, sudoers rule is missing, crash-recovery watchdog fails to arm, or the OS-bounded 10s `kIOPMAssertNetworkClientActive` DarkWake bridge fails. Continuous AC checks revoke both the wake hold and any inherited `ac_scoped` CLI leases immediately on unplug, unknown power source, thermal trip, manual Off, or exit.
+- **Documented macOS readiness boundaries:**
+  - **FileVault full shutdown (`poweron`):** Hard OS limit — macOS stops at pre-boot unlock; no user session or `StayLid.app` runs (hardware power-on still occurs).
+  - **Logged-out session (LoginWindow):** Hard OS limit — hardware wake occurs, but no user-session `StayLid.app` runs.
+  - **Locked logged-in session:** User processes run, but Touch ID / unlocked-only Keychain items and GUI prompts are unavailable; Wi-Fi/VPN reconnect typically adds 3–15 seconds.
 
 ### Parsing one-line `staylid status`
 
@@ -281,7 +312,9 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1` 
 | `ERR expired` | `lease acquire` / `renew` | Lease sliding or hard TTL expired before acknowledgement or renewal | Acquire a new lease if work continues |
 | `ERR transition_retry` / `ERR timeout` | Lease acquire / `HOLD` | Enable handshake timed out while StayLid was mid-transition | Retry once after ~1 second |
 | `ERR superseded` | `lease acquire` | A concurrent `acquire` with the same `--key` superseded this pending handshake | Use the newer incarnation token |
-| `StayLid is not running.` | `status` / `off` / `lease list\|renew\|release` stderr | No reply received (app not running or socket connect/write/read failure) | Treat state as unavailable; `run`/`watch`/`lease acquire` auto-launch when needed |
+| `ERR invalid_timestamp` / `ERR horizon_too_short` / `ERR horizon_too_long` / `ERR invalid_hold` | `wake` | Ambiguous/invalid ISO-8601 timestamp (missing explicit TZ), horizon outside `+2m`..`+30d`, or `--hold` outside `1m`..`60m` | Pass an explicit-TZ ISO-8601 timestamp or valid `--in` duration within bounds |
+| `ERR wake_quota_exceeded` / `ERR os_wake_quota` | `wake` | Per-UID active wake quota (`8`) or machine-wide headroom (`900`) reached | Inspect `staylid wake list --json` and cancel unneeded entries |
+| `StayLid is not running.` | `status` / `off` / `lease list\|renew\|release` / `wake list\|cancel` stderr | No reply received (app not running or socket connect/write/read failure) | Treat state as unavailable; `run`/`watch`/`lease acquire`/`wake --at\|--in` auto-launch when needed |
 
 ---
 
