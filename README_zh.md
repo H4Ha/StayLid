@@ -162,7 +162,7 @@ cd StayLid
 staylid run -- xcodebuild -scheme App build
 staylid run --label "备份" --linger 2m -- rsync -av ~/Data /Volumes/Backup
 
-# 跟随已有进程、后代进程树或进程组直到全部退出后自动释放（kqueue EVFILT_PROC + 进程启动时间校验；零缓冲）
+# 监视单个 PID，或尽力跟踪进程树或进程组。已观测的进程退出或离开范围后，立即释放租约。
 staylid watch 12345 --label "模型训练"
 staylid watch --tree 12345 --label "构建树"
 staylid watch --pgid 12345 --label "工作进程组"
@@ -185,7 +185,7 @@ staylid toggle
 staylid version
 ```
 
-任务租约支持最多 32 个并行套接字与具名租约共享引用计数：最后一个租约正常退出时自动进入可配置的退出缓冲期（默认 `60s`，可在 **设置 → 自动化 → CLI 冷却缓冲** 调整或传 `--linger 0` 跳过），防止多轮 AI Agent 在相邻命令间隙意外合盖休眠；而崩溃、超时或绑定进程退出会立刻绕过缓冲。`staylid watch --tree <pid>` 与 `staylid watch --pgid <pgid>` 基于 Darwin `kqueue`（`NOTE_EXIT | NOTE_FORK`）与 `libproc` 提供同 UID 尽力而为（best-effort）连续性跟踪，单次上限 256 个进程（触顶或枚举失败时会向 stderr 输出警告并在 `staylid status --json` 中标记 `coverage_incomplete: true`）；调用 `setsid`/`setpgid` 脱离进程组或双次 fork 守护进程请改用 `staylid lease` 或 `staylid run`。用户随时可以手动点击关闭接管，且纯命令行会话绝不会在重启后变成永久手动开启。若在无电池的台式 Mac 上使用命令行 `on` / `run` / `watch` / `lease`，请先将「低电量暂停」设为「关」以免因读不到电池状态而按安全策略拒绝。
+任务租约支持最多 32 个并行套接字与具名租约共享引用计数：最后一个租约正常退出时自动进入可配置的退出缓冲期（默认 `60s`，可在 **设置 → 自动化 → CLI 冷却缓冲** 调整或传 `--linger 0` 跳过），防止多轮 AI Agent 在相邻命令间隙意外合盖休眠；而崩溃、超时或绑定进程退出会立刻绕过缓冲。`staylid watch --tree <pid>` 和 `staylid watch --pgid <pgid>` 尽力跟踪最多 256 个同 UID 进程。发现第 257 个符合条件的进程或枚举失败时，会输出警告并标记覆盖不完整。进程在被发现前脱离，或进程组成员交接时未观测到重叠，都可能漏跟踪。对于分离运行的工作进程，请使用由任务主动管理的 `staylid lease`，或用 `staylid run` 运行会等待这些进程结束的监督程序。用户随时可以手动点击关闭接管，且纯命令行会话绝不会在重启后变成永久手动开启。若在无电池的台式 Mac 上使用命令行 `on` / `run` / `watch` / `lease`，请先将「低电量暂停」设为「关」以免因读不到电池状态而按安全策略拒绝。
 
 ### 省心的生命周期管理
 - **重启、注销与升级自动恢复**：遇到系统重启、注销或应用升级替换时，退出前先安全恢复正常休眠，下次启动 StayLid 时自动还原可恢复的手动会话（自动跳过已过期定时并遵守电量/温控保护；一次性开盖关、纯日程与纯命令行会话不会在重启后变成永久手动常亮）。在 macOS 13+ 上开启「开机自动启动」即可自动衔接；macOS 11–12 需自行加入登录项或手动打开。
@@ -270,7 +270,7 @@ staylid version
 
 - **121** 项确定性回归检查（`S1`–`S121`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
 - **25,000** 组固定种子随机轨迹（**951,132** 次状态转移）+ **131,125** 次纯函数与历史缺陷属性测试（`B1`–`B50`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **63** 条步进不变量（`I1`–`I63`）
-- **2,359,856** 个抽象核心状态（**155,662,672** 次转移）的三层多核位压缩 BFS 模型检验：**3A** v1.0.2 域（**73,074** 状态）、**3B** v1.1 温控/仅插电/重启恢复域（**1,601,986** 状态）、以及 **3C** v1.3.0 组合域，直接覆盖每日日程、CLI 租约、退出缓冲期、无主关闭退避恢复、单次合盖、主动息屏、休眠唤醒、定时与重试耗尽（**684,796** 状态含 **1,148** 缓冲态与 **96,720** 恢复态 / **23,968,804** 次转移，`stuck=0`，`lingerAutoOffStuck=0`）
+- 三层多核 BFS 模型检验覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i63)。
 - **45** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、统一 `CLILeaseRegistry` 双过期/代际令牌/缓冲下限/崩溃绕过语义、原子 `ownershipGeneration` 关闭/休眠/`off --if-idle` 提交边界、代际绑定 `SharedPIDWatcher`（`kqueue EVFILT_PROC` + `proc_pidinfo` 身份验证）、真实进程 `staylid watch --tree` 与 `--pgid` 连续性/身份校验/复用根 PID 与复用 PGID 防护/256 上限与 `coverage_incomplete` 报告、`STATUS JSON` v1、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。63 条不变量、三层覆盖边界以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。

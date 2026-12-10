@@ -50,10 +50,12 @@ staylid watch --tree "$PID" --label "build-tree"
 staylid watch --pgid "$PGID" --label "worker-group"
 ```
 
+Start `watch` outside the target tree or process group if its caller will wait for the watcher to finish.
+
 - **Single PID (`staylid watch <pid>`):** Uses `kqueue EVFILT_PROC` (`NOTE_EXIT`) with `proc_pidinfo` start-time identity verification so PID reuse cannot hold the wrong process.
 - **Descendant tree (`staylid watch --tree <pid>` or `staylid watch <pid> --tree`):** Best-effort same-UID continuity using Darwin `kqueue` (`EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`) + `libproc` (`proc_listchildpids`, `proc_pidinfo`) with a register → scan → rescan protocol. Verifies live `ProcessIdentity`, same-UID, and `pbi_ppid == parent.pid` before and after knote registration; retains already-tracked descendants after parent exit/reparenting; and never rediscovers through an exited or recycled root PID.
-- **Process group (`staylid watch --pgid <pgid>`):** Best-effort same-UID continuity for members that remain in `<pgid>` (`proc_listpgrppids` + `pbi_pgid == pgid` + `ProcessIdentity` + `EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`). Requires at least one live same-UID member on attach, drops members that exit or leave the group (`setsid`/`setpgid`), and exits as soon as original group continuity drains to empty without adopting a recycled PGID.
-- **Honest Darwin limits & 256-PID cap:** macOS `kqueue` does not support `NOTE_TRACK` / `NOTE_CHILD`, and `NOTE_FORK` hints may be coalesced before a snapshot runs. Both `--tree` and `--pgid` enforce a same-UID filter and a hard cap of **256** tracked PIDs: hitting the cap or a `libproc` enumeration error emits a stderr warning and marks `coverage_incomplete: true` in `staylid status --json` and `staylid lease list --json`. Processes that call `setsid` / `setpgid` leave `--pgid` scope, and detached double-fork workers require `staylid lease` or `staylid run`.
+- **Process group (`staylid watch --pgid <pgid>`):** Best-effort same-UID continuity for members that remain in `<pgid>` (`proc_listpgrppids` + `pbi_pgid == pgid` + `ProcessIdentity` + `EVFILT_PROC` `NOTE_EXIT | NOTE_FORK`) using observed member overlap (macOS has no immutable process-group generation token). Attaching requires a live same-UID member. The watcher drops members that leave and stops when it can no longer confirm overlap with a previously tracked member. A full membership handoff between observations can end the watch early.
+- **Honest Darwin limits & 256-PID cap:** macOS `kqueue` does not support `NOTE_TRACK` / `NOTE_CHILD`, and `NOTE_FORK` hints may be coalesced before a snapshot runs. Both `--tree` and `--pgid` enforce a same-UID filter and a hard cap of **256** tracked PIDs: finding an eligible process beyond 256, encountering a `libproc` enumeration error, or losing process-watch coverage to a `kqueue` error emits a stderr warning and marks `coverage_incomplete: true` in active-lease snapshots from `staylid status --json` and `staylid lease list --json`. Processes that call `setsid` / `setpgid` leave `--pgid` scope. For detached workers, use a cooperative `staylid lease` or run a supervisor that waits for them.
 - **Zero-grace release:** `--tree` and `--pgid` cannot be combined (exit `2`). Because an observed process/tree/group exit has unknown termination cause, `staylid watch` always closes the lease socket directly for zero linger grace (while still validating `--linger` syntax).
 
 ### Why leases and linger prevent mid-session sleep
@@ -124,8 +126,8 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid off` | Unconditionally turn off and restore normal sleep, or clear a safety pause (does not auto-launch) | `0` `OK ...`, `1` error |
 | `staylid toggle` | Toggle StayLid on or off | `0` `OK ...`, `1` error |
 | `staylid run [--label NAME] [--linger DUR] -- <cmd> [args...]` | Hold awake lease while `<cmd>` runs | `<cmd>` exit code (`128 + sig` on signal); `1` lease rejected; `2` usage; `126`/`127` exec error |
-| `staylid watch <pid> [--tree] [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` (or best-effort same-UID descendant tree with `--tree`, 256-PID cap) exits (`pid > 1`; zero grace) | `0` exited, `1` watch/lease error, `2` usage |
-| `staylid watch --pgid <pgid> [--label NAME] [--linger DUR]` | Hold awake lease while original same-UID process group `<pgid>` stays non-empty (best-effort, 256-PID cap, zero grace; `setsid`/`setpgid` members leave scope) | `0` group empty, `1` attach/lease error, `2` usage |
+| `staylid watch <pid> [--tree] [--label NAME] [--linger DUR]` | Hold awake lease until `<pid>` (or best-effort same-UID descendant tree with `--tree`, 256-PID cap) exits (`pid > 1`; zero grace) | `0` exited, `1` watch/lease error, `2` usage, `128 + signal` on signal |
+| `staylid watch --pgid <pgid> [--label NAME] [--linger DUR]` | Hold awake lease while original same-UID process group `<pgid>` stays non-empty (best-effort, 256-PID cap, zero grace; `setsid`/`setpgid` members leave scope) | `0` group empty, `1` attach/lease error, `2` usage, `128 + signal` on signal |
 | `staylid lease acquire --key K [--label NAME] [--ttl DUR] [--max-ttl DUR] [--pid PID] [--linger DUR] [--json]` | Acquire/replace keyed session lease (`--id` alias for `--key`) | `0` acquired, `1` error, `2` usage |
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
@@ -190,7 +192,7 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 Optional keys when active:
 - `timer_remaining_sec`: integer seconds remaining on a manual timer (or `null`).
 - `disable_recovery`: `{ "reason": "cli", "attempt": 1, "retry_in_sec": 2 }` when an automatic disable failed after all owners left and StayLid is executing bounded backoff retries (never silently promoted to `user_held: true`).
-- `coverage_incomplete`: top-level boolean (`true` if any active watch lease hit the 256-PID cap or a `libproc` enumeration error); the affected lease entry in `leases` (and `staylid lease list --json`) also includes `"coverage_incomplete": true`.
+- `coverage_incomplete`: active-lease snapshot boolean (`true` if any active watch lease found an eligible process beyond 256, encountered a `libproc` enumeration error, or lost process-watch coverage to a `kqueue` error); the affected active lease entry in `leases` (and `staylid lease list --json`) also includes `"coverage_incomplete": true`.
 
 ### Parsing one-line `staylid status`
 
