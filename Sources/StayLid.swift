@@ -2444,16 +2444,42 @@ enum CLIClient {
 
     static func runExecHelper() -> Never {
         let args = CommandLine.arguments
-        guard args.count >= 3, let errFD = Int32(args[2]), errFD >= 0 else { _exit(126) }
-        guard args.count >= 5, args[1] == execHelperFlag, args[3] == "--" else {
+        guard args.count >= 4, let errFD = Int32(args[2]), errFD >= 0, let gateFD = Int32(args[3]), gateFD >= 0 else { _exit(126) }
+        guard args.count >= 6, args[1] == execHelperFlag, args[4] == "--" else {
             writeExecError(EINVAL, to: errFD)
+            _ = close(gateFD)
             _ = close(errFD)
             _exit(126)
         }
         let fl = fcntl(errFD, F_GETFD)
-        if fl >= 0 { _ = fcntl(errFD, F_SETFD, fl | FD_CLOEXEC) }
+        guard fl >= 0, fcntl(errFD, F_SETFD, fl | FD_CLOEXEC) == 0 else {
+            writeExecError(errno, to: errFD)
+            _ = close(gateFD)
+            _ = close(errFD)
+            _exit(126)
+        }
+        let gfl = fcntl(gateFD, F_GETFD)
+        guard gfl >= 0, fcntl(gateFD, F_SETFD, gfl | FD_CLOEXEC) == 0 else {
+            writeExecError(errno, to: errFD)
+            _ = close(gateFD)
+            _ = close(errFD)
+            _exit(126)
+        }
 
-        let cmdArgs = Array(args[4...])
+        // Wait for parent's one-byte acknowledgment after group setup and launch-signal drain.
+        // EOF before acknowledgment signals parent-side cancellation (do not exec target).
+        var ack: UInt8 = 0
+        while true {
+            let n = Darwin.read(gateFD, &ack, 1)
+            if n == 1 { break }
+            if n < 0 && errno == EINTR { continue }
+            _ = close(gateFD)
+            _ = close(errFD)
+            _exit(0)
+        }
+        _ = close(gateFD)
+
+        let cmdArgs = Array(args[5...])
         var cArgs: [UnsafeMutablePointer<CChar>?] = cmdArgs.map { strdup($0) }
         cArgs.append(nil)
         if let file = cArgs[0] {
@@ -2475,6 +2501,7 @@ enum CLIClient {
         socketPath: String = CLIProtocol.defaultSocketPath,
         launchIfNeeded: Bool = true,
         onBeforeSpawn: (() -> Void)? = nil,
+        onAfterSpawnBeforeAck: ((pid_t) -> Void)? = nil,
         onChildStarted: ((pid_t) -> Void)? = nil
     ) -> Int32 {
         guard let cmdName = cmdArgs.first else { return 2 }
@@ -2514,6 +2541,17 @@ enum CLIClient {
         let forwardedSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
         var savedActions: [(Int32, sigaction)] = []
         savedActions.reserveCapacity(forwardedSignals.count)
+        var savedChldAction: sigaction? = nil
+        do {
+            var oldChld = sigaction()
+            var dflChld = sigaction()
+            dflChld.__sigaction_u.__sa_handler = SIG_DFL
+            sigemptyset(&dflChld.sa_mask)
+            dflChld.sa_flags = 0
+            if sigaction(SIGCHLD, &dflChld, &oldChld) == 0 {
+                savedChldAction = oldChld
+            }
+        }
         supervisedChildInForegroundGroup = 0
         supervisedSignalWriteFD = sigPipe[1]
         for sig in forwardedSignals {
@@ -2534,6 +2572,9 @@ enum CLIClient {
         defer {
             for (sig, var oldAct) in savedActions {
                 _ = sigaction(sig, &oldAct, nil)
+            }
+            if var oldChld = savedChldAction {
+                _ = sigaction(SIGCHLD, &oldChld, nil)
             }
             supervisedChildInForegroundGroup = 0
             supervisedSignalWriteFD = -1
@@ -2586,9 +2627,20 @@ enum CLIClient {
         }
         var errReadFD = errPipe[0]
         var errWriteFD = errPipe[1]
+        var gatePipe: [Int32] = [-1, -1]
+        guard Darwin.pipe(&gatePipe) == 0 else {
+            fputs("Could not create launch gate pipe: \(String(cString: strerror(errno)))\n", stderr)
+            close(errReadFD); close(errWriteFD)
+            close(fd)
+            return 1
+        }
+        var gateReadFD = gatePipe[0]
+        var gateWriteFD = gatePipe[1]
         defer {
             if errReadFD >= 0 { close(errReadFD) }
             if errWriteFD >= 0 { close(errWriteFD) }
+            if gateReadFD >= 0 { close(gateReadFD) }
+            if gateWriteFD >= 0 { close(gateWriteFD) }
         }
         let rDfl = fcntl(errReadFD, F_GETFD)
         if rDfl >= 0 { _ = fcntl(errReadFD, F_SETFD, rDfl | FD_CLOEXEC) }
@@ -2604,6 +2656,18 @@ enum CLIClient {
             let wDfl = fcntl(errWriteFD, F_GETFD)
             if wDfl >= 0 { _ = fcntl(errWriteFD, F_SETFD, wDfl | FD_CLOEXEC) }
         }
+        let gwDfl = fcntl(gateWriteFD, F_GETFD)
+        if gwDfl >= 0 { _ = fcntl(gateWriteFD, F_SETFD, gwDfl | FD_CLOEXEC) }
+        if gateReadFD < 3 {
+            let moved = fcntl(gateReadFD, F_DUPFD_CLOEXEC, 3)
+            if moved >= 0 {
+                close(gateReadFD)
+                gateReadFD = moved
+            }
+        } else {
+            let grDfl = fcntl(gateReadFD, F_GETFD)
+            if grDfl >= 0 { _ = fcntl(gateReadFD, F_SETFD, grDfl | FD_CLOEXEC) }
+        }
 
         var fileActions: posix_spawn_file_actions_t? = nil
         guard posix_spawn_file_actions_init(&fileActions) == 0 else {
@@ -2612,8 +2676,9 @@ enum CLIClient {
             return 1
         }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
-        guard posix_spawn_file_actions_addinherit_np(&fileActions, errWriteFD) == 0 else {
-            fputs("Could not configure error pipe inheritance.\n", stderr)
+        guard posix_spawn_file_actions_addinherit_np(&fileActions, errWriteFD) == 0,
+              posix_spawn_file_actions_addinherit_np(&fileActions, gateReadFD) == 0 else {
+            fputs("Could not configure spawn pipe inheritance.\n", stderr)
             close(fd)
             return 1
         }
@@ -2635,7 +2700,7 @@ enum CLIClient {
             return 1
         }
 
-        let helperArgv = [launcherPath, execHelperFlag, String(errWriteFD), "--"] + cmdArgs
+        let helperArgv = [launcherPath, execHelperFlag, String(errWriteFD), String(gateReadFD), "--"] + cmdArgs
         var cArgv: [UnsafeMutablePointer<CChar>?] = helperArgv.map { strdup($0) }
         cArgv.append(nil)
         defer {
@@ -2645,6 +2710,7 @@ enum CLIClient {
         var childPID: pid_t = 0
         let spawnErr = posix_spawn(&childPID, launcherPath, &fileActions, &spawnAttr, &cArgv, _staylidGetEnviron().pointee)
         close(errWriteFD); errWriteFD = -1
+        close(gateReadFD); gateReadFD = -1
         if spawnErr != 0 || childPID <= 1 {
             let err = spawnErr != 0 ? spawnErr : EACCES
             fputs("Could not execute \(cmdName): \(String(cString: strerror(err)))\n", stderr)
@@ -2656,7 +2722,33 @@ enum CLIClient {
             supervisedChildInForegroundGroup = 1
         }
 
-        let kq = kqueue()
+        onAfterSpawnBeforeAck?(childPID)
+
+        // Drain signals queued across posix_spawn before releasing the launcher to execvp.
+        let postSpawnSignals = readPendingSignals()
+        if let first = postSpawnSignals.first {
+            close(gateWriteFD); gateWriteFD = -1
+            var cancelStatus: Int32 = 0
+            while true {
+                let r = waitpid(childPID, &cancelStatus, 0)
+                if r < 0 && errno == EINTR { continue }
+                break
+            }
+            supervisedChildInForegroundGroup = 0
+            close(fd)
+            return first.sig > 0 ? (128 + first.sig) : 1
+        }
+
+        // Release launcher to invoke execvp now that foreground-group dedup is active.
+        var ackByte: UInt8 = 1
+        while true {
+            let wn = Darwin.write(gateWriteFD, &ackByte, 1)
+            if wn < 0 && errno == EINTR { continue }
+            break
+        }
+        close(gateWriteFD); gateWriteFD = -1
+
+        var kq = kqueue()
         defer { if kq >= 0 { close(kq) } }
         if kq >= 0 {
             let kfl = fcntl(kq, F_GETFD)
@@ -2667,7 +2759,10 @@ enum CLIClient {
                 Darwin.kevent(ident: UInt(childPID), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
             ]
             var zero = timespec(tv_sec: 0, tv_nsec: 0)
-            _ = kevent(kq, &changes, Int32(changes.count), nil, 0, &zero)
+            if kevent(kq, &changes, Int32(changes.count), nil, 0, &zero) != 0 {
+                close(kq)
+                kq = -1
+            }
         }
 
         var activeChildPID: pid_t = childPID
@@ -2675,6 +2770,7 @@ enum CLIClient {
         var execErrBuf = [UInt8]()
         var execConfirmed = false
         var childReaped = false
+        var waitFailed = false
         var childStatus: Int32 = 0
         var notifiedChildStarted = false
 
@@ -2690,7 +2786,12 @@ enum CLIClient {
                     activeChildPID = 0
                     return
                 }
-                if r < 0 && errno == EINTR { continue }
+                if r == 0 { return }
+                if errno == EINTR { continue }
+                waitFailed = true
+                childReaped = true
+                supervisedChildInForegroundGroup = 0
+                activeChildPID = 0
                 return
             }
         }
@@ -2735,17 +2836,22 @@ enum CLIClient {
         var kqEvents = [Darwin.kevent](repeating: Darwin.kevent(), count: 4)
         while !(childReaped && !execPipeOpen) {
             drainErrPipe()
+            reapIfExited()
+            if waitFailed { break }
             if execConfirmed && !notifiedChildStarted && !childReaped && activeChildPID > 1 {
                 notifiedChildStarted = true
                 onChildStarted?(activeChildPID)
             }
-            reapIfExited()
             forwardPendingSignals()
             reapIfExited()
-            if childReaped && !execPipeOpen { break }
+            if waitFailed || (childReaped && !execPipeOpen) { break }
             if kq >= 0 {
                 let n = kevent(kq, nil, 0, &kqEvents, Int32(kqEvents.count), nil)
-                if n < 0 && errno == EINTR { continue }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    close(kq)
+                    kq = -1
+                }
             } else {
                 var pfds = [pollfd(fd: sigPipe[0], events: Int16(POLLIN), revents: 0)]
                 if execPipeOpen && errReadFD >= 0 {
@@ -2753,6 +2859,11 @@ enum CLIClient {
                 }
                 _ = Darwin.poll(&pfds, nfds_t(pfds.count), 10)
             }
+        }
+
+        if waitFailed {
+            close(fd)
+            return 1
         }
 
         if execErrBuf.count >= MemoryLayout<Int32>.size {
@@ -3618,6 +3729,7 @@ final class AppStore: NSObject, ObservableObject {
         disableReason: OffReason?,
         cliServer: CLIServer,
         workQueue: DispatchQueue,
+        acquireEffectOwner: @escaping () -> AnyObject?,
         armWatchdog: @escaping () -> Void,
         performSetSleepDisabled: @escaping (Bool) -> (ok: Bool, confirmedEnabled: Bool),
         ruleAvailable: @escaping () -> Bool,
@@ -3628,6 +3740,8 @@ final class AppStore: NSObject, ObservableObject {
         let isAutomaticNonSafetyDisable = !on && (disableReason == .cli || disableReason == .timer || disableReason == .schedule || disableReason == .lidOpened)
         let expectedOwnershipGen = cliServer.currentOwnershipGeneration()
         workQueue.async {
+            guard let effectOwner = acquireEffectOwner() else { return }
+            defer { withExtendedLifetime(effectOwner) {} }
             if on { armWatchdog() }
             if isAutomaticNonSafetyDisable {
                 switch cliServer.tryCommitAutomaticDisable(expectedGeneration: expectedOwnershipGen) {
@@ -3843,6 +3957,7 @@ final class AppStore: NSObject, ObservableObject {
                 disableReason: disableReason,
                 cliServer: cliServer,
                 workQueue: workQueue,
+                acquireEffectOwner: { [weak self] in self },
                 armWatchdog: { [weak self] in self?.watchdog.arm() },
                 performSetSleepDisabled: { flag in
                     let ok = Privileged.setSleepDisabled(flag)

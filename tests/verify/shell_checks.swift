@@ -742,6 +742,7 @@ enum ShellChecks {
                             disableReason: disableReason,
                             cliServer: srv,
                             workQueue: harnessWorkQueue,
+                            acquireEffectOwner: { srv },
                             armWatchdog: {},
                             performSetSleepDisabled: { flag in
                                 if !flag {
@@ -992,7 +993,7 @@ enum ShellChecks {
                         }
                     }
                     let preReply = sendOffIfIdleAsync()
-                    let preRefused = (preReply?.hasPrefix("OK busy ") == true) && srv.currentDisableCommitPhase() == .idle
+                    let preRefused = preFD >= 0 && srv.checkIdleBoundary().activeCount == 1 && (preReply?.hasPrefix("OK busy ") == true) && !srv.reserveIdleOff(expectedGeneration: genBeforePre) && srv.currentDisableCommitPhase() == .idle
                     if preFD >= 0 { close(preFD); preFD = -1 }
                     _ = waitUntil { srv.checkIdleBoundary().activeCount == 0 }
 
@@ -1303,6 +1304,7 @@ enum ShellChecks {
                 func runCase(
                     cmdArgs: [String],
                     onBeforeSpawn: (() -> Void)? = nil,
+                    onAfterSpawnBeforeAck: ((pid_t) -> Void)? = nil,
                     onChild: ((pid_t) -> Void)? = nil
                 ) -> (Int32, CLIServer.LeaseReleaseDisposition, TimeInterval?) {
                     var exitCode: Int32 = -1
@@ -1317,6 +1319,7 @@ enum ShellChecks {
                             socketPath: sock,
                             launchIfNeeded: false,
                             onBeforeSpawn: onBeforeSpawn,
+                            onAfterSpawnBeforeAck: onAfterSpawnBeforeAck,
                             onChildStarted: onChild
                         )
                         DispatchQueue.main.async { exitCode = code; done = true }
@@ -1352,14 +1355,21 @@ enum ShellChecks {
                 let r126 = runCase(cmdArgs: [nonExec])
                 runExecErrOK = r127.0 == 127 && r127.1 == .none && r127.2 == nil
                     && r126.0 == 126 && r126.1 == .none && r126.2 == nil
-                // (c) Terminal interrupt at launch (si_pid == 0 before child starts) MUST NOT be dropped; aborts without launching or releasing
+                // (c) Terminal interrupt at launch (before spawn AND after spawn / before parent ack) MUST abort without exec or RELEASE
                 let launchMarker = dir + "/should-not-exist"
                 let rLaunchInt = runCase(
                     cmdArgs: ["/bin/sh", "-c", "touch '\(launchMarker)'"],
                     onBeforeSpawn: { CLIClient.injectSupervisedSignalForTesting(SIGINT, senderPID: 0) }
                 )
+                let postSpawnMarker = dir + "/should-not-exist-post-spawn"
+                let rPostSpawnInt = runCase(
+                    cmdArgs: ["/bin/sh", "-c", "touch '\(postSpawnMarker)'"],
+                    onAfterSpawnBeforeAck: { _ in CLIClient.injectSupervisedSignalForTesting(SIGINT, senderPID: 0) }
+                )
                 let launchIntOK = rLaunchInt.0 == (128 + SIGINT) && rLaunchInt.1 == .none && rLaunchInt.2 == nil
                     && !FileManager.default.fileExists(atPath: launchMarker)
+                    && rPostSpawnInt.0 == (128 + SIGINT) && rPostSpawnInt.1 == .none && rPostSpawnInt.2 == nil
+                    && !FileManager.default.fileExists(atPath: postSpawnMarker)
                 // Directed signal sent to supervisor itself MUST be forwarded to child (no RELEASE)
                 let rFwdTerm = runCase(cmdArgs: ["/bin/sleep", "30"], onChild: { _ in
                     _ = Darwin.kill(getpid(), SIGTERM)
