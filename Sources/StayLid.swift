@@ -5192,7 +5192,12 @@ final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
 
     init(
         executablePathProvider: @escaping () -> String? = { nil },
-        adminRunner: @escaping (String, String) -> String? = { script, prompt in Privileged.runAsAdmin(script, prompt: prompt) },
+        adminRunner: @escaping (String, String) -> String? = { script, prompt in
+            let result = run("/usr/bin/osascript", ["-e", Privileged.appleScriptSource(script, prompt: prompt)])
+            guard result.status != 0 else { return nil }
+            let message = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return message.hasSuffix("(-128)") ? "cancel" : ScheduledWakeStore.sanitizeReason(message)
+        },
         uidProvider: @escaping () -> uid_t = { getuid() }
     ) {
         self.executablePathProvider = executablePathProvider
@@ -5667,11 +5672,13 @@ final class ScheduledWakeStore {
         guard Self.persistedEpochRange.contains(targetEpochSec) else { return .invalidTimestamp }
         if holdSec < Self.minHoldSec || holdSec > Self.maxHoldSec { return .invalidHoldDuration }
         lock.lock()
+        let totalActiveLifecycleCount = records.lazy.filter({ Self.isActiveLifecycleStatus($0.status) }).count
         let ownerActiveAny = records.filter { $0.owner == owner && Self.isActiveLifecycleStatus($0.status) }
         let ownerQuota = ownerActiveAny.filter { Self.countsTowardQuota($0.status) }
         lock.unlock()
         if ownerActiveAny.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .duplicateTarget }
         if ownerQuota.count >= Self.maxActivePerUID { return .quotaExceeded }
+        if totalActiveLifecycleCount >= Self.maxLoadedActiveRecords { return .quotaExceeded }
         return nil
     }
 
@@ -5686,6 +5693,9 @@ final class ScheduledWakeStore {
         let ownerQuota = ownerActiveAny.filter { Self.countsTowardQuota($0.status) }
         if ownerActiveAny.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .failure(.duplicateTarget) }
         if ownerQuota.count >= Self.maxActivePerUID { return .failure(.quotaExceeded) }
+        guard records.lazy.filter({ Self.isActiveLifecycleStatus($0.status) }).count < Self.maxLoadedActiveRecords else {
+            return .failure(.quotaExceeded)
+        }
 
         let previous = records
         let rec = ScheduledWakeRecord(
@@ -5761,6 +5771,9 @@ final class ScheduledWakeStore {
         let ownerQuota = ownerActiveAny.filter { Self.countsTowardQuota($0.status) }
         if ownerActiveAny.contains(where: { $0.targetEpochSec == targetEpochSec }) { return .failure(.duplicateTarget) }
         if ownerQuota.count >= Self.maxActivePerUID { return .failure(.quotaExceeded) }
+        guard records.lazy.filter({ Self.isActiveLifecycleStatus($0.status) }).count < Self.maxLoadedActiveRecords else {
+            return .failure(.quotaExceeded)
+        }
         let previous = records
         let rec = ScheduledWakeRecord(
             id: Self.mintWakeID(),
@@ -6051,6 +6064,7 @@ final class ScheduledWakeCoordinator {
     private var reservingRecordID: String?
     private var activeHoldRecordID: String?
     private var evaluationGeneration: UInt64 = 0
+    private var cancelAllInProgress = false
     private var evaluationPermitted: Bool
     private var isStopped = false
     private let timerQueue = DispatchQueue(label: "staylid.wake.coordinator")
@@ -6121,11 +6135,11 @@ final class ScheduledWakeCoordinator {
 
     @discardableResult
     func reconcileWithOSInventory() -> Bool {
-        guard let snap = backend.copyScheduledPowerEventsSnapshot() else { return false }
+        guard let snap = backend.copyScheduledPowerEventsSnapshot(), snap.decodeFailureCount == 0 else { return false }
         let res = store.reconcileWithOSInventory(
             owner: owner,
             osEvents: snap.events,
-            inventoryComplete: snap.decodeFailureCount == 0,
+            inventoryComplete: true,
             nowEpochSec: nowEpochSec()
         )
         lock.lock()
@@ -6187,15 +6201,18 @@ final class ScheduledWakeCoordinator {
             break
         }
 
-        // Require readable OS inventory and exact OS identity confirmation BEFORE promoting `.pendingAdd` -> `.scheduled`.
+        // Require complete OS inventory and exact OS identity confirmation BEFORE promoting `.pendingAdd` -> `.scheduled`.
         guard let confirmSnap = backend.copyScheduledPowerEventsSnapshot() else {
             _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: "os_inventory_unavailable")
             return .failure(.osInventoryUnavailable)
         }
+        guard confirmSnap.decodeFailureCount == 0 else {
+            _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: "os_inventory_incomplete")
+            return .failure(.backendFailed("os_inventory_incomplete"))
+        }
         guard confirmSnap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) else {
-            let reason = confirmSnap.decodeFailureCount > 0 ? "os_inventory_incomplete" : "os_confirmation_missing"
-            _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: reason)
-            return .failure(.backendFailed(reason))
+            _ = store.updatePendingReason(id: pendingRec.id, owner: owner, reason: "os_confirmation_missing")
+            return .failure(.backendFailed("os_confirmation_missing"))
         }
 
         switch store.promotePendingAdd(id: pendingRec.id, owner: owner) {
@@ -6293,6 +6310,17 @@ final class ScheduledWakeCoordinator {
     func cancelAllWakes() -> Result<[ScheduledWakeRecord], WakeScheduleError> {
         // 1. Revoke any active consumed local hold AND abort any in-flight `.reserved` reservation.
         lock.lock()
+        guard !cancelAllInProgress else {
+            lock.unlock()
+            return .failure(.backendFailed("cancel_all_in_progress"))
+        }
+        cancelAllInProgress = true
+        defer {
+            lock.lock()
+            cancelAllInProgress = false
+            lock.unlock()
+            rearmWallTimer()
+        }
         let activeID = activeHoldRecordID
         let reservingID = reservingRecordID
         if activeID != nil {
@@ -6347,7 +6375,6 @@ final class ScheduledWakeCoordinator {
                 case .failure(let bErr):
                     let mapped = Self.mapBackendError(bErr)
                     _ = store.updatePendingReason(id: rec.id, owner: owner, reason: mapped.wireCode)
-                    rearmWallTimer()
                     if !cancelledRecords.isEmpty {
                         let remainingIDs = localPending[idx...].map(\.id)
                         return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: remainingIDs, reason: mapped.wireCode))
@@ -6359,7 +6386,6 @@ final class ScheduledWakeCoordinator {
             }
             switch store.markCancelled(id: rec.id, owner: owner, reason: "user_cancelled", nowEpochSec: nowEpochSec()) {
             case .failure(let err):
-                rearmWallTimer()
                 if !cancelledRecords.isEmpty {
                     let remainingIDs = localPending[idx...].map(\.id)
                     return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: remainingIDs, reason: err.wireCode))
@@ -6378,7 +6404,6 @@ final class ScheduledWakeCoordinator {
             switch backend.cancelWake(targetEpochSec: epoch, owner: owner) {
             case .failure(let bErr):
                 let mapped = Self.mapBackendError(bErr)
-                rearmWallTimer()
                 if !cancelledRecords.isEmpty {
                     return .failure(.partialCancelFailed(cancelledIDs: cancelledRecords.map(\.id), failedIDs: ["os-\(epoch)"], reason: mapped.wireCode))
                 }
@@ -6390,20 +6415,16 @@ final class ScheduledWakeCoordinator {
 
         // 7. Confirm complete OS inventory (zero decode failures) and absence of all owned wake events before reporting success.
         guard let postSnap = backend.copyScheduledPowerEventsSnapshot() else {
-            rearmWallTimer()
             return .failure(.osInventoryUnavailable)
         }
         if postSnap.decodeFailureCount > 0 {
-            rearmWallTimer()
             return .failure(.backendFailed("os_inventory_incomplete"))
         }
         let stillPresent = postSnap.events.contains { $0.owner == owner && $0.type == ownedType }
         if stillPresent {
-            rearmWallTimer()
             return .failure(.backendFailed("os_absence_unconfirmed"))
         }
 
-        rearmWallTimer()
         return .success(cancelledRecords)
     }
 
@@ -6500,8 +6521,9 @@ final class ScheduledWakeCoordinator {
         let alreadyTrusted = trustedRecordIDs.contains(rec.id)
         lock.unlock()
         if alreadyTrusted { return true }
-        // Attempt one-time reconciliation against OS inventory in case the app restarted before evaluation.
+        // Attempt one-time reconciliation against complete OS inventory in case the app restarted before evaluation.
         if let snap = backend.copyScheduledPowerEventsSnapshot(),
+           snap.decodeFailureCount == 0,
            snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: rec.targetEpochSec, owner: rec.owner) }) {
             lock.lock()
             trustedRecordIDs.insert(rec.id)
@@ -6540,12 +6562,14 @@ final class ScheduledWakeCoordinator {
         }
 
         // 3. Durable once-only `.reserved` claim BEFORE creating watchdog or bridge.
-        guard case .success(let reserved) = store.reserveRecord(id: rec.id, owner: owner, nowEpochSec: claimNow) else {
+        lock.lock()
+        guard !isStopped, evaluationPermitted, !cancelAllInProgress,
+              case .success(let reserved) = store.reserveRecord(id: rec.id, owner: owner, nowEpochSec: claimNow) else {
+            lock.unlock()
             return nil
         }
-        lock.lock()
         trustedRecordIDs.remove(rec.id)
-        let stillActiveForReserve = !isStopped && evaluationPermitted && reservingRecordID == nil && activeHoldRecordID == nil
+        let stillActiveForReserve = reservingRecordID == nil && activeHoldRecordID == nil
         if stillActiveForReserve {
             reservingRecordID = rec.id
         }
@@ -6770,7 +6794,7 @@ final class ScheduledWakeCoordinator {
     func rearmWallTimer() {
         lock.lock()
         wakeWallTimer?.cancel(); wakeWallTimer = nil
-        guard !isStopped, evaluationPermitted, let earliest = store.earliestScheduledTarget(forOwner: owner) else {
+        guard !isStopped, evaluationPermitted, !cancelAllInProgress, let earliest = store.earliestScheduledTarget(forOwner: owner) else {
             lock.unlock()
             return
         }
@@ -6783,7 +6807,7 @@ final class ScheduledWakeCoordinator {
             self.dispatchMain { [weak self] in
                 guard let self = self else { return }
                 self.lock.lock()
-                let valid = !self.isStopped && self.evaluationPermitted && self.evaluationGeneration == gen
+                let valid = !self.isStopped && self.evaluationPermitted && !self.cancelAllInProgress && self.evaluationGeneration == gen
                 self.lock.unlock()
                 guard valid else { return }
                 _ = self.evaluateDueWakes()
@@ -7424,19 +7448,19 @@ final class AppStore: NSObject, ObservableObject {
                     }
                     return
                 }
-                // Recheck both window bounds, current admission ID, AC, battery, and thermal AFTER watchdog arming, immediately before mutator.
-                if let abortRes = wakeAdmissionCheck?() {
-                    Log.write("🔌 Refused AC-scoped SleepDisabled enable after watchdog arming: \(abortRes)")
-                    DispatchQueue.main.async {
-                        onWakePreEnableAbort?(abortRes)
-                        onDirectCompleted(true, false, true)
-                    }
-                    return
-                }
                 if requireConfirmedAC && !isConfirmedOnAC() {
                     Log.write("🔌 Refused AC-scoped SleepDisabled enable: AC power not confirmed before enable")
                     DispatchQueue.main.async {
                         onWakePreEnableAbort?(.declined("ac_lost_before_enable"))
+                        onDirectCompleted(true, false, true)
+                    }
+                    return
+                }
+                // Recheck both window bounds, current admission ID, AC, battery, and thermal AFTER watchdog arming and AC check, immediately before mutator.
+                if let abortRes = wakeAdmissionCheck?() {
+                    Log.write("🔌 Refused AC-scoped SleepDisabled enable after watchdog arming: \(abortRes)")
+                    DispatchQueue.main.async {
+                        onWakePreEnableAbort?(abortRes)
                         onDirectCompleted(true, false, true)
                     }
                     return
@@ -7775,9 +7799,9 @@ final class AppStore: NSObject, ObservableObject {
             workQueue.async { [weak self] in
                 guard let s = self, s.watchdog.hasWriter, s.wakeCoordinator.currentActiveHoldRecordID == nil, Power.sleepConfirmedEnabled else { return }
                 s.watchdogGateLock.lock()
-                let stillSafe = s.watchdogAllowedToDisarm && s.watchdogDisarmGen == disarmGen
-                s.watchdogGateLock.unlock()
-                guard stillSafe, s.wakeCoordinator.currentActiveHoldRecordID == nil else { return }
+                defer { s.watchdogGateLock.unlock() }
+                guard s.watchdogAllowedToDisarm, s.watchdogDisarmGen == disarmGen,
+                      s.wakeCoordinator.currentActiveHoldRecordID == nil else { return }
                 s.watchdog.disarm()
             }
         } else {
@@ -7840,6 +7864,11 @@ final class AppStore: NSObject, ObservableObject {
             let capturedThreshold = state.batteryThreshold
             let wakePreCheck: (() -> ScheduledWakeCoordinator.WakeAdmissionResult?)? = isWakeHoldEnable ? { [weak self] in
                 guard let self = self, let rec = capturedWakeRecord else { return .declined("cancelled_before_enable") }
+                let snap = Power.powerSnapshot()
+                guard snap.confirmedAC else { return .declined("ac_lost_before_enable") }
+                if capturedThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
+                let therm = Power.wakeThermalLevel
+                if therm.rawValue > ThermalLevel.fair.rawValue { return .declined("thermal_\(therm)") }
                 guard self.wakeCoordinator.isCurrentActiveWake(rec.id) else { return .declined("cancelled_before_enable") }
                 let wallNow = self.wakeCoordinator.nowWallSec()
                 if wallNow > Double(rec.targetEpochSec + ScheduledWakeStore.windowLateSec) {
@@ -7848,11 +7877,6 @@ final class AppStore: NSObject, ObservableObject {
                 if wallNow < Double(rec.targetEpochSec - ScheduledWakeStore.windowEarlySec) {
                     return .declined("before_window")
                 }
-                let snap = Power.powerSnapshot()
-                guard snap.confirmedAC else { return .declined("ac_lost_before_enable") }
-                if capturedThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
-                let therm = Power.wakeThermalLevel
-                if therm.rawValue > ThermalLevel.fair.rawValue { return .declined("thermal_\(therm)") }
                 return nil
             } : nil
             let postScopeCheck: (() -> Bool)? = isWakeHoldEnable ? { [weak self] in

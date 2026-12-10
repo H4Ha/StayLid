@@ -3839,10 +3839,40 @@ enum ShellChecks {
             }
             if let d = try? JSONEncoder().encode(overActRecs) { try? d.write(to: overActURL) }
             let overActLoaded = ScheduledWakeStore(fileURL: overActURL)
+            // 8-scheduled + 1-reserved accepted journal (9 active): convert 1 scheduled -> reserved (now 7 scheduled + 2 reserved = 9 active) ->
+            // writer MUST refuse a 10th active record so reload never rejects the journal, and reload preserves all 9 records!
+            let cap9URL = URL(fileURLWithPath: dir).appendingPathComponent("cap9.json")
+            var cap9Recs: [ScheduledWakeRecord] = (0..<8).map { i in
+                ScheduledWakeRecord(id: String(format: "wake-c9s%03d", i), targetEpochSec: baseNow + Int64(600 + i * 600), holdSec: 60, label: "s\(i)", owner: ScheduledWakeStore.ownerForUID(), status: .scheduled, reason: nil, createdAt: baseNow, resolvedAt: nil)
+            }
+            cap9Recs.append(ScheduledWakeRecord(id: "wake-c9r000", targetEpochSec: baseNow + 9000, holdSec: 60, label: "r0", owner: ScheduledWakeStore.ownerForUID(), status: .reserved, reason: nil, createdAt: baseNow, resolvedAt: baseNow))
+            if let d = try? JSONEncoder().encode(cap9Recs) { try? d.write(to: cap9URL) }
+            let cap9Store = ScheduledWakeStore(fileURL: cap9URL)
+            let cap9LoadedInit = cap9Store.allRecords().count == 9
+            let cap9ReservedOne: Bool = {
+                if case .success(let r) = cap9Store.reserveRecord(id: "wake-c9s000", owner: ScheduledWakeStore.ownerForUID(), nowEpochSec: baseNow) {
+                    return r.status == .reserved
+                }
+                return false
+            }()
+            let cap9ValRefused = cap9Store.validateAdd(targetEpochSec: baseNow + 12_000, holdSec: 60, owner: ScheduledWakeStore.ownerForUID(), nowEpochSec: baseNow) == .quotaExceeded
+            let cap9PendRefused: Bool = {
+                if case .failure(.quotaExceeded) = cap9Store.createPendingAdd(targetEpochSec: baseNow + 12_000, holdSec: 60, label: "ten", owner: ScheduledWakeStore.ownerForUID(), nowEpochSec: baseNow) { return true }
+                return false
+            }()
+            let cap9AddRefused: Bool = {
+                if case .failure(.quotaExceeded) = cap9Store.addValidatedRecord(targetEpochSec: baseNow + 12_000, holdSec: 60, label: "ten", owner: ScheduledWakeStore.ownerForUID(), nowEpochSec: baseNow) { return true }
+                return false
+            }()
+            let cap9Reloaded = ScheduledWakeStore(fileURL: cap9URL).allRecords()
+            let cap9ReloadOK = cap9LoadedInit && cap9ReservedOne && cap9ValRefused && cap9PendRefused && cap9AddRefused
+                && cap9Reloaded.count == 9 && cap9Reloaded.filter({ $0.status == .reserved }).count == 2 && cap9Reloaded.filter({ $0.status == .scheduled }).count == 7
+
             let persistedGuardOK = badLoaded.allRecords().isEmpty
                 && dupOSLoaded.allRecords().isEmpty
                 && overHistLoaded.allRecords().isEmpty
                 && overActLoaded.allRecords().isEmpty
+                && cap9ReloadOK
                 && !ScheduledWakeStore.validPersistedRecord(badRec)
                 && !ScheduledWakeStore.validPersistedRecord(badHoldRec)
                 && !ScheduledWakeStore.validPersistedRecord(badLabelRec)
@@ -4079,6 +4109,7 @@ enum ShellChecks {
             let delayWQ = DispatchQueue(label: "sl29.delay91.work")
             let workerGate = DispatchSemaphore(value: 0)
             var stepDuringWatchdog: (() -> Void)? = nil
+            var stepDuringACSample: (() -> Void)? = nil
             delayCoord.onWakeHoldAdmitted = { rec, onComplete in
                 delayWQ.async { _ = workerGate.wait(timeout: .now() + 2.0) }
                 AppStore.executeSetSleepDisabledEffect(
@@ -4096,7 +4127,7 @@ enum ShellChecks {
                     onWakePreEnableAbort: { abortRes in onComplete(abortRes); delayDone = true },
                     cliServer: delaySrv, workQueue: delayWQ, acquireEffectOwner: { delaySrv },
                     armWatchdog: { stepDuringWatchdog?(); return true },
-                    isConfirmedOnAC: { true },
+                    isConfirmedOnAC: { stepDuringACSample?(); return true },
                     performSetSleepDisabled: { _ in pmsetCalledAfter91 = true; return (true, false) },
                     ruleAvailable: { true },
                     onCommittedAutomaticDisable: { _, _, _, _ in },
@@ -4107,12 +4138,17 @@ enum ShellChecks {
             var workerDelay91OK = false
             var workerBackStepOK = false
             var workerCancelDuringWdOK = false
+            var workerACStepClockOK = false
+            var workerACRevokeIDOK = false
             if case .success(let wDel) = delayCoord.scheduleWake(targetEpochSec: baseNow + 300, holdSec: 60, label: "delay91"),
                case .success(let wBack) = delayCoord.scheduleWake(targetEpochSec: baseNow + 600, holdSec: 60, label: "backstep"),
-               case .success(let wCanWd) = delayCoord.scheduleWake(targetEpochSec: baseNow + 900, holdSec: 60, label: "can-wd") {
+               case .success(let wCanWd) = delayCoord.scheduleWake(targetEpochSec: baseNow + 900, holdSec: 60, label: "can-wd"),
+               case .success(let wACStep) = delayCoord.scheduleWake(targetEpochSec: baseNow + 1200, holdSec: 60, label: "ac-step"),
+               case .success(let wACRev) = delayCoord.scheduleWake(targetEpochSec: baseNow + 1500, holdSec: 60, label: "ac-rev") {
                 // (a) +90 -> +91 forward step during armWatchdog
                 delayWall = Double(wDel.targetEpochSec) + 90.0
                 stepDuringWatchdog = { delayWall = Double(wDel.targetEpochSec) + 91.0 }
+                stepDuringACSample = nil
                 _ = delayCoord.evaluateDueWakes()
                 workerGate.signal()
                 let dl = Date().addingTimeInterval(2.0)
@@ -4124,6 +4160,7 @@ enum ShellChecks {
                 delayDone = false
                 delayWall = Double(wBack.targetEpochSec)
                 stepDuringWatchdog = { delayWall = Double(wBack.targetEpochSec) - 10.0 }
+                stepDuringACSample = nil
                 _ = delayCoord.evaluateDueWakes()
                 workerGate.signal()
                 let dlB = Date().addingTimeInterval(2.0)
@@ -4135,12 +4172,37 @@ enum ShellChecks {
                 delayDone = false
                 delayWall = Double(wCanWd.targetEpochSec)
                 stepDuringWatchdog = { delayCoord.invalidateActiveHold(forID: wCanWd.id) }
+                stepDuringACSample = nil
                 _ = delayCoord.evaluateDueWakes()
                 workerGate.signal()
                 let dlC = Date().addingTimeInterval(2.0)
                 while Date() < dlC && !delayDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
                 let recC = ScheduledWakeStore(fileURL: delayURL).allRecords().first(where: { $0.id == wCanWd.id })
                 workerCancelDuringWdOK = delayDone && !pmsetCalledAfter91 && recC?.status == .declined && recC?.reason == "cancelled_before_enable"
+
+                // (d) clock steps past +90s inside isConfirmedOnAC() AFTER armWatchdog, before final predicate -> zero mutator calls!
+                delayDone = false
+                delayWall = Double(wACStep.targetEpochSec) + 90.0
+                stepDuringWatchdog = nil
+                stepDuringACSample = { delayWall = Double(wACStep.targetEpochSec) + 91.0 }
+                _ = delayCoord.evaluateDueWakes()
+                workerGate.signal()
+                let dlD = Date().addingTimeInterval(2.0)
+                while Date() < dlD && !delayDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                let recD = ScheduledWakeStore(fileURL: delayURL).allRecords().first(where: { $0.id == wACStep.id })
+                workerACStepClockOK = delayDone && !pmsetCalledAfter91 && recD?.status == .missed && recD?.reason == "missed_window"
+
+                // (e) ID revoked inside isConfirmedOnAC() AFTER armWatchdog, before final predicate -> zero mutator calls!
+                delayDone = false
+                delayWall = Double(wACRev.targetEpochSec)
+                stepDuringWatchdog = nil
+                stepDuringACSample = { delayCoord.invalidateActiveHold(forID: wACRev.id) }
+                _ = delayCoord.evaluateDueWakes()
+                workerGate.signal()
+                let dlE = Date().addingTimeInterval(2.0)
+                while Date() < dlE && !delayDone { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                let recE = ScheduledWakeStore(fileURL: delayURL).allRecords().first(where: { $0.id == wACRev.id })
+                workerACRevokeIDOK = delayDone && !pmsetCalledAfter91 && recE?.status == .declined && recE?.reason == "cancelled_before_enable"
             }
             delayCoord.stop()
 
@@ -4291,9 +4353,9 @@ enum ShellChecks {
             let gateBridge = testDecline(name: "bridge", bridgeCreateOK: false, expectedReasonPrefix: "bridge_assertion_failed")
             let gateBusy = testDecline(name: "busy", busyOrPaused: true, expectedReasonPrefix: "app_busy_or_paused")
 
-            sCheck("Check 29: Single-instance gate, fractional [-5s,+90s] window, durable .reserved->.fired, post-watchdog +91/backstep/cancel abort, untrusted JSON refusal, reentrancy, write failures, stop invalidation & all decline gates",
+            sCheck("Check 29: Single-instance gate, fractional [-5s,+90s] window, durable .reserved->.fired, post-watchdog/post-AC +91/backstep/cancel abort, untrusted JSON refusal, reentrancy, write failures, stop invalidation & all decline gates",
                    earlyOK && singleConsumeOK && exact90OK && missedOK && stopOK && singleInstanceGateOK
-                   && workerDelay91OK && workerBackStepOK && workerCancelDuringWdOK
+                   && workerDelay91OK && workerBackStepOK && workerCancelDuringWdOK && workerACStepClockOK && workerACRevokeIDOK
                    && forgedRejectedOK && postClaimFailOK && writeFailReserveOK && writeFailTermOK
                    && gateBattery && gateUnknown && gateNilBat && gateThermalSerious && gateThermalCrit && gateRule && gateWatchdog && gateBridge && gateBusy)
         }
@@ -4809,6 +4871,66 @@ enum ShellChecks {
             }()
             postAddNilCoord.stop()
 
+            // Incomplete OS snapshot CONTAINING the matching event:
+            // Must keep record `.pendingAdd` through post-add confirmation AND reconciliation, and reject due-time partial trust,
+            // until complete OS inventory (`decodeFailureCount == 0`) is available!
+            let incMatchURL = URL(fileURLWithPath: dir).appendingPathComponent("inc-match.json")
+            let incMatchInner = MockWakeSchedulerBackend(nowEpochSec: { baseNow })
+            final class PostAddIncompleteMatchBackend: WakeSchedulerBackend {
+                let inner: MockWakeSchedulerBackend
+                var forceIncomplete = false
+                init(_ inner: MockWakeSchedulerBackend) { self.inner = inner }
+                func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+                    guard let s = inner.copyScheduledPowerEventsSnapshot() else { return nil }
+                    guard forceIncomplete else { return s }
+                    return OSScheduledPowerEventsSnapshot(rawCount: s.rawCount + 1, events: s.events, decodeFailureCount: 1)
+                }
+                func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+                    let res = inner.scheduleWake(targetEpochSec: targetEpochSec, owner: owner)
+                    if case .success = res { forceIncomplete = true }
+                    return res
+                }
+                func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+                    inner.cancelWake(targetEpochSec: targetEpochSec, owner: owner)
+                }
+            }
+            let incMatchWrapper = PostAddIncompleteMatchBackend(incMatchInner)
+            let incMatchCoord = ScheduledWakeCoordinator(store: ScheduledWakeStore(fileURL: incMatchURL), backend: incMatchWrapper, nowEpochSec: { baseNow }, dispatchMain: { $0() })
+            let incAddRes = incMatchCoord.scheduleWake(targetEpochSec: baseNow + 600, holdSec: 300, label: "inc-match")
+            let incAddRefusedPending: Bool = {
+                guard case .failure(.backendFailed("os_inventory_incomplete")) = incAddRes else { return false }
+                return incMatchCoord.store.allRecords().first?.status == .pendingAdd
+            }()
+            // Reconciliation with incomplete snapshot (still containing matching event) MUST return false and keep `.pendingAdd`!
+            let incReconSkipped = !incMatchCoord.reconcileWithOSInventory()
+                && incMatchCoord.store.allRecords().first?.status == .pendingAdd
+            // Complete inventory -> reconciliation now returns true and promotes `.pendingAdd` -> `.scheduled`!
+            incMatchWrapper.forceIncomplete = false
+            let incReconPromoted = incMatchCoord.reconcileWithOSInventory()
+                && incMatchCoord.store.allRecords().first?.status == .scheduled
+            incMatchCoord.stop()
+            // Due-time trust check (`isRecordTrusted`) MUST also reject an incomplete snapshot even when it contains the matching event!
+            let incTrustURL = URL(fileURLWithPath: dir).appendingPathComponent("inc-trust.json")
+            let incTrustRec = ScheduledWakeRecord(id: "wake-inctrst1", targetEpochSec: baseNow + 600, holdSec: 60, label: "inc-trust", owner: ourOwner, status: .scheduled, reason: nil, createdAt: baseNow, resolvedAt: nil)
+            if let d = try? JSONEncoder().encode([incTrustRec]) { try? d.write(to: incTrustURL) }
+            let incTrustBackend = MockWakeSchedulerBackend(nowEpochSec: { baseNow })
+            incTrustBackend.seedEvents([OSScheduledPowerEvent(timeEpochSec: baseNow + 600, type: kIOPMAutoWakeOrPowerOn as String, owner: ourOwner)])
+            incTrustBackend.extraRawUnparsedEntries = 1
+            var incTrustAdmitted = false
+            let incTrustCoord = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: incTrustURL), backend: incTrustBackend,
+                nowEpochSec: { baseNow + 600 }, isConfirmedOnAC: { true }, providingPowerSource: { kIOPSACPowerValue as String },
+                batteryReading: { BatteryReading(onBattery: false, percent: 100) }, thermalLevel: { .nominal },
+                ruleAvailable: { true }, armWatchdog: { true }, isAppBusyOrPaused: { false }, dispatchMain: { $0() }
+            )
+            incTrustCoord.onWakeHoldAdmitted = { _, done in incTrustAdmitted = true; done(.accepted) }
+            _ = incTrustCoord.evaluateDueWakes()
+            let incTrustDeclined = !incTrustAdmitted
+                && incTrustCoord.store.allRecords().first(where: { $0.id == incTrustRec.id })?.status == .declined
+                && incTrustCoord.store.allRecords().first(where: { $0.id == incTrustRec.id })?.reason == "unverified_record"
+            incTrustCoord.stop()
+            let incompleteMatchOK = incAddRefusedPending && incReconSkipped && incReconPromoted && incTrustDeclined
+
             // Cancel-all during `.reserved` gap (after durable reservation, before activeHoldRecordID is set) ->
             // transitions `.reserved` to `.cancelled`, blocks in-flight worker from starting a hold!
             let resGapURL = URL(fileURLWithPath: dir).appendingPathComponent("res-gap.json")
@@ -4846,6 +4968,58 @@ enum ShellChecks {
                     && recGap?.status == .cancelled && resGapBackend.currentEvents().isEmpty
             }
             resGapCoord.stop()
+
+            // Inverse-order cancel-all race: evaluateDueWakes() runs during cancelAllWakes()'s initial OS-inventory read
+            // (AFTER cancelReservedRecords sweep, BEFORE markAllPendingCancel) -> nested evaluation MUST NOT reserve/admit, target ends `.cancelled`!
+            let invGapURL = URL(fileURLWithPath: dir).appendingPathComponent("inv-gap.json")
+            var invGapNow = baseNow
+            let invGapInner = MockWakeSchedulerBackend(nowEpochSec: { invGapNow })
+            final class CancelAllReadHookBackend: WakeSchedulerBackend {
+                let inner: MockWakeSchedulerBackend
+                var onCopySnapshot: (() -> Void)? = nil
+                init(_ inner: MockWakeSchedulerBackend) { self.inner = inner }
+                func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+                    if let hook = onCopySnapshot {
+                        onCopySnapshot = nil
+                        hook()
+                    }
+                    return inner.copyScheduledPowerEventsSnapshot()
+                }
+                func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+                    inner.scheduleWake(targetEpochSec: targetEpochSec, owner: owner)
+                }
+                func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
+                    inner.cancelWake(targetEpochSec: targetEpochSec, owner: owner)
+                }
+            }
+            let invGapBackend = CancelAllReadHookBackend(invGapInner)
+            var invGapAdmitted = false
+            var nestedEvalOutcomes: [ScheduledWakeCoordinator.EvaluationOutcome] = []
+            let invGapCoord = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: invGapURL), backend: invGapBackend,
+                bridge: DarkWakeBridgeAssertion(isConfirmedOnAC: { true }, createAssertion: { _ in (kIOReturnSuccess, 76) }, releaseAssertion: { _ in kIOReturnSuccess }),
+                nowEpochSec: { invGapNow }, isConfirmedOnAC: { true }, providingPowerSource: { kIOPSACPowerValue as String },
+                batteryReading: { BatteryReading(onBattery: false, percent: 100) }, thermalLevel: { .nominal },
+                ruleAvailable: { true }, armWatchdog: { true }, isAppBusyOrPaused: { false }, dispatchMain: { $0() }
+            )
+            invGapCoord.onWakeHoldAdmitted = { _, done in invGapAdmitted = true; done(.accepted) }
+            var inverseCancelRaceOK = false
+            if case .success(let wInv) = invGapCoord.scheduleWake(targetEpochSec: baseNow + 300, holdSec: 300, label: "inv-gap") {
+                invGapNow = wInv.targetEpochSec
+                invGapBackend.onCopySnapshot = {
+                    nestedEvalOutcomes = invGapCoord.evaluateDueWakes()
+                }
+                let invRes = invGapCoord.cancelAllWakes()
+                let invSucceeded: Bool = {
+                    if case .success(let list) = invRes { return list.contains(where: { $0.id == wInv.id }) }
+                    return false
+                }()
+                let recInv = invGapCoord.store.allRecords().first(where: { $0.id == wInv.id })
+                inverseCancelRaceOK = invSucceeded && nestedEvalOutcomes.isEmpty && !invGapAdmitted
+                    && invGapCoord.currentActiveHoldRecordID == nil
+                    && recInv?.status == .cancelled && invGapInner.currentEvents().isEmpty
+            }
+            invGapCoord.stop()
 
             // 2. Partial cancelAllWakes, uninstall guard with orphaned OS event & incomplete OS decode, and cancelling active consumed (.fired) hold ID without OS cancel!
             let partURL = URL(fileURLWithPath: dir).appendingPathComponent("partial.json")
@@ -5015,12 +5189,12 @@ enum ShellChecks {
                 }
                 liveWall = TimeInterval(baseNow)
 
-                // Valid WAKE_ADD + deferred-blocking admin check: block admin backend on wakeAdminQueue while REAL expiry & AC loss execute on main!
+                // Valid WAKE_ADD + deferred-blocking admin check: block admin backend on wakeAdminQueue while expiry & AC loss execute on main!
                 let adminEntered = DispatchSemaphore(value: 0)
                 let adminRelease = DispatchSemaphore(value: 0)
                 backend.onBeforeSchedule = {
                     adminEntered.signal()
-                    _ = adminRelease.wait(timeout: .now() + 2.0)
+                    adminRelease.wait()
                 }
                 let bgLock = NSLock()
                 var deferredAddReply: String? = nil
@@ -5031,18 +5205,20 @@ enum ShellChecks {
                     bgDone.signal()
                 }
                 let enterDL = Date().addingTimeInterval(2.0)
-                while Date() < enterDL && adminEntered.wait(timeout: .now()) != .success {
+                var sawAdminEnter = adminEntered.wait(timeout: .now()) == .success
+                while !sawAdminEnter && Date() < enterDL {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+                    sawAdminEnter = adminEntered.wait(timeout: .now()) == .success
                 }
                 // While admin authorization is STILL blocked off-main:
-                // (a) Drive REAL hold expiry on main!
+                // (a) Drive coordinator hold expiry on main!
                 var expiryWhileBlockedOK = false
                 if let expRec = activeRecForExpiry {
                     DispatchQueue.main.async { coord.handleHoldTimerExpiredOnMain(record: expRec) }
                     RunLoop.main.run(until: Date().addingTimeInterval(0.02))
                     expiryWhileBlockedOK = !expReducerState.wakeHoldActive && expFX.contains(.setSleepDisabled(false)) && coord.currentActiveHoldRecordID == nil
                 }
-                // (b) Drive REAL AC loss on main!
+                // (b) Drive AC-loss reducer event on main!
                 var acLossState = StayLidState()
                 acLossState.battery = BatteryReading(onBattery: false, percent: 95); acLossState.confirmedAC = true; acLossState.lidClosed = true
                 _ = StayLidCore.reduce(&acLossState, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: TimeInterval(baseNow + 10))
@@ -5054,14 +5230,14 @@ enum ShellChecks {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
                 let acLossWhileBlockedOK = !acLossState.wakeHoldActive && !acLossState.confirmedAC
                     && acLossFX.contains(.dropAcScopedWakeLeases) && acLossFX.contains(.setSleepDisabled(false))
-                let mainResponsiveWhileBlocked = expiryWhileBlockedOK && acLossWhileBlockedOK
+                let mainResponsiveWhileBlocked = sawAdminEnter && expiryWhileBlockedOK && acLossWhileBlockedOK
 
                 adminRelease.signal()
                 let bgDL = Date().addingTimeInterval(2.0)
                 while Date() < bgDL && bgDone.wait(timeout: .now()) != .success {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
                 }
-                backend.onBeforeSchedule = nil
+                adminQueue.sync { backend.onBeforeSchedule = nil }
                 bgLock.lock(); let addReply = deferredAddReply; bgLock.unlock()
 
                 var wakeID: String? = nil
@@ -5203,8 +5379,8 @@ enum ShellChecks {
             }
             srv.stop()
             coord.stop()
-            sCheck("Check 31: Pending/incomplete/nil-confirm reconciliation, .reserved gap cancel-all, uninstall orphan/incomplete guard, tagged active-hold cancel, production routing & STATUS format, real AC-loss/expiry during deferred auth, mismatched peer-UID refusal & 64KiB max-accepted framing",
-                   restartPhasesOK && postAddNilOK && reservedGapCancelOK && partialFailOK && partialPersistedOK && orphanBlocksUninstall && orphanClearedOK && activeCancelOK && e2eOK)
+            sCheck("Check 31: Pending/incomplete-match/nil-confirm reconciliation, .reserved & inverse cancel-all races, uninstall orphan/incomplete guard, tagged active-hold cancel, production routing & STATUS format, AC-loss/expiry during blocked auth, mismatched peer-UID refusal & 64KiB max-accepted framing",
+                   restartPhasesOK && postAddNilOK && incompleteMatchOK && reservedGapCancelOK && inverseCancelRaceOK && partialFailOK && partialPersistedOK && orphanBlocksUninstall && orphanClearedOK && activeCancelOK && e2eOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
