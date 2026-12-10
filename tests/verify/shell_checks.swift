@@ -2135,11 +2135,11 @@ enum ShellChecks {
                         }
                         hooks24e.listChildPIDs = { parentPID in
                             scanCond.lock()
+                            defer { scanCond.unlock() }
                             let waitDeadline = Date().addingTimeInterval(5.0)
                             while blockPostForkScans && Date() < waitDeadline {
                                 scanCond.wait(until: waitDeadline)
                             }
-                            scanCond.unlock()
                             return ProcessScopeWatcher.listPIDs(target: parentPID, using: proc_listchildpids)
                         }
                         DispatchQueue.global(qos: .userInitiated).async {
@@ -2730,7 +2730,9 @@ enum ShellChecks {
                         var listenOK = false
                         var accepted = false
                         var firstLine: String? = nil
+                        var firstResponseWriteOK = false
                         var secondLine: String? = nil
+                        var secondResponseWriteOK = false
                     }
                     let runMockPeer: (String, String, Bool, Bool, DispatchSemaphore, DispatchSemaphore, DispatchSemaphore, MockPeerState) -> Void = {
                         path, expectedFirstLine, acceptHold, ackMarker, ready, stopSem, doneSem, state in
@@ -2777,17 +2779,18 @@ enum ShellChecks {
                             if line != expectedFirstLine {
                                 _ = CLIProtocol.writeLine(fd: cfd, "ERR unexpected")
                             } else if !acceptHold {
-                                _ = CLIProtocol.writeLine(fd: cfd, "ERR usage")
+                                let wrote = CLIProtocol.writeLine(fd: cfd, "ERR usage")
+                                state.lock.lock(); state.firstResponseWriteOK = wrote; state.lock.unlock()
                             } else {
-                                _ = CLIProtocol.writeLine(fd: cfd, "OK LEASE mock")
-                                if let second = CLIProtocol.readLine(fd: cfd, timeoutMs: 3000) {
+                                let wroteHold = CLIProtocol.writeLine(fd: cfd, "OK LEASE mock")
+                                state.lock.lock(); state.firstResponseWriteOK = wroteHold; state.lock.unlock()
+                                if wroteHold, let second = CLIProtocol.readLine(fd: cfd, timeoutMs: 3000) {
                                     state.lock.lock(); state.secondLine = second; state.lock.unlock()
                                     if second == "COVERAGE_INCOMPLETE" {
-                                        if ackMarker {
-                                            _ = CLIProtocol.writeLine(fd: cfd, "OK COVERAGE_INCOMPLETE")
-                                        } else {
-                                            _ = CLIProtocol.writeLine(fd: cfd, "ERR unsupported")
-                                        }
+                                        let wroteSecond = ackMarker
+                                            ? CLIProtocol.writeLine(fd: cfd, "OK COVERAGE_INCOMPLETE")
+                                            : CLIProtocol.writeLine(fd: cfd, "ERR unsupported")
+                                        state.lock.lock(); state.secondResponseWriteOK = wroteSecond; state.lock.unlock()
                                     }
                                 }
                             }
@@ -2828,9 +2831,11 @@ enum ShellChecks {
                     oldState.lock.lock()
                     let oldAccepted = oldState.accepted
                     let oldFirstLine = oldState.firstLine
+                    let oldFirstResponseWriteOK = oldState.firstResponseWriteOK
                     oldState.lock.unlock()
                     let oldPeerCaseOK = oldReadyOK && oldListenOK && oldPeerDoneOK
-                        && oldAccepted && oldFirstLine == "HOLD2 WATCH 0 old-peer" && oldPeerRC == 1
+                        && oldAccepted && oldFirstLine == "HOLD2 WATCH 0 old-peer"
+                        && oldFirstResponseWriteOK && oldPeerRC == 1
 
                     // 3b. Peer fails to ACK late COVERAGE_INCOMPLETE -> watch exits 1
                     let noAckSock = dir + "/noack.sock"
@@ -2896,11 +2901,15 @@ enum ShellChecks {
                     noAckState.lock.lock()
                     let noAckAccepted = noAckState.accepted
                     let noAckFirstLine = noAckState.firstLine
+                    let noAckFirstResponseWriteOK = noAckState.firstResponseWriteOK
                     let noAckSecondLine = noAckState.secondLine
+                    let noAckSecondResponseWriteOK = noAckState.secondResponseWriteOK
                     noAckState.lock.unlock()
                     let noAckCaseOK = noAckReadyOK && noAckListenOK && noAckClientCompleted && noAckPeerCompleted
                         && noAckAccepted && noAckFirstLine == "HOLD2 WATCH 0 no-ack"
-                        && noAckSecondLine == "COVERAGE_INCOMPLETE" && finalNoAckRC == 1
+                        && noAckFirstResponseWriteOK
+                        && noAckSecondLine == "COVERAGE_INCOMPLETE"
+                        && noAckSecondResponseWriteOK && finalNoAckRC == 1
 
                     oldPeerAndAckFailOK = oldPeerCaseOK && noAckCaseOK
                 }
