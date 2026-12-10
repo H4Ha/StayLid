@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.2.3-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.3.0-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
@@ -29,7 +29,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/showcase-zh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/showcase-zh-light.png">
-    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.2.3 界面预览：运行中倒计时圆环与立即熄灭屏幕、staylid 命令行、以及自定义定时与单次合盖">
+    <img src="docs/showcase-zh-light.png" width="840" alt="StayLid v1.3.0 界面预览：运行中倒计时圆环与立即熄灭屏幕、staylid 命令行、以及自定义定时与单次合盖">
   </picture>
 </p>
 
@@ -89,9 +89,9 @@ brew install --cask staylid
 
 ### 下载预编译 DMG
 
-1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.2.3.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.2.3.dmg.sha256` 校验文件完整性：
+1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.3.0.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.3.0.dmg.sha256` 校验文件完整性：
    ```bash
-   shasum -a 256 -c StayLid_v1.2.3.dmg.sha256
+   shasum -a 256 -c StayLid_v1.3.0.dmg.sha256
    ```
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」或聚焦搜索启动 **StayLid**。
@@ -158,25 +158,32 @@ cd StayLid
 在 **设置 → 自动化 → staylid 命令行** 一键安装软链接（优先写入 `/usr/local/bin/staylid`，不可写时写入 `~/.local/bin/staylid`，安装后会弹出可一键复制的 AI Agent 提示词；若已通过 Homebrew、手动或 AI Agent 安装在常见安装路径或应用继承的 `PATH` 中，设置页会自动识别并显示已安装状态与快捷复制入口）。命令行与主程序通过 `0700`/`0600` 权限、经 `getpeereid` 校验同 UID 的本地 Unix 域套接字通信。
 
 ```bash
-# 在构建或备份命令运行期间自动保活（完整保留前台终端交互、Ctrl-C 与退出码）
+# 在构建或备份命令运行期间自动保活（完整保留前台终端交互、Ctrl-C 与退出码；正常退出后默认缓冲 60 秒）
 staylid run -- xcodebuild -scheme App build
-staylid run --label "备份" -- rsync -av ~/Data /Volumes/Backup
+staylid run --label "备份" --linger 2m -- rsync -av ~/Data /Volumes/Backup
 
 # 跟随已有进程直到其退出后自动释放（kqueue EVFILT_PROC + 进程启动时间校验）
 staylid watch 12345 --label "模型训练"
 
-# 直接控制与状态查询
-staylid status
+# 面向多轮 AI Agent 的崩溃安全具名租约（滑动 + 固定硬上限双过期）
+staylid lease acquire --key "agent-turn" --ttl 10m --max-ttl 4h --pid "$$" --json
+staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
+staylid lease release --key "agent-turn" --incarnation "<token>"
+staylid lease list --json
+
+# 直接控制与结构化状态查询
+staylid status --json
 staylid on
 staylid on 90m
 staylid on --until-open
 staylid dim
+staylid off --if-idle
 staylid off
 staylid toggle
 staylid version
 ```
 
-任务租约支持引用计数：多个并行 `staylid run` / `watch` 互不干扰，命令结束或异常退出时随套接字 EOF 自动释放；用户随时可以手动点击关闭接管，且命令行或日程触发的会话绝不会在重启后变成永久手动开启。若在无电池的台式 Mac 上使用命令行 `on` / `run` / `watch`，请先将「低电量暂停」设为「关」以免因读不到电池状态而按安全策略拒绝。
+任务租约支持最多 32 个并行套接字与具名租约共享引用计数：最后一个租约正常退出时自动进入可配置的退出缓冲期（默认 `60s`，可在 **设置 → 自动化 → CLI 冷却缓冲** 调整或传 `--linger 0` 跳过），防止多轮 AI Agent 在相邻命令间隙意外合盖休眠；而崩溃、超时或绑定进程退出会立刻绕过缓冲。用户随时可以手动点击关闭接管，且纯命令行会话绝不会在重启后变成永久手动开启。若在无电池的台式 Mac 上使用命令行 `on` / `run` / `watch` / `lease`，请先将「低电量暂停」设为「关」以免因读不到电池状态而按安全策略拒绝。
 
 ### 省心的生命周期管理
 - **重启、注销与升级自动恢复**：遇到系统重启、注销或应用升级替换时，退出前先安全恢复正常休眠，下次启动 StayLid 时自动还原可恢复的手动会话（自动跳过已过期定时并遵守电量/温控保护；一次性开盖关、纯日程与纯命令行会话不会在重启后变成永久手动常亮）。在 macOS 13+ 上开启「开机自动启动」即可自动衔接；macOS 11–12 需自行加入登录项或手动打开。
@@ -259,12 +266,12 @@ staylid version
 
 休眠、定时、电量/仅插电、过热保护、主动息屏、拔电提醒、合盖锁屏、一次性开盖关、每日日程、CLI 租约所有权、会话摘要、URL 解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`）中，并在每次构建前自动校验：
 
-- **102** 项确定性回归检查（`S1`–`S102`，涵盖夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
-- **25,000** 组固定种子随机轨迹（**948,425** 次状态转移）+ **126,577** 次纯函数与历史缺陷属性测试（`B1`–`B46`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **58** 条步进不变量（`I1`–`I58`）
-- **1,784,932** 个抽象核心状态（**123,484,076** 次转移）的三层多核位压缩 BFS 模型检验，全量约 **3.3 秒**完成：**3A** v1.0.2 域（**62,882** 状态，较 v1.0.2 提速约 140 倍）、**3B** v1.1 温控/仅插电/重启恢复域（**1,388,482** 状态）、以及 **3C** v1.2 组合域，直接覆盖每日日程、CLI 租约、单次合盖、主动息屏、休眠唤醒、定时与重试耗尽（**333,568** 状态 / **9,179,888** 次转移，`stuck=0`）
-- **37** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、租约生命周期、管道门控 `PIDWatcher`、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
+- **117** 项确定性回归检查（`S1`–`S117`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
+- **25,000** 组固定种子随机轨迹（**951,132** 次状态转移）+ **131,125** 次纯函数与历史缺陷属性测试（`B1`–`B50`，含日程、指定时刻、时长解析、租约标签、URL 解析与倒计时格式化差分预言机），覆盖 **63** 条步进不变量（`I1`–`I63`）
+- **2,384,880** 个抽象核心状态（**167,269,692** 次转移）的三层多核位压缩 BFS 模型检验：**3A** v1.0.2 域（**82,050** 状态）、**3B** v1.1 温控/仅插电/重启恢复域（**1,894,306** 状态）、以及 **3C** v1.3.0 组合域，直接覆盖每日日程、CLI 租约、退出缓冲期、无主关闭退避恢复、单次合盖、主动息屏、休眠唤醒、定时与重试耗尽（**408,524** 状态含 **492** 缓冲态与 **58,032** 恢复态 / **11,723,568** 次转移，`stuck=0`，`lingerAutoOffStuck=0`）
+- **41** 项离线壳层与安全集成校验（覆盖 sudoers 校验、看门狗管道恢复、真实 Unix 套接字与 `MSG_PEEK`/Pipe `readLine` 模糊测试、统一 `CLILeaseRegistry` 双过期/代际令牌/缓冲下限/崩溃绕过语义、原子 `ownershipGeneration` 关闭/休眠/`off --if-idle` 提交边界、代际绑定 `SharedPIDWatcher`（`kqueue EVFILT_PROC` + `proc_pidinfo` 身份验证）、`STATUS JSON` v1、失败关闭 Cask 模板、CLI 外部/受管安装识别、POSIX shebang/CRLF 包装脚本模糊测试、软链接 inode 防误删保护、通知提示音策略与锁屏预览分类、`HeroModel` 真实性、`PanelUI` 状态不变量、macOS 11.0 图标集、vnode 缓存、IOKit 对比 `pmset` 耗时及双语检查）
 
-以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。58 条不变量、三层覆盖边界以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
+以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。63 条不变量、三层覆盖边界以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)**。
 
 ### 已知限制与安全提示
 
@@ -311,11 +318,11 @@ StayLid/
 │   └── bench.sh                       # 只读真机 CPU、内存与空闲唤醒采集脚本
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 102 项回归、25k 随机序列、B1–B46 属性与 3A/3B/3C 多核 BFS 检验
-│       └── shell_checks.swift         # 37 项壳层、CLI 套接字/readLine、CLI 识别/模糊测试、HeroModel、通知与 IOKit 校验
+│       ├── main.swift                 # 117 项回归、25k 随机序列、B1–B50 属性与 3A/3B/3C 多核 BFS 检验
+│       └── shell_checks.swift         # 41 项壳层、CLI 套接字/租约/kqueue/JSON、CLI 识别/模糊测试、HeroModel、通知与 IOKit 校验
 ├── docs/
-│   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、状态与 URL 自动化指南
-│   ├── VERIFICATION.md                # 58 条不变量、3A/3B/3C 边界与历史缺陷记录
+│   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、JSON 状态、Hook 与 URL 自动化指南
+│   ├── VERIFICATION.md                # 63 条不变量、3A/3B/3C 边界与历史缺陷记录
 │   ├── wordmark-{light,dark}.svg      # StayLid 官方浅/深色矢量字标
 │   ├── showcase-{en,zh}-{light,dark}.png
 │   ├── use-cases-{en,zh}-{light,dark}.svg
