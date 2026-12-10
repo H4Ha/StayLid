@@ -202,7 +202,7 @@ Optional keys when active:
 
 ### [Experimental] Hardware RTC Scheduled Wake (`staylid wake`)
 
-> **Experimental Status:** `staylid wake` is explicitly marked **`[Experimental]`** in v1.4.0. It uses strictly interactive administrator authorization per schedule/cancel action (zero sudoers expansion beyond `disablesleep 0/1`, never `pmset relative wake`). The default interactive backend fails closed until a separate root-controlled privileged helper is installed and verified, and `staylid wake` will not graduate from experimental until backed by that trusted privileged component and recorded real-hardware Apple Silicon evidence across all 9 cases in `docs/VERIFICATION.md`.
+> **Experimental Status:** `staylid wake` is explicitly marked **`[Experimental]`** in v1.4.0. It uses strictly interactive administrator authorization per schedule/cancel action (zero sudoers expansion beyond `disablesleep 0/1`, never `pmset relative wake`). The default interactive backend fails closed until a separate root-controlled privileged helper is installed, wired into production, and verified, and `staylid wake` will not graduate from experimental until that helper is active and real-hardware Apple Silicon evidence is recorded across all 9 cases in `docs/VERIFICATION.md`.
 
 ```bash
 # Schedule an AC-scoped wake at an explicit-timezone ISO-8601 instant or relative duration
