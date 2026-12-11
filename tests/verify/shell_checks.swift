@@ -1,5 +1,6 @@
 // Shell & Packaging Integration Checks (Zero host mutations)
 import Cocoa
+import CommonCrypto
 import IOKit.pwr_mgt
 
 final class MockWakeSchedulerBackend: WakeSchedulerBackend {
@@ -116,19 +117,32 @@ enum ShellChecks {
         let expectedTemp = "/etc/sudoers.d/.staylid-\(uid).tmp"
         let expectedRule = "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
         let legacyCleanup = "if [ \"$(/bin/cat /etc/sudoers.d/nosleep 2>/dev/null)\" = 'ALL ALL=NOPASSWD: /usr/bin/pmset' ]; then /bin/rm -f /etc/sudoers.d/nosleep; fi"
+        // MARKED EDIT (2026-12-10, v1.5.0 security spec B6/B12.5/§5.1-5.2): updated byte-exact script assertions to the hardened §5.1 rule-only and §5.2 uninstall scripts.
         let expectedInstall = """
         set -e
+        umask 077
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin
+        export PATH
         T=\(expectedTemp)
+        R=\(expectedPath)
+        trap '/bin/rm -f "$T"' EXIT
         /bin/rm -f "$T"
         /usr/bin/printf '%s\\n' '\(expectedRule)' > "$T"
         /usr/sbin/chown root:wheel "$T"
         /bin/chmod 0444 "$T"
-        if /usr/sbin/visudo -cf "$T" >/dev/null 2>&1; then /bin/mv -f "$T" \(expectedPath); else /bin/rm -f "$T"; exit 1; fi
+        /usr/sbin/visudo -cf "$T" >/dev/null 2>&1 || exit 1
+        if [ -e "$R" ] || [ -L "$R" ]; then [ ! -L "$R" ] || exit 1; [ -f "$R" ] || exit 1; fi
+        /bin/mv -f "$T" "$R"
         \(legacyCleanup)
         """
         let timers = "/usr/bin/pmset -b sleep 1 displaysleep 2 disksleep 10 || true\n/usr/bin/pmset -c sleep 1 displaysleep 10 disksleep 10 || true"
-        let expectedUninstall = "set -e\n/usr/bin/pmset -a disablesleep 0\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)"
-        let expectedUninstallTimers = "set -e\n/usr/bin/pmset -a disablesleep 0\n\(timers)\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)"
+        let helperCleanup = """
+        K=0
+        for F in /etc/sudoers.d/staylid-*; do if [ -e "$F" ] || [ -L "$F" ]; then K=1; fi; done
+        if [ "$K" = 0 ]; then /bin/rm -f /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper /Library/PrivilegedHelperTools/.io.github.h4ha.staylid.wake-helper.tmp.* || true; /bin/rm -f /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper.lock || true; fi
+        """
+        let expectedUninstall = "set -e\numask 077\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\nexport PATH\n/usr/bin/pmset -a disablesleep 0\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)\n\(helperCleanup)"
+        let expectedUninstallTimers = "set -e\numask 077\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\nexport PATH\n/usr/bin/pmset -a disablesleep 0\n\(timers)\n/bin/rm -f \(expectedPath) \(expectedTemp)\n\(legacyCleanup)\n\(helperCleanup)"
 
         sCheck("Privileged.rulePath scoped to /etc/sudoers.d/staylid-<uid>", Privileged.rulePath == expectedPath)
         sCheck("Privileged.expectedRule allows only UID disablesleep 0/1", Privileged.expectedRule == expectedRule)
@@ -3796,10 +3810,12 @@ enum ShellChecks {
             let midDropOK = !bridgeMidDrop.acquire(forWakeID: "wake-d") && !bridgeMidDrop.isHeld && releaseCalls == 2
             let bridgeOK = refuseOffAC && acqOK && secondBlocked && staleRelIgnored && relOK && failCreateOK && midDropOK
 
-            // 6. Default InteractiveWakeSchedulerBackend fails closed (executablePathProvider == nil) & WakeAdminHelper exact horizon + overflow guards
+            // 6. Default DualModeWakeSchedulerBackend fails closed (expectedSHA256 == nil) & WakeAdminHelper strict 4-arg horizon + overflow guards
+            // MARKED EDIT (2026-12-10, v1.5.0 security spec B9/B12.2/B13): replaced removed InteractiveWakeSchedulerBackend/buildAdminScript(executablePath:)/--wake-helper with DualModeWakeSchedulerBackend & strict 4-arg parser while preserving all horizon/overflow boundaries.
             var adminRunnerInvoked = false
-            let defaultBackend = InteractiveWakeSchedulerBackend(
-                adminRunner: { _, _ in adminRunnerInvoked = true; return nil },
+            let defaultBackend = DualModeWakeSchedulerBackend(
+                mode1Runner: { _, _ in adminRunnerInvoked = true; return (0, .exit, "") },
+                mode2Runner: { _ in adminRunnerInvoked = true; return (0, .exit, "") },
                 uidProvider: { 501 }
             )
             let defaultSchedFail: Bool = {
@@ -3810,24 +3826,24 @@ enum ShellChecks {
                 if case .failure(.failed("privileged_helper_unavailable")) = defaultBackend.cancelWake(targetEpochSec: 1_800_000_300, owner: ScheduledWakeStore.ownerForUID(501)) { return true }
                 return false
             }()
-            let scriptSched = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "schedule", targetEpochSec: 1_800_000_000, uid: 501)
-            let scriptCancel = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "cancel", targetEpochSec: 1_800_000_000, uid: 501)
-            let badOp = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/Applications/StayLid.app/Contents/MacOS/StayLid", op: "relative", targetEpochSec: 1_800_000_000, uid: 501)
-            let badPath = InteractiveWakeSchedulerBackend.buildAdminScript(executablePath: "/tmp/bad\npath", op: "schedule", targetEpochSec: 1_800_000_000, uid: 501)
-            let helperParseOK = WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1800000120", "501"], nowEpochSec: 1_800_000_000) != nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1802592000", "501"], nowEpochSec: 1_800_000_000) != nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1800000119", "501"], nowEpochSec: 1_800_000_000) == nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "1802592001", "501"], nowEpochSec: 1_800_000_000) == nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "\(Int64.min)", "501"], nowEpochSec: 1_800_000_000) == nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "schedule", "\(Int64.max)", "501"], nowEpochSec: 1_800_000_000) == nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "cancel", "1800000300", "501"], nowEpochSec: 1_800_000_000) != nil
-                && WakeAdminHelper.parseArgs(["StayLid", WakeAdminHelper.flag, "bogus", "1800000300", "501"], nowEpochSec: 1_800_000_000) == nil
+            let scriptSched = DualModeWakeSchedulerBackend.mode1AdminScript(op: .schedule, targetEpochSec: 1_800_000_000, uid: 501)
+            let scriptCancel = DualModeWakeSchedulerBackend.mode1AdminScript(op: .cancel, targetEpochSec: 1_800_000_000, uid: 501)
+            let badUIDScript = DualModeWakeSchedulerBackend.mode1AdminScript(op: .schedule, targetEpochSec: 1_800_000_000, uid: 0)
+            let badEpochScript = DualModeWakeSchedulerBackend.mode1AdminScript(op: .schedule, targetEpochSec: 999_999_999, uid: 501)
+            let helperParseOK = WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "1800000120", "501"], nowEpochSec: 1_800_000_000) != nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "1802592000", "501"], nowEpochSec: 1_800_000_000) != nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "1800000119", "501"], nowEpochSec: 1_800_000_000) == nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "1802592001", "501"], nowEpochSec: 1_800_000_000) == nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "\(Int64.min)", "501"], nowEpochSec: 1_800_000_000) == nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "schedule", "\(Int64.max)", "501"], nowEpochSec: 1_800_000_000) == nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "cancel", "1800000300", "501"], nowEpochSec: 1_800_000_000) != nil
+                && WakeAdminHelper.parseArgs(["staylid-wake-helper", "bogus", "1800000300", "501"], nowEpochSec: 1_800_000_000) == nil
             let scriptOK = defaultSchedFail && defaultCancelFail && !adminRunnerInvoked
-                && scriptSched == "'/Applications/StayLid.app/Contents/MacOS/StayLid' --wake-helper schedule 1800000000 501"
-                && scriptCancel == "'/Applications/StayLid.app/Contents/MacOS/StayLid' --wake-helper cancel 1800000000 501"
+                && scriptSched == "/usr/bin/env -i /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper schedule 1800000000 501"
+                && scriptCancel == "/usr/bin/env -i /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper cancel 1800000000 501"
                 && !(scriptSched ?? "").contains("relative")
                 && !(scriptSched ?? "").contains("pmset")
-                && badOp == nil && badPath == nil && helperParseOK
+                && badUIDScript == nil && badEpochScript == nil && helperParseOK
 
             sCheck("Check 27: v1.4.0 fail-closed AC/thermal, Watchdog readiness/exit, async SystemPowerWakeMonitor+stop, record-scoped DarkWakeBridgeAssertion, fail-closed helper default & zero sudoers expansion",
                    ruleExact && acCheckOK && watchdogGateOK && monitorOK && bridgeOK && scriptOK)
@@ -3872,7 +3888,8 @@ enum ShellChecks {
                 && CLIClient.parseWakeArgs(["cancel"], nowEpochSec: baseNow) == nil
                 && CLIClient.parseWakeArgs(["cancel", "wake-1a2b", "--all"], nowEpochSec: baseNow) == nil
                 && CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "wake", "list"])
-                && !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", WakeAdminHelper.flag, "schedule", "1800000300", "501"])
+                // MARKED EDIT (2026-12-10, v1.5.0 security spec B13): WakeAdminHelper.flag removed; literal verifies removed flag is not treated as a CLI subcommand.
+                && !CLIProtocol.shouldRunAsCLI(arguments: ["/Applications/StayLid.app/Contents/MacOS/StayLid", "--wake-helper", "schedule", "1800000300", "501"])
 
             // 3. Overflow guards (Int64.min/max) & validPersistedRecord rejection on load
             let dir = NSTemporaryDirectory() + "sl28-\(getpid())-\(UUID().uuidString.prefix(6))"
@@ -5733,8 +5750,9 @@ enum ShellChecks {
             defer { Alerts.dismissSurface = prevDismiss }
             let bgDone = DispatchSemaphore(value: 0)
             var modalDepthWasZero = false
+            // MARKED EDIT (2026-12-10, v1.5.0 security spec B13): InteractiveWakeSchedulerBackend replaced by DualModeWakeSchedulerBackend (fails closed off-main when expectedSHA256 == nil without touching Alerts).
             DispatchQueue.global().async {
-                let backend = InteractiveWakeSchedulerBackend(executablePathProvider: { nil })
+                let backend = DualModeWakeSchedulerBackend()
                 let result = backend.scheduleWake(targetEpochSec: baseNow + 600, owner: owner)
                 if case .failure(.failed("privileged_helper_unavailable")) = result {
                     modalDepthWasZero = !Thread.isMainThread && Alerts.modalDepth == 0
@@ -5745,6 +5763,370 @@ enum ShellChecks {
             let offMainSafeOK = completed && !dismissTouched && modalDepthWasZero
             sCheck("Check 53: 300-step ScheduledWakeStore journal bijectivity & 9-record writer/loader cap prover + off-main missing-helper refusal",
                    storeInvariantsOK && capOK && offMainSafeOK)
+        }
+
+        // MARK: - v1.5.0 Standalone Root Wake Helper, Dual-Mode Auth & Verifier Checks (B1-B13, Checks 54-59)
+
+        // Check 54: Strict UTF-8 parsers (B8.4 negatives), SUDO_UID binding (B8.5) & root-only lock path (B3)
+        do {
+            let badEpochs = ["", "0", "0180000000", "180000000", "18000000000", "+180000000", " 1800000000", "1800000000 ", "0x6b49d200", "١٨٠٠٠٠٠٣٠٠", "4134067201", "9999999999", "-180000000"]
+            let badEpochOK = badEpochs.allSatisfy { WakeHelperShared.parseCanonicalEpoch($0) == nil }
+            let goodEpochOK = WakeHelperShared.parseCanonicalEpoch("1000000000") == 1_000_000_000
+                && WakeHelperShared.parseCanonicalEpoch("4134067200") == 4_134_067_200
+            let badUIDs = ["", "0", "01", "0501", "+5", " 5", "5 ", "0x10", "٥٠١", "4294967294", "4294967295", "4294967296", "99999999999", "-1", "abc"]
+            let badUIDOK = badUIDs.allSatisfy { WakeHelperShared.parseCanonicalUID($0) == nil }
+            let goodUIDOK = WakeHelperShared.parseCanonicalUID("1") == 1
+                && WakeHelperShared.parseCanonicalUID("501") == 501
+                && WakeHelperShared.parseCanonicalUID("4294967293") == 4_294_967_293
+            let opOK = WakeHelperShared.parseOp("schedule") == .schedule
+                && WakeHelperShared.parseOp("cancel") == .cancel
+                && WakeHelperShared.parseOp("schedule ") == nil
+                && WakeHelperShared.parseOp("SCHEDULE") == nil
+                && WakeHelperShared.parseOp("relative") == nil
+            let sudoUIDOK = WakeHelperShared.validateSudoUID(envValue: nil, targetUID: 501)
+                && WakeHelperShared.validateSudoUID(envValue: "501", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: "502", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: "+501", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: " 501", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: "0501", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: "0", targetUID: 501)
+                && !WakeHelperShared.validateSudoUID(envValue: "", targetUID: 501)
+            let lockPathOK = WakeAdminHelper.txLockPath == "/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper.lock"
+                && WakeHelperShared.wakeEventType == (kIOPMAutoWakeOrPowerOn as String)
+            sCheck("Check 54: Strict UTF-8 parsers (B8.4 negatives), SUDO_UID binding (B8.5), shared event type (B1) & root-only lock path (B3)",
+                   badEpochOK && goodEpochOK && badUIDOK && goodUIDOK && opOK && sudoUIDOK && lockPathOK)
+        }
+
+        // Check 55: Pure CoreFoundation snapshot decoder fixtures (B2), cancel postcondition table (B8.8) & exit-code bijection (B8)
+        do {
+            // 1. Snapshot decoder: NULL -> empty complete; empty CFArray -> empty complete; non-array -> nil; bad elements -> decodeFailureCount
+            let nilSnap = WakeHelperShared.decodeScheduledPowerEventsSnapshot(cfValue: nil)
+            let nilOK = nilSnap == OSScheduledPowerEventsSnapshot(rawCount: 0, events: [], decodeFailureCount: 0)
+
+            let emptyArr = CFArrayCreate(kCFAllocatorDefault, nil, 0, nil)
+            let emptySnap = WakeHelperShared.decodeScheduledPowerEventsSnapshot(cfValue: emptyArr)
+            let emptyOK = emptySnap == OSScheduledPowerEventsSnapshot(rawCount: 0, events: [], decodeFailureCount: 0)
+
+            let nonArr: CFString = "not_an_array" as CFString
+            let nonArrOK = WakeHelperShared.decodeScheduledPowerEventsSnapshot(cfValue: nonArr) == nil
+
+            let validEpoch: Int64 = 1_800_000_500
+            let validDict: [String: Any] = [
+                kIOPMPowerEventTimeKey as String: Date(timeIntervalSince1970: TimeInterval(validEpoch)),
+                kIOPMPowerEventTypeKey as String: WakeHelperShared.wakeEventType,
+                kIOPMPowerEventAppNameKey as String: WakeHelperShared.ownerForUID(501)
+            ]
+            let wrongTypeDict: [String: Any] = [
+                kIOPMPowerEventTimeKey as String: "not_a_date",
+                kIOPMPowerEventTypeKey as String: WakeHelperShared.wakeEventType,
+                kIOPMPowerEventAppNameKey as String: WakeHelperShared.ownerForUID(501)
+            ]
+            let mixedArray: CFArray = [validDict, "bogus_element", wrongTypeDict] as CFArray
+            let mixedSnap = WakeHelperShared.decodeScheduledPowerEventsSnapshot(cfValue: mixedArray)
+            let mixedOK = mixedSnap?.rawCount == 3
+                && mixedSnap?.decodeFailureCount == 2
+                && mixedSnap?.events == [OSScheduledPowerEvent(timeEpochSec: validEpoch, type: WakeHelperShared.wakeEventType, owner: WakeHelperShared.ownerForUID(501))]
+
+            // 2. Cancel postcondition table (B8.8)
+            let owner501 = WakeHelperShared.ownerForUID(501)
+            let presentSnap = OSScheduledPowerEventsSnapshot(
+                rawCount: 1,
+                events: [OSScheduledPowerEvent(timeEpochSec: validEpoch, type: WakeHelperShared.wakeEventType, owner: owner501)],
+                decodeFailureCount: 0
+            )
+            let absentSnap = OSScheduledPowerEventsSnapshot(rawCount: 0, events: [], decodeFailureCount: 0)
+            let incompleteSnap = OSScheduledPowerEventsSnapshot(rawCount: 1, events: [], decodeFailureCount: 1)
+            let cancelPostOK = WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: true, snapshot: nil, targetEpochSec: validEpoch, owner: owner501) == .osInventoryUnavailable
+                && WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: true, snapshot: incompleteSnap, targetEpochSec: validEpoch, owner: owner501) == .osInventoryIncomplete
+                && WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: true, snapshot: absentSnap, targetEpochSec: validEpoch, owner: owner501) == nil
+                && WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: false, snapshot: absentSnap, targetEpochSec: validEpoch, owner: owner501) == nil
+                && WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: true, snapshot: presentSnap, targetEpochSec: validEpoch, owner: owner501) == .osAbsenceUnconfirmed
+                && WakeHelperShared.evaluateCancelPostcondition(cancelSucceeded: false, snapshot: presentSnap, targetEpochSec: validEpoch, owner: owner501) == .ioCancelFailed
+
+            // 3. Exit-code table bijection and reserved-code avoidance
+            let allCodes = WakeHelperExitCode.allCases
+            let rawValues = allCodes.map(\.rawValue)
+            let tokens = allCodes.map(\.token)
+            let reserved: Set<Int32> = [0, 1, 2, 126, 127]
+            let tableOK = allCodes.count == 14
+                && Set(rawValues).count == allCodes.count
+                && Set(tokens).count == allCodes.count
+                && rawValues.allSatisfy { !reserved.contains($0) && $0 > 0 && $0 <= 127 }
+            sCheck("Check 55: Pure CFArray snapshot decoder fixtures (B2), cancel postcondition table (B8.8) & exit-code bijection (B8)",
+                   nilOK && emptyOK && nonArrOK && mixedOK && cancelPostOK && tableOK)
+        }
+
+        // Check 56: Privileged.RuleState parser (B4, B7) — Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex
+        do {
+            let dA = String(repeating: "a", count: 64)
+            let dB = String(repeating: "b", count: 64)
+            let dUpper = String(repeating: "A", count: 64)
+            let m1 = Privileged.mode1Rule(uid: 501)
+            let m2 = Privileged.mode2Rule(uid: 501, digest: dA)!
+            let m2DiffDigests = "#501 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:\(dA) \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) 501, sha256:\(dB) \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) 501"
+            let m2UpperHex = "#501 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:\(dUpper) \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) 501, sha256:\(dUpper) \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) 501"
+            let m2NoSetenvMissing = "#501 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, sha256:\(dA) \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) 501, sha256:\(dA) \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) 501"
+            let ruleParseOK = Privileged.parseRuleState(nil, uid: 501) == .absent
+                && Privileged.parseRuleState(m1, uid: 501) == .pmsetOnly
+                && Privileged.parseRuleState(m1 + "\n", uid: 501) == .pmsetOnly
+                && Privileged.parseRuleState(m2, uid: 501) == .pmsetPlusWake(digest: dA)
+                && Privileged.parseRuleState(m2 + "\n", uid: 501) == .pmsetPlusWake(digest: dA)
+                && Privileged.parseRuleState(m2DiffDigests, uid: 501) == .unrecognized
+                && Privileged.parseRuleState(m2, uid: 502) == .unrecognized
+                && Privileged.parseRuleState(m1, uid: 502) == .unrecognized
+                && Privileged.parseRuleState(m2 + " extra", uid: 501) == .unrecognized
+                && Privileged.parseRuleState(m1 + " extra", uid: 501) == .unrecognized
+                && Privileged.parseRuleState(m2UpperHex, uid: 501) == .unrecognized
+                && Privileged.parseRuleState(m2NoSetenvMissing, uid: 501) == .unrecognized
+                && Privileged.mode2Rule(uid: 0, digest: dA) == nil
+                && Privileged.mode2Rule(uid: 501, digest: dUpper) == nil
+                && Privileged.mode2Rule(uid: 501, digest: "short") == nil
+            sCheck("Check 56: Privileged.RuleState parser (Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex)",
+                   ruleParseOK)
+        }
+
+        // Check 57: DualModeWakeSchedulerBackend routing (B4) & mapWakeHelperOutcome fixtures (B9)
+        do {
+            let d1 = String(repeating: "1", count: 64)
+            let d2 = String(repeating: "2", count: 64)
+            let owner501 = WakeHelperShared.ownerForUID(501)
+            let epoch: Int64 = 1_800_000_600
+
+            // 1. Outcome mapper fixtures (Mode 1 localized (-128), table codes, 126/127, negative auth, unknown, signal; Mode 2 exit 1, table, other, signal)
+            let m1CancelZH = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: 用户已取消。 (-128)\n") == .cancelled
+            let m1CancelEN = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: User canceled. (-128)") == .cancelled
+            let m1TableOK = WakeHelperExitCode.allCases.allSatisfy { code in
+                DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: failed (\(code.rawValue))\n") == code.clientError
+            }
+            let m1Missing126 = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: perm (126)") == .failed("privileged_helper_unavailable")
+            let m1Missing127 = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: not found (127)") == .failed("privileged_helper_unavailable")
+            let m1AuthNeg = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: auth (-60005)") == .failed("admin_auth_failed_60005")
+            let m1Unknown = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: no code") == .failed("helper_unknown_failure")
+                && DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 1, terminationReason: .exit, output: "execution error: (1234567)") == .failed("helper_unknown_failure")
+            let m1Signal = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: 15, terminationReason: .uncaughtSignal, output: "") == .failed("helper_terminated")
+
+            let m2AuthReq = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode2Passwordless, exitStatus: 1, terminationReason: .exit, output: "sudo: a password is required") == .failed("wake_auth_required")
+            let m2TableOK = WakeHelperExitCode.allCases.allSatisfy { code in
+                DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode2Passwordless, exitStatus: code.rawValue, terminationReason: .exit, output: code.token) == code.clientError
+            }
+            let m2Other = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode2Passwordless, exitStatus: 42, terminationReason: .exit, output: "weird") == .failed("helper_exit_42")
+            let m2Signal = DualModeWakeSchedulerBackend.mapWakeHelperOutcome(mode: .mode2Passwordless, exitStatus: 9, terminationReason: .uncaughtSignal, output: "") == .failed("helper_terminated")
+
+            // 2. Routing: Mode 2 matching digest uses sudo -n; exit 1 invalidates rule cache & NEVER falls back to Mode 1!
+            var m1Calls = 0, m2Calls = 0, cacheInvalidations = 0
+            var capturedM2Args: [String] = []
+            let m2Exit1Backend = DualModeWakeSchedulerBackend(
+                verifyHelper: { .verified(digest: d1) },
+                ruleStateProvider: { .pmsetPlusWake(digest: d1) },
+                invalidateRuleCache: { cacheInvalidations += 1 },
+                mode1Runner: { _, _ in m1Calls += 1; return (0, .exit, "") },
+                mode2Runner: { args in m2Calls += 1; capturedM2Args = args; return (1, .exit, "sudo: a password is required") },
+                uidProvider: { 501 }
+            )
+            let m2RefusalOK: Bool = {
+                if case .failure(.failed("wake_auth_required")) = m2Exit1Backend.scheduleWake(targetEpochSec: epoch, owner: owner501) {
+                    return m1Calls == 0 && m2Calls == 1 && cacheInvalidations == 1
+                        && capturedM2Args == ["-n", WakeHelperShared.helperInstallPath, "schedule", "\(epoch)", "501"]
+                }
+                return false
+            }()
+
+            // 3. Routing: Mode 2 stale digest fails closed with wake_rule_outdated & NEVER falls back to Mode 1!
+            var staleM1 = 0, staleM2 = 0
+            let staleBackend = DualModeWakeSchedulerBackend(
+                verifyHelper: { .verified(digest: d2) },
+                ruleStateProvider: { .pmsetPlusWake(digest: d1) },
+                mode1Runner: { _, _ in staleM1 += 1; return (0, .exit, "") },
+                mode2Runner: { _ in staleM2 += 1; return (0, .exit, "") },
+                uidProvider: { 501 }
+            )
+            let staleOK: Bool = {
+                if case .failure(.failed("wake_rule_outdated")) = staleBackend.scheduleWake(targetEpochSec: epoch, owner: owner501) {
+                    return staleM1 == 0 && staleM2 == 0
+                }
+                return false
+            }()
+
+            // 4. Routing: Mode 1 (.pmsetOnly) invokes mode1Runner with /usr/bin/env -i <helper> <op> <epoch> <uid>
+            var m1ScriptCaptured = ""
+            let m1Backend = DualModeWakeSchedulerBackend(
+                verifyHelper: { .verified(digest: d1) },
+                ruleStateProvider: { .pmsetOnly },
+                mode1Runner: { script, _ in m1ScriptCaptured = script; return (0, .exit, "") },
+                mode2Runner: { _ in return (1, .exit, "") },
+                uidProvider: { 501 }
+            )
+            let m1RouteOK: Bool = {
+                if case .success = m1Backend.cancelWake(targetEpochSec: epoch, owner: owner501) {
+                    return m1ScriptCaptured == "/usr/bin/env -i \(WakeHelperShared.helperInstallPath) cancel \(epoch) 501"
+                }
+                return false
+            }()
+
+            // 5. Verifier fail-closed tokens: unsafePermissions -> privileged_helper_untrusted, outdated -> privileged_helper_outdated
+            let untrustedBackend = DualModeWakeSchedulerBackend(verifyHelper: { .unsafePermissions }, uidProvider: { 501 })
+            let outdatedBackend = DualModeWakeSchedulerBackend(verifyHelper: { .outdated }, uidProvider: { 501 })
+            let verifyFailOK: Bool = {
+                guard case .failure(.failed("privileged_helper_untrusted")) = untrustedBackend.scheduleWake(targetEpochSec: epoch, owner: owner501),
+                      case .failure(.failed("privileged_helper_outdated")) = outdatedBackend.scheduleWake(targetEpochSec: epoch, owner: owner501) else { return false }
+                return true
+            }()
+
+            sCheck("Check 57: DualModeWakeSchedulerBackend Mode 1/2 routing (no modal fallback) & mapWakeHelperOutcome fixtures (B4, B9)",
+                   m1CancelZH && m1CancelEN && m1TableOK && m1Missing126 && m1Missing127 && m1AuthNeg && m1Unknown && m1Signal
+                   && m2AuthReq && m2TableOK && m2Other && m2Signal && m2RefusalOK && staleOK && m1RouteOK && verifyFailOK)
+        }
+
+        // Check 58: Byte-exact §5.1/§5.2 install & uninstall scripts, `/bin/sh -n` on `; `-joined forms & `visudo -cf` on Mode 1/Mode 2 rules (B6, B7, B12.5)
+        do {
+            let dir = NSTemporaryDirectory() + "sl58-\(getpid())-\(UUID().uuidString.prefix(6))"
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+
+            let d = String(repeating: "a", count: 64)
+            let helperSrc = "/Applications/StayLid.app/Contents/Helpers/staylid-wake-helper"
+            let helperQuoteSrc = "/Applications/Stay's Lid.app/Contents/Helpers/staylid-wake-helper"
+            let sHelperM1 = Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: helperSrc, expectedDigest: d, uid: 501)
+            let sHelperM2 = Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: true, bundledHelperPath: helperSrc, expectedDigest: d, uid: 501)
+            let sHelperTimers = Privileged.buildInstallScript(restoreTimers: true, passwordlessWake: true, bundledHelperPath: helperQuoteSrc, expectedDigest: d, uid: 501)
+            let sRuleOnly = Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: nil, expectedDigest: nil, uid: 501)
+            let sRuleOnlyTimers = Privileged.buildInstallScript(restoreTimers: true, passwordlessWake: false, bundledHelperPath: nil, expectedDigest: nil, uid: 501)
+            let sUninstall = Privileged.uninstallScript(restoreTimers: false, uid: 501)
+            let sUninstallTimers = Privileged.uninstallScript(restoreTimers: true, uid: 501)
+
+            // Refusals: Mode 2 without helper, uid 0, bad digest, NUL/LF/CR in helper path
+            let refusalsOK = Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: true, bundledHelperPath: nil, expectedDigest: nil, uid: 501) == nil
+                && Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: true, bundledHelperPath: helperSrc, expectedDigest: d, uid: 0) == nil
+                && Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: helperSrc, expectedDigest: "nothex", uid: 501) == nil
+                && Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: "/tmp/a\nb", expectedDigest: d, uid: 501) == nil
+                && Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: "/tmp/a\rb", expectedDigest: d, uid: 501) == nil
+                && Privileged.buildInstallScript(restoreTimers: false, passwordlessWake: false, bundledHelperPath: "/tmp/a\0b", expectedDigest: d, uid: 501) == nil
+
+            // Byte-exact check on helper+Mode2 script (§5.1)
+            let m2Rule = Privileged.mode2Rule(uid: 501, digest: d)!
+            let expectedHelperM2 = """
+            set -e
+            umask 077
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin
+            export PATH
+            D=/Library/PrivilegedHelperTools
+            H=$D/io.github.h4ha.staylid.wake-helper
+            HT=$D/.io.github.h4ha.staylid.wake-helper.tmp.$$
+            T=/etc/sudoers.d/.staylid-501.tmp
+            R=/etc/sudoers.d/staylid-501
+            SRC='/Applications/StayLid.app/Contents/Helpers/staylid-wake-helper'
+            EXPECTED=\(d)
+            trap '/bin/rm -f "$HT" "$T"' EXIT
+            okdir() { case "$(/usr/bin/stat -f '%u %Sp' "$1" 2>/dev/null)" in 0\\ d????-??-?) return 0;; esac; return 1; }
+            okdir / || exit 1
+            okdir /Library || exit 1
+            if [ -e "$D" ] || [ -L "$D" ]; then okdir "$D" || exit 1; else /bin/mkdir "$D" || exit 1; /usr/sbin/chown root:wheel "$D" || exit 1; /bin/chmod 1755 "$D" || exit 1; okdir "$D" || exit 1; fi
+            if [ -e "$H" ] || [ -L "$H" ]; then [ ! -L "$H" ] || exit 1; [ -f "$H" ] || exit 1; fi
+            [ ! -L "$SRC" ] || exit 1
+            [ -f "$SRC" ] || exit 1
+            /bin/rm -f "$HT"
+            /usr/bin/head -c 16777216 "$SRC" > "$HT"
+            /usr/sbin/chown root:wheel "$HT"
+            /bin/chmod 0555 "$HT"
+            A=$(/usr/bin/env -i /usr/bin/shasum -a 256 "$HT") || exit 1
+            [ "${A%% *}" = "$EXPECTED" ] || exit 1
+            /bin/mv -f "$HT" "$H"
+            /bin/rm -f "$T"
+            /usr/bin/printf '%s\\n' '\(m2Rule)' > "$T"
+            /usr/sbin/chown root:wheel "$T"
+            /bin/chmod 0444 "$T"
+            /usr/sbin/visudo -cf "$T" >/dev/null 2>&1 || exit 1
+            if [ -e "$R" ] || [ -L "$R" ]; then [ ! -L "$R" ] || exit 1; [ -f "$R" ] || exit 1; fi
+            /bin/mv -f "$T" "$R"
+            if [ "$(/bin/cat /etc/sudoers.d/nosleep 2>/dev/null)" = 'ALL ALL=NOPASSWD: /usr/bin/pmset' ]; then /bin/rm -f /etc/sudoers.d/nosleep; fi
+            """
+            let byteExactOK = sHelperM2 == expectedHelperM2
+
+            // `/bin/sh -n` on the exact `; `-joined form of EVERY script variant (B6.2, B12.5)
+            let variants: [String] = [sHelperM1, sHelperM2, sHelperTimers, sRuleOnly, sRuleOnlyTimers, sUninstall, sUninstallTimers].compactMap { $0 }
+            var shSyntaxOK = variants.count == 7
+            for (idx, script) in variants.enumerated() {
+                let joined = script.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "; ")
+                let path = dir + "/script-\(idx).sh"
+                try? (joined + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+                let res = run("/bin/sh", ["-n", path])
+                if res.status != 0 { shSyntaxOK = false; break }
+            }
+
+            // `visudo -cf` on generated Mode 1 & Mode 2 rule files in temp dir (zero host mutations)
+            let m1File = dir + "/mode1.sudoers"
+            let m2File = dir + "/mode2.sudoers"
+            try? (Privileged.mode1Rule(uid: 501) + "\n").write(toFile: m1File, atomically: true, encoding: .utf8)
+            try? (m2Rule + "\n").write(toFile: m2File, atomically: true, encoding: .utf8)
+            let visudoOK = run("/usr/sbin/visudo", ["-cf", m1File]).status == 0
+                && run("/usr/sbin/visudo", ["-cf", m2File]).status == 0
+
+            sCheck("Check 58: Byte-exact §5.1/§5.2 install/uninstall scripts, `/bin/sh -n` on `; `-joined variants & `visudo -cf` on Mode 1/Mode 2 rules",
+                   refusalsOK && byteExactOK && shSyntaxOK && visudoOK)
+        }
+
+        // Check 59: WakeHelperVerifier parameterized temp-dir checks (valid, missing, symlink, writable dir, wrong mode, mismatch, compatibleReleasedSHA256s)
+        do {
+            let dir = NSTemporaryDirectory() + "sl59-\(getpid())-\(UUID().uuidString.prefix(6))"
+            let rootDir = dir + "/root"
+            let libDir = rootDir + "/Library"
+            let helpersDir = libDir + "/PrivilegedHelperTools"
+            try? FileManager.default.createDirectory(atPath: helpersDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+            defer {
+                _ = Darwin.chmod(helpersDir, 0o755)
+                _ = Darwin.chmod(helpersDir + "/helper", 0o644)
+                try? FileManager.default.removeItem(atPath: dir)
+            }
+            _ = Darwin.chmod(rootDir, 0o755)
+            _ = Darwin.chmod(libDir, 0o755)
+            _ = Darwin.chmod(helpersDir, 0o755)
+
+            let myUID = getuid()
+            let myGID = getgid()
+            let helperPath = helpersDir + "/helper"
+            let payload = Data("staylid-wake-helper-fixture-bytes-v1.5.0".utf8)
+            var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+            payload.withUnsafeBytes { _ = CC_SHA256($0.baseAddress, CC_LONG(payload.count), &hash) }
+            let expectedHex = hash.map { String(format: "%02x", $0) }.joined()
+            let otherHex = String(repeating: "f", count: 64)
+            let chain = [rootDir, libDir, helpersDir]
+
+            // 1. Missing helper -> .missing; nil expected -> .unavailableInBuild
+            let missingOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .missing
+                && WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: nil, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .unavailableInBuild
+
+            // 2. Valid 0555 regular file -> .verified(digest:)
+            try? payload.write(to: URL(fileURLWithPath: helperPath))
+            _ = Darwin.chmod(helperPath, 0o555)
+            let validOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .verified(digest: expectedHex)
+
+            // 3. Digest mismatch -> .outdated; D3 compatibleReleasedSHA256s hit -> .verified(digest:)
+            let outdatedOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: otherHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .outdated
+            let compatOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: otherHex, compatibleSHA256s: [expectedHex], requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .verified(digest: expectedHex)
+
+            // 4. Wrong file mode (0755) -> .unsafePermissions; wrong uid/gid -> .unsafePermissions
+            _ = Darwin.chmod(helperPath, 0o755)
+            let badModeOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .unsafePermissions
+            _ = Darwin.chmod(helperPath, 0o555)
+            let badOwnerOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID &+ 1, requiredFileUID: myUID, requiredFileGID: myGID) == .unsafePermissions
+                && WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID &+ 1, requiredFileGID: myGID) == .unsafePermissions
+                && WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID &+ 1) == .unsafePermissions
+
+            // 5. Group-writable directory (0775) -> .unsafePermissions
+            _ = Darwin.chmod(helpersDir, 0o775)
+            let writableDirOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: helperPath, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .unsafePermissions
+            _ = Darwin.chmod(helpersDir, 0o755)
+
+            // 6. Symlink helper -> .unsafePermissions; symlink directory -> .unsafePermissions
+            let linkHelper = helpersDir + "/helper-link"
+            _ = Darwin.symlink(helperPath, linkHelper)
+            let symlinkFileOK = WakeHelperVerifier.verify(directoryChain: chain, helperPath: linkHelper, expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .unsafePermissions
+            let linkDir = dir + "/link-dir"
+            _ = Darwin.symlink(helpersDir, linkDir)
+            let symlinkDirOK = WakeHelperVerifier.verify(directoryChain: [rootDir, libDir, linkDir], helperPath: linkDir + "/helper", expectedSHA256: expectedHex, requiredDirUID: myUID, requiredFileUID: myUID, requiredFileGID: myGID) == .unsafePermissions
+
+            sCheck("Check 59: WakeHelperVerifier parameterized temp-dir checks (valid, missing, symlink, writable dir, wrong mode/owner, mismatch, D3 compat)",
+                   missingOK && validOK && outdatedOK && compatOK && badModeOK && badOwnerOK && writableDirOK && symlinkFileOK && symlinkDirOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

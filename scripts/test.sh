@@ -59,8 +59,54 @@ imports = re.findall(
 if imports != ["Foundation"]:
     sys.exit(f"Sources/StayLidCore.swift must remain pure (import Foundation only); found: {imports}")
 
-print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core imports): PASS")
+allowed_helper_imports = {"Darwin", "CoreFoundation", "IOKit", "IOKit.pwr_mgt"}
+for rel_helper in ("Sources/WakeHelperShared.swift", "Sources/StayLidWakeHelper.swift"):
+    h_src = (root / rel_helper).read_text(encoding="utf-8")
+    h_imports = re.findall(
+        r"(?:^|;)[ \t]*(?:(?:@\w+(?:\([^)\n]*\))?|public|package|internal|fileprivate|private)[ \t]+)*"
+        r"import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?([A-Za-z_][\w.]*)",
+        h_src, re.MULTILINE)
+    if not h_imports or not set(h_imports).issubset(allowed_helper_imports):
+        sys.exit(f"{rel_helper} imports must be subset of {sorted(allowed_helper_imports)}; found: {h_imports}")
+
+digest_default_src = (root / "Sources/WakeHelperDigestDefault.swift").read_text(encoding="utf-8")
+if not re.search(r"static\s+let\s+expectedSHA256\s*:\s*String\?\s*=\s*nil\b", digest_default_src):
+    sys.exit("Sources/WakeHelperDigestDefault.swift must declare `static let expectedSHA256: String? = nil`")
+
+print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core & helper imports, nil digest default): PASS")
 EOF
+
+# Layer 0b: Compile host-arch wake helper, enforce otool/nm stakes & unprivileged exit 77 check (v1.5.0 spec B12.5-B12.6)
+swiftc -O -swift-version 5 -warnings-as-errors -target "$(uname -m)-apple-macos11.0" \
+    -o "$WORK/staylid-wake-helper" \
+    "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
+    "$PROJECT_DIR/Sources/StayLidWakeHelper.swift" \
+    -framework CoreFoundation -framework IOKit
+if otool -L "$WORK/staylid-wake-helper" | grep -Eq '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation'; then
+    echo "Wake helper links forbidden framework (Foundation/AppKit/Cocoa/SwiftUI)" >&2
+    otool -L "$WORK/staylid-wake-helper" >&2
+    exit 1
+fi
+if nm -u "$WORK/staylid-wake-helper" | grep -Eq '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)'; then
+    echo "Wake helper imports forbidden process-spawning/dlopen symbol" >&2
+    nm -u "$WORK/staylid-wake-helper" >&2
+    exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    HELPER_STDERR="$WORK/helper.stderr"
+    HELPER_STDOUT="$WORK/helper.stdout"
+    set +e
+    "$WORK/staylid-wake-helper" >"$HELPER_STDOUT" 2>"$HELPER_STDERR"
+    HELPER_RC=$?
+    set -e
+    if [ "$HELPER_RC" -ne 77 ] || [ -s "$HELPER_STDOUT" ] || [ "$(cat "$HELPER_STDERR")" != "helper_not_root" ] || [ "$(wc -c < "$HELPER_STDERR" | tr -d ' ')" -ne 16 ]; then
+        echo "Unprivileged wake helper check failed: rc=$HELPER_RC stdout=$(cat "$HELPER_STDOUT") stderr=$(cat "$HELPER_STDERR")" >&2
+        exit 1
+    fi
+    echo "0b. Wake Helper Stakes (no Foundation/AppKit, no exec/spawn/dlopen, unprivileged exit 77 + helper_not_root): PASS"
+else
+    echo "0b. Wake Helper Stakes (no Foundation/AppKit, no exec/spawn/dlopen; unprivileged exit 77 skipped because running as root): PASS"
+fi
 
 # Compile core & shell verification binaries in parallel (zero warnings enforced)
 swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors -o "$WORK/verify-core" \
@@ -89,6 +135,8 @@ EOF
 
 swiftc -O -swift-version 5 -warnings-as-errors -target "$(uname -m)-apple-macos11.0" -o "$WORK/verify-shell" \
     "$PROJECT_DIR/Sources/StayLidCore.swift" \
+    "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
+    "$PROJECT_DIR/Sources/WakeHelperDigestDefault.swift" \
     "$WORK/shell_lib.swift" \
     "$PROJECT_DIR/tests/verify/shell_checks.swift" \
     -framework Cocoa -framework SwiftUI -framework Carbon -framework IOKit -framework ServiceManagement -framework UserNotifications &

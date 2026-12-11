@@ -6,6 +6,7 @@ private func _staylidGetEnviron() -> UnsafeMutablePointer<UnsafeMutablePointer<U
 
 import Carbon.HIToolbox
 import Cocoa
+import CommonCrypto
 import Darwin
 import IOKit
 import IOKit.ps
@@ -108,12 +109,17 @@ enum Log {
     static func removeAll() { q.sync { disabled = true; try? FileManager.default.removeItem(at: url); try? FileManager.default.removeItem(at: url.appendingPathExtension("old")) } }
 }
 
-@discardableResult func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
+@discardableResult func runWithReason(_ path: String, _ args: [String]) -> (status: Int32, reason: Process.TerminationReason, output: String) {
     let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
     let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
-    do { try p.run() } catch { return (-1, "\(error)") }
+    do { try p.run() } catch { return (-1, .exit, "\(error)") }
     let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    return (p.terminationStatus, p.terminationReason, String(decoding: data, as: UTF8.self))
+}
+
+@discardableResult func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
+    let r = runWithReason(path, args)
+    return (r.status, r.output)
 }
 
 enum Power {
@@ -194,16 +200,79 @@ enum Power {
 }
 
 enum Privileged {
+    enum RuleState: Equatable {
+        case absent
+        case pmsetOnly
+        case pmsetPlusWake(digest: String)
+        case unrecognized
+    }
+
     static let legacyPath = "/etc/sudoers.d/nosleep", legacyRule = "ALL ALL=NOPASSWD: /usr/bin/pmset"
     static var rulePath: String { "/etc/sudoers.d/staylid-\(getuid())" }
     private static var tempPath: String { "/etc/sudoers.d/.staylid-\(getuid()).tmp" }
-    static var expectedRule: String { "#\(getuid()) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1" }
+    static func mode1Rule(uid: uid_t = getuid()) -> String {
+        "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+    }
+    static var expectedRule: String { mode1Rule() }
+
+    static func isValidSHA256Hex(_ raw: String) -> Bool {
+        let utf8 = raw.utf8
+        guard utf8.count == 64 else { return false }
+        return utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
+    /// Exact Mode 2 sudoers rule (v1.5.0 security spec B7): binds exact helper path, SHA-256 digest, 10-digit epoch glob, and literal UID, with NOSETENV.
+    /// Security note: macOS lacks fexecve(2), so sudo hashes by path then executes by path; this pin is sound only while
+    /// /, /Library, and /Library/PrivilegedHelperTools remain root-owned and non-writable by group or other
+    /// (asserted by root at install and by WakeHelperVerifier before every call).
+    static func mode2Rule(uid: uid_t = getuid(), digest: String) -> String? {
+        guard isValidSHA256Hex(digest),
+              uid != 0, uid != WakeHelperShared.nobodyUID, uid != WakeHelperShared.maxUID else { return nil }
+        return "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:\(digest) \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) \(uid), sha256:\(digest) \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) \(uid)"
+    }
+
+    static func parseRuleState(_ content: String?, uid: uid_t = getuid()) -> RuleState {
+        guard var line = content else { return .absent }
+        while line.hasSuffix("\n") { line.removeLast() }
+        if line == mode1Rule(uid: uid) { return .pmsetOnly }
+        let prefix = "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:"
+        let middle = " \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) \(uid), sha256:"
+        let suffix = " \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) \(uid)"
+        guard line.hasPrefix(prefix), line.hasSuffix(suffix) else { return .unrecognized }
+        let innerStart = line.index(line.startIndex, offsetBy: prefix.count)
+        let innerEnd = line.index(line.endIndex, offsetBy: -suffix.count)
+        guard innerStart < innerEnd else { return .unrecognized }
+        let inner = line[innerStart..<innerEnd]
+        guard inner.utf8.count == 64 + middle.utf8.count + 64 else { return .unrecognized }
+        let d1End = inner.index(inner.startIndex, offsetBy: 64)
+        let d2Start = inner.index(inner.endIndex, offsetBy: -64)
+        guard d1End <= d2Start else { return .unrecognized }
+        let d1 = String(inner[inner.startIndex..<d1End])
+        let mid = inner[d1End..<d2Start]
+        let d2 = String(inner[d2Start..<inner.endIndex])
+        guard mid == middle, d1 == d2, isValidSHA256Hex(d1) else { return .unrecognized }
+        return .pmsetPlusWake(digest: d1)
+    }
+
+    static func shellSingleQuoteEscape(_ path: String) -> String? {
+        guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("\n"), !path.contains("\r") else { return nil }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static var bundledHelperPath: String? {
+        guard WakeHelperBuild.expectedSHA256 != nil else { return nil }
+        let candidate = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/staylid-wake-helper").path
+        var st = stat()
+        guard Darwin.lstat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return candidate
+    }
+
     private static let lock = NSLock()
-    private static var cachedFlags: (own: Bool, legacy: Bool)?
+    private static var cachedInfo: (state: RuleState, legacy: Bool)?
     private static var watchers: [DispatchSourceFileSystemObject] = []
 
     static func readUncached(_ path: String) -> String? { guard var t = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }; while t.hasSuffix("\n") { t.removeLast() }; return t }
-    static func invalidateRuleCache() { lock.lock(); defer { lock.unlock() }; cachedFlags = nil; stopRuleWatchers() }
+    static func invalidateRuleCache() { lock.lock(); defer { lock.unlock() }; cachedInfo = nil; stopRuleWatchers() }
     private static func stopRuleWatchers() { for w in watchers { w.cancel() }; watchers.removeAll() }
     private static func watchRulePath(_ path: String, allowMissing: Bool) -> Bool {
         let fd = open(path, O_EVTONLY)
@@ -211,16 +280,27 @@ enum Privileged {
         let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename, .extend, .attrib, .link, .revoke], queue: .global(qos: .utility))
         s.setEventHandler { invalidateRuleCache() }; s.setCancelHandler { _ = close(fd) }; watchers.append(s); s.resume(); return true
     }
-    private static func ruleFlags() -> (own: Bool, legacy: Bool) {
+    private static func ruleInfo() -> (state: RuleState, legacy: Bool) {
         lock.lock(); defer { lock.unlock() }
-        if let f = cachedFlags { return f }
+        if let f = cachedInfo { return f }
         let watched = watchRulePath("/etc/sudoers.d", allowMissing: false) && watchRulePath(rulePath, allowMissing: true) && watchRulePath(legacyPath, allowMissing: true)
-        let f = (own: readUncached(rulePath) == expectedRule, legacy: readUncached(legacyPath) == legacyRule)
-        if watched { cachedFlags = f } else { stopRuleWatchers() }
+        let f = (state: parseRuleState(readUncached(rulePath), uid: getuid()), legacy: readUncached(legacyPath) == legacyRule)
+        if watched { cachedInfo = f } else { stopRuleWatchers() }
         return f
     }
-    static var legacyRulePresent: Bool { ruleFlags().legacy }
-    static var anyRuleAvailable: Bool { let f = ruleFlags(); return f.own || f.legacy }
+    static var ruleState: RuleState { ruleInfo().state }
+    static var passwordlessWakeDigest: String? {
+        if case .pmsetPlusWake(let d) = ruleState { return d }
+        return nil
+    }
+    static var legacyRulePresent: Bool { ruleInfo().legacy }
+    static var anyRuleAvailable: Bool {
+        let f = ruleInfo()
+        switch f.state {
+        case .pmsetOnly, .pmsetPlusWake: return true
+        case .absent, .unrecognized: return f.legacy
+        }
+    }
 
     static func waitForSleepDisabled(_ expected: Bool, timeout: TimeInterval,
                                      reader: () -> Bool? = { Power.sleepDisabledFast ?? Power.sleepDisabledReading },
@@ -272,14 +352,157 @@ enum Privileged {
     }
     private static let defaultTimers = "/usr/bin/pmset -b sleep 1 displaysleep 2 disksleep 10 || true\n/usr/bin/pmset -c sleep 1 displaysleep 10 disksleep 10 || true"
     private static var rmLegacy: String { "if [ \"$(/bin/cat \(legacyPath) 2>/dev/null)\" = '\(legacyRule)' ]; then /bin/rm -f \(legacyPath); fi" }
-    static func installScript(restoreTimers: Bool) -> String {
-        let s = "set -e\nT=\(tempPath)\n/bin/rm -f \"$T\"\n/usr/bin/printf '%s\\n' '\(expectedRule)' > \"$T\"\n/usr/sbin/chown root:wheel \"$T\"\n/bin/chmod 0444 \"$T\"\nif /usr/sbin/visudo -cf \"$T\" >/dev/null 2>&1; then /bin/mv -f \"$T\" \(rulePath); else /bin/rm -f \"$T\"; exit 1; fi\n\(rmLegacy)"
-        return restoreTimers ? s + "\n" + defaultTimers : s
+
+    /// Literal root install/upgrade script (v1.5.0 security spec B6, §5.1).
+    /// Supports helper+rule (Mode 1 or Mode 2) and rule-only (Mode 1 only) variants.
+    static func buildInstallScript(
+        restoreTimers: Bool,
+        passwordlessWake: Bool,
+        bundledHelperPath: String?,
+        expectedDigest: String?,
+        uid: uid_t = getuid()
+    ) -> String? {
+        let rPath = "/etc/sudoers.d/staylid-\(uid)"
+        let tPath = "/etc/sudoers.d/.staylid-\(uid).tmp"
+        if let helperSrc = bundledHelperPath, let digest = expectedDigest {
+            guard isValidSHA256Hex(digest),
+                  let escapedSrc = shellSingleQuoteEscape(helperSrc) else { return nil }
+            let ruleLine: String
+            if passwordlessWake {
+                guard let m2 = mode2Rule(uid: uid, digest: digest) else { return nil }
+                ruleLine = m2
+            } else {
+                ruleLine = mode1Rule(uid: uid)
+            }
+            var lines = [
+                "set -e",
+                "umask 077",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "export PATH",
+                "D=/Library/PrivilegedHelperTools",
+                "H=$D/io.github.h4ha.staylid.wake-helper",
+                "HT=$D/.io.github.h4ha.staylid.wake-helper.tmp.$$",
+                "T=\(tPath)",
+                "R=\(rPath)",
+                "SRC=\(escapedSrc)",
+                "EXPECTED=\(digest)",
+                "trap '/bin/rm -f \"$HT\" \"$T\"' EXIT",
+                "okdir() { case \"$(/usr/bin/stat -f '%u %Sp' \"$1\" 2>/dev/null)\" in 0\\ d????-??-?) return 0;; esac; return 1; }",
+                "okdir / || exit 1",
+                "okdir /Library || exit 1",
+                "if [ -e \"$D\" ] || [ -L \"$D\" ]; then okdir \"$D\" || exit 1; else /bin/mkdir \"$D\" || exit 1; /usr/sbin/chown root:wheel \"$D\" || exit 1; /bin/chmod 1755 \"$D\" || exit 1; okdir \"$D\" || exit 1; fi",
+                "if [ -e \"$H\" ] || [ -L \"$H\" ]; then [ ! -L \"$H\" ] || exit 1; [ -f \"$H\" ] || exit 1; fi",
+                "[ ! -L \"$SRC\" ] || exit 1",
+                "[ -f \"$SRC\" ] || exit 1",
+                "/bin/rm -f \"$HT\"",
+                "/usr/bin/head -c 16777216 \"$SRC\" > \"$HT\"",
+                "/usr/sbin/chown root:wheel \"$HT\"",
+                "/bin/chmod 0555 \"$HT\"",
+                "A=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$HT\") || exit 1",
+                "[ \"${A%% *}\" = \"$EXPECTED\" ] || exit 1",
+                "/bin/mv -f \"$HT\" \"$H\"",
+                "/bin/rm -f \"$T\"",
+                "/usr/bin/printf '%s\\n' '\(ruleLine)' > \"$T\"",
+                "/usr/sbin/chown root:wheel \"$T\"",
+                "/bin/chmod 0444 \"$T\"",
+                "/usr/sbin/visudo -cf \"$T\" >/dev/null 2>&1 || exit 1",
+                "if [ -e \"$R\" ] || [ -L \"$R\" ]; then [ ! -L \"$R\" ] || exit 1; [ -f \"$R\" ] || exit 1; fi",
+                "/bin/mv -f \"$T\" \"$R\"",
+                rmLegacy
+            ]
+            if restoreTimers { lines.append(defaultTimers) }
+            return lines.joined(separator: "\n")
+        } else {
+            guard !passwordlessWake else { return nil }
+            var lines = [
+                "set -e",
+                "umask 077",
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                "export PATH",
+                "T=\(tPath)",
+                "R=\(rPath)",
+                "trap '/bin/rm -f \"$T\"' EXIT",
+                "/bin/rm -f \"$T\"",
+                "/usr/bin/printf '%s\\n' '\(mode1Rule(uid: uid))' > \"$T\"",
+                "/usr/sbin/chown root:wheel \"$T\"",
+                "/bin/chmod 0444 \"$T\"",
+                "/usr/sbin/visudo -cf \"$T\" >/dev/null 2>&1 || exit 1",
+                "if [ -e \"$R\" ] || [ -L \"$R\" ]; then [ ! -L \"$R\" ] || exit 1; [ -f \"$R\" ] || exit 1; fi",
+                "/bin/mv -f \"$T\" \"$R\"",
+                rmLegacy
+            ]
+            if restoreTimers { lines.append(defaultTimers) }
+            return lines.joined(separator: "\n")
+        }
     }
-    static func uninstallScript(restoreTimers: Bool) -> String { "set -e\n/usr/bin/pmset -a disablesleep 0" + (restoreTimers ? "\n" + defaultTimers : "") + "\n/bin/rm -f \(rulePath) \(tempPath)\n\(rmLegacy)" }
-    static func install(restoreTimers: Bool, prompt: String) -> String? {
-        if let err = runAsAdmin(installScript(restoreTimers: restoreTimers), prompt: prompt) { return err }
-        invalidateRuleCache(); return readUncached(rulePath) == expectedRule ? nil : L("Failed to write sudoers configuration file", "配置文件没有写入成功")
+
+    static func installScript(restoreTimers: Bool) -> String {
+        buildInstallScript(restoreTimers: restoreTimers, passwordlessWake: false, bundledHelperPath: nil, expectedDigest: nil, uid: getuid())!
+    }
+
+    /// Literal root uninstall script (v1.5.0 security spec §5.2): removes helper before lock only when no other staylid-* rule exists.
+    static func uninstallScript(restoreTimers: Bool, uid: uid_t = getuid()) -> String {
+        let rPath = "/etc/sudoers.d/staylid-\(uid)"
+        let tPath = "/etc/sudoers.d/.staylid-\(uid).tmp"
+        var lines = [
+            "set -e",
+            "umask 077",
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "export PATH",
+            "/usr/bin/pmset -a disablesleep 0"
+        ]
+        if restoreTimers { lines.append(defaultTimers) }
+        lines.append(contentsOf: [
+            "/bin/rm -f \(rPath) \(tPath)",
+            rmLegacy,
+            "K=0",
+            "for F in /etc/sudoers.d/staylid-*; do if [ -e \"$F\" ] || [ -L \"$F\" ]; then K=1; fi; done",
+            "if [ \"$K\" = 0 ]; then /bin/rm -f /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper /Library/PrivilegedHelperTools/.io.github.h4ha.staylid.wake-helper.tmp.* || true; /bin/rm -f /Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper.lock || true; fi"
+        ])
+        return lines.joined(separator: "\n")
+    }
+
+    static func install(restoreTimers: Bool, passwordlessWake: Bool? = nil, installHelper: Bool = true, prompt: String) -> String? {
+        let uid = getuid()
+        let preservedMode2: Bool = {
+            if case .pmsetPlusWake = ruleState { return true }
+            return false
+        }()
+        let digest = WakeHelperBuild.expectedSHA256
+        let helperPath = installHelper ? bundledHelperPath : nil
+        let includeHelper = (helperPath != nil && digest != nil)
+        let effectiveMode2: Bool
+        if let explicit = passwordlessWake {
+            if explicit && !includeHelper {
+                return L("Wake Helper is unavailable in this build.", "当前版本未包含唤醒 Helper。")
+            }
+            effectiveMode2 = explicit
+        } else {
+            effectiveMode2 = preservedMode2 && includeHelper
+        }
+        guard let script = buildInstallScript(
+            restoreTimers: restoreTimers,
+            passwordlessWake: effectiveMode2,
+            bundledHelperPath: includeHelper ? helperPath : nil,
+            expectedDigest: includeHelper ? digest : nil,
+            uid: uid
+        ) else {
+            return L("Could not compose authorization script.", "无法生成授权脚本。")
+        }
+        guard let expectedLine = effectiveMode2 ? digest.flatMap({ mode2Rule(uid: uid, digest: $0) }) : mode1Rule(uid: uid) else {
+            return L("Could not compose sudoers rule.", "无法生成免密规则。")
+        }
+        if let err = runAsAdmin(script, prompt: prompt) { return err }
+        invalidateRuleCache()
+        guard readUncached(rulePath) == expectedLine else {
+            return L("Failed to write sudoers configuration file", "配置文件没有写入成功")
+        }
+        if includeHelper {
+            guard case .verified(let installedDigest) = WakeHelperVerifier.verifyInstalled(), installedDigest == digest else {
+                return L("Wake Helper verification failed after installation.", "安装后未能通过唤醒 Helper 完整性校验。")
+            }
+        }
+        return nil
     }
 }
 
@@ -761,7 +984,7 @@ enum CLIProtocol {
     static func shouldRunAsCLI(arguments: [String] = CommandLine.arguments) -> Bool {
         guard !arguments.isEmpty else { return false }
         let exeName = URL(fileURLWithPath: arguments[0]).lastPathComponent
-        if arguments.count >= 2 && (arguments[1] == CrashWatchdog.flag || arguments[1] == CLIClient.execHelperFlag || arguments[1] == WakeAdminHelper.flag) { return false }
+        if arguments.count >= 2 && (arguments[1] == CrashWatchdog.flag || arguments[1] == CLIClient.execHelperFlag) { return false }
         if arguments.count >= 2 && arguments[1].hasPrefix("-psn_") { return false }
         if arguments.count >= 2 && arguments[1] == "--lease-parent" { return true }
         if exeName == "staylid" { return true }
@@ -3552,10 +3775,6 @@ enum WakeScheduleError: Error, Equatable {
     }
 }
 
-struct OSScheduledPowerEvent: Equatable { let timeEpochSec: Int64; let type: String; let owner: String }
-struct OSScheduledPowerEventsSnapshot: Equatable { let rawCount: Int; let events: [OSScheduledPowerEvent]; let decodeFailureCount: Int }
-enum WakeSchedulerBackendError: Error, Equatable { case cancelled, quotaExceeded, osQuotaExceeded, duplicateTarget, invalidHorizon, failed(String) }
-
 protocol WakeSchedulerBackend {
     func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot?
     func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]?
@@ -3566,111 +3785,322 @@ extension WakeSchedulerBackend {
     func copyScheduledPowerEvents() -> [OSScheduledPowerEvent]? { copyScheduledPowerEventsSnapshot()?.events }
 }
 
-enum WakeAdminHelper {
-    static let flag = "--wake-helper", txLockPath = "/var/run/staylid-wake-tx.lock"
+enum WakeHelperVerifyResult: Equatable {
+    case verified(digest: String)
+    case missing
+    case unsafePermissions
+    case outdated
+    case unavailableInBuild
+}
 
-    static func parseArgs(_ args: [String], nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> (op: String, epoch: Int64, uid: uid_t)? {
-        guard args.count == 5, args[1] == flag, args[2] == "schedule" || args[2] == "cancel",
-              let epoch = Int64(args[3]), let uidRaw = UInt32(args[4]) else { return nil }
-        if args[2] == "schedule" {
-            let (delta, overflow) = epoch.subtractingReportingOverflow(nowEpochSec)
-            guard !overflow, (ScheduledWakeStore.minHorizonSec...ScheduledWakeStore.maxHorizonSec).contains(delta) else { return nil }
+/// Verifies the standalone root wake helper directory chain, file ownership/mode, and live SHA-256 digest (v1.5.0 spec B9, B12.4, D3).
+/// Never caches the digest; hashes the open descriptor on every call (~114-220 KB).
+enum WakeHelperVerifier {
+    static func verifyInstalled() -> WakeHelperVerifyResult {
+        verify(
+            directoryChain: ["/", "/Library", WakeHelperShared.helperDirectoryPath],
+            helperPath: WakeHelperShared.helperInstallPath,
+            expectedSHA256: WakeHelperBuild.expectedSHA256,
+            compatibleSHA256s: WakeHelperBuild.compatibleReleasedSHA256s,
+            requiredDirUID: 0,
+            requiredFileUID: 0,
+            requiredFileGID: 0
+        )
+    }
+
+    static func verify(
+        directoryChain: [String],
+        helperPath: String,
+        expectedSHA256: String?,
+        compatibleSHA256s: Set<String> = [],
+        requiredDirUID: uid_t = 0,
+        requiredFileUID: uid_t = 0,
+        requiredFileGID: gid_t = 0
+    ) -> WakeHelperVerifyResult {
+        guard let expected = expectedSHA256, Privileged.isValidSHA256Hex(expected) else {
+            return .unavailableInBuild
         }
-        return (args[2], epoch, uid_t(uidRaw))
+        // Directory chain: real directory, owned by requiredDirUID, no group/other write bit (no gid check per Q1).
+        for dir in directoryChain {
+            var dst = stat()
+            guard Darwin.lstat(dir, &dst) == 0 else {
+                return errno == ENOENT ? .missing : .unsafePermissions
+            }
+            guard (dst.st_mode & S_IFMT) == S_IFDIR,
+                  dst.st_uid == requiredDirUID,
+                  (dst.st_mode & 0o0022) == 0 else {
+                return .unsafePermissions
+            }
+        }
+        // Open helper without following symlinks; fstat checks regular file, root:wheel, exact mode 0555.
+        let fd = Darwin.open(helperPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .missing : .unsafePermissions
+        }
+        defer { _ = Darwin.close(fd) }
+        var fst = stat()
+        guard Darwin.fstat(fd, &fst) == 0,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_uid == requiredFileUID,
+              fst.st_gid == requiredFileGID,
+              (fst.st_mode & 0o7777) == 0o0555,
+              fst.st_size > 0,
+              fst.st_size <= Int64(WakeHelperShared.maxHelperBytes) else {
+            return .unsafePermissions
+        }
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        var totalRead = 0
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, 16_384) }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .unsafePermissions
+            }
+            if n == 0 { break }
+            totalRead += n
+            if totalRead > WakeHelperShared.maxHelperBytes { return .unsafePermissions }
+            buf.withUnsafeBytes { _ = CC_SHA256_Update(&ctx, $0.baseAddress!, CC_LONG(n)) }
+        }
+        guard totalRead > 0 else { return .unsafePermissions }
+        var digestBytes = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digestBytes, &ctx)
+        let hex = digestBytes.map { String(format: "%02x", $0) }.joined()
+        var allowed = compatibleSHA256s
+        allowed.insert(expected)
+        guard allowed.contains(hex) else { return .outdated }
+        return .verified(digest: hex)
+    }
+}
+
+enum WakeAdminHelper {
+    // MARKED EDIT (2026-12-10, v1.5.0 security spec B3/B12.2): moved lock out of group-writable /private/var/run into root-only /Library/PrivilegedHelperTools.
+    static let txLockPath = WakeHelperShared.helperLockPath
+
+    /// Strict 4-argument helper CLI parser (v1.5.0 spec B8.4, B12.2) with schedule horizon check.
+    static func parseArgs(_ args: [String], nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> (op: String, epoch: Int64, uid: uid_t)? {
+        guard let parsed = WakeHelperShared.parseHelperArgs(args) else { return nil }
+        if parsed.op == .schedule {
+            let (delta, overflow) = parsed.epoch.subtractingReportingOverflow(nowEpochSec)
+            guard !overflow, (WakeHelperShared.minHorizonSec...WakeHelperShared.maxHorizonSec).contains(delta) else { return nil }
+        }
+        return (parsed.op.rawValue, parsed.epoch, parsed.uid)
     }
 
     static func admitScheduleTransaction(
         targetEpochSec: Int64, owner: String, nowEpochSec: Int64,
         readSnapshot: () -> OSScheduledPowerEventsSnapshot?, scheduleOS: (Int64, String) -> Bool
     ) -> Result<Void, WakeSchedulerBackendError> {
-        let (delta, overflow) = targetEpochSec.subtractingReportingOverflow(nowEpochSec)
-        guard !overflow, (ScheduledWakeStore.minHorizonSec...ScheduledWakeStore.maxHorizonSec).contains(delta) else { return .failure(.invalidHorizon) }
-        guard let snap = readSnapshot() else { return .failure(.failed("os_inventory_unavailable")) }
-        guard snap.rawCount + 1 < ScheduledWakeStore.maxTotalOSEvents else { return .failure(.osQuotaExceeded) }
-        guard snap.decodeFailureCount == 0 else { return .failure(.failed("os_inventory_incomplete")) }
-        if snap.events.contains(where: { ScheduledWakeStore.matchesOSIdentity($0, epoch: targetEpochSec, owner: owner) }) { return .failure(.duplicateTarget) }
-        guard snap.events.filter({ $0.owner == owner && $0.timeEpochSec >= nowEpochSec }).count < ScheduledWakeStore.maxActivePerUID else { return .failure(.quotaExceeded) }
-        return scheduleOS(targetEpochSec, owner) ? .success(()) : .failure(.failed("io_schedule_failed"))
+        WakeHelperShared.admitScheduleTransaction(
+            targetEpochSec: targetEpochSec,
+            owner: owner,
+            nowEpochSec: nowEpochSec,
+            readSnapshot: readSnapshot,
+            scheduleOS: scheduleOS
+        )
     }
 
     static func copyOSScheduledEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
-        guard let cfArray = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() else {
-            return OSScheduledPowerEventsSnapshot(rawCount: 0, events: [], decodeFailureCount: 0)
-        }
-        guard let rawItems = cfArray as? [Any] else { return nil }
-        var out: [OSScheduledPowerEvent] = []; out.reserveCapacity(rawItems.count); var decodeFailures = 0
-        for rawItem in rawItems {
-            guard let item = rawItem as? [String: Any],
-                  let date = item[kIOPMPowerEventTimeKey as String] as? Date,
-                  let type = item[kIOPMPowerEventTypeKey as String] as? String,
-                  let owner = item[kIOPMPowerEventAppNameKey as String] as? String else { decodeFailures += 1; continue }
-            out.append(OSScheduledPowerEvent(timeEpochSec: Int64(date.timeIntervalSince1970.rounded()), type: type, owner: owner))
-        }
-        return OSScheduledPowerEventsSnapshot(rawCount: rawItems.count, events: out, decodeFailureCount: decodeFailures)
+        WakeHelperShared.copyOSScheduledEventsSnapshot()
     }
 }
 
-final class InteractiveWakeSchedulerBackend: WakeSchedulerBackend {
-    private let executablePathProvider: () -> String?, adminRunner: (String, String) -> String?, uidProvider: () -> uid_t
+/// Dual-mode production wake scheduler backend (v1.5.0 security spec B4, B8, B9, B13).
+/// Mode 1: interactive administrator prompt via osascript running constant-path `/usr/bin/env -i <helper> <op> <epoch> <uid>`.
+/// Mode 2: passwordless `/usr/bin/sudo -n <helper> <op> <epoch> <uid>` only when root-owned sudoers pins the verified helper digest; never falls back to a modal prompt.
+final class DualModeWakeSchedulerBackend: WakeSchedulerBackend {
+    enum ExecutionMode: Equatable {
+        case mode1Interactive
+        case mode2Passwordless
+    }
+
+    typealias ProcessOutcome = (status: Int32, reason: Process.TerminationReason, output: String)
+
+    private let verifyHelper: () -> WakeHelperVerifyResult
+    private let ruleStateProvider: () -> Privileged.RuleState
+    private let invalidateRuleCache: () -> Void
+    private let mode1Runner: (String, String) -> ProcessOutcome
+    private let mode2Runner: ([String]) -> ProcessOutcome
+    private let uidProvider: () -> uid_t
 
     init(
-        executablePathProvider: @escaping () -> String? = { nil },
-        adminRunner: @escaping (String, String) -> String? = { script, prompt in
-            let r = run("/usr/bin/osascript", ["-e", Privileged.appleScriptSource(script, prompt: prompt)])
-            guard r.status != 0 else { return nil }
-            let msg = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return msg.hasSuffix("(-128)") ? "cancel" : ScheduledWakeStore.sanitizeReason(msg)
+        verifyHelper: @escaping () -> WakeHelperVerifyResult = { WakeHelperVerifier.verifyInstalled() },
+        ruleStateProvider: @escaping () -> Privileged.RuleState = { Privileged.ruleState },
+        invalidateRuleCache: @escaping () -> Void = { Privileged.invalidateRuleCache() },
+        mode1Runner: @escaping (String, String) -> ProcessOutcome = { script, prompt in
+            runWithReason("/usr/bin/osascript", ["-e", Privileged.appleScriptSource(script, prompt: prompt)])
+        },
+        mode2Runner: @escaping ([String]) -> ProcessOutcome = { args in
+            runWithReason("/usr/bin/sudo", args)
         },
         uidProvider: @escaping () -> uid_t = { getuid() }
     ) {
-        self.executablePathProvider = executablePathProvider; self.adminRunner = adminRunner; self.uidProvider = uidProvider
+        self.verifyHelper = verifyHelper
+        self.ruleStateProvider = ruleStateProvider
+        self.invalidateRuleCache = invalidateRuleCache
+        self.mode1Runner = mode1Runner
+        self.mode2Runner = mode2Runner
+        self.uidProvider = uidProvider
     }
 
-    static func buildAdminScript(executablePath: String, op: String, targetEpochSec: Int64, uid: uid_t) -> String? {
-        guard (op == "schedule" || op == "cancel"), executablePath.hasPrefix("/"),
-              !executablePath.contains("\0"), !executablePath.contains("\n"), !executablePath.contains("\r") else { return nil }
-        let escaped = "'" + executablePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return "\(escaped) \(WakeAdminHelper.flag) \(op) \(targetEpochSec) \(uid)"
+    /// Constant-path Mode 1 command with cleared environment and validated canonical integers (v1.5.0 spec B9, B13).
+    static func mode1AdminScript(op: WakeHelperOp, targetEpochSec: Int64, uid: uid_t) -> String? {
+        guard targetEpochSec >= 1_000_000_000,
+              targetEpochSec <= WakeHelperShared.persistedEpochMax,
+              uid != 0, uid != WakeHelperShared.nobodyUID, uid != WakeHelperShared.maxUID else { return nil }
+        return "/usr/bin/env -i \(WakeHelperShared.helperInstallPath) \(op.rawValue) \(targetEpochSec) \(uid)"
     }
 
-    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? { WakeAdminHelper.copyOSScheduledEventsSnapshot() }
+    /// Extracts the trailing parenthesized integer matching `\((-?[0-9]{1,6})\)\s*$` from localized osascript output.
+    static func extractTrailingParensCode(_ output: String) -> Int? {
+        let bytes = Array(output.utf8)
+        var end = bytes.count
+        while end > 0 && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09 || bytes[end - 1] == 0x0A || bytes[end - 1] == 0x0D) {
+            end -= 1
+        }
+        guard end >= 3, bytes[end - 1] == 0x29 else { return nil }
+        var i = end - 2
+        var digits = 0
+        while i >= 0 && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+            digits += 1
+            if digits > 6 { return nil }
+            i -= 1
+        }
+        guard digits >= 1 else { return nil }
+        var sign = 1
+        if i >= 0 && bytes[i] == 0x2D {
+            sign = -1
+            i -= 1
+        }
+        guard i >= 0 && bytes[i] == 0x28 else { return nil }
+        let startDigits = (sign < 0) ? (i + 2) : (i + 1)
+        var val = 0
+        for j in startDigits..<(end - 1) {
+            val = val * 10 + Int(bytes[j] - 0x30)
+        }
+        return sign * val
+    }
 
-    private func runAdminOp(_ op: String, targetEpochSec: Int64, owner: String, prompt: String) -> Result<Void, WakeSchedulerBackendError> {
+    /// Pure exit-code/outcome mapper for both Mode 1 and Mode 2 (v1.5.0 spec B9).
+    /// Returns `nil` on success, or a fixed token error (never leaking raw output onto the wire or records).
+    static func mapWakeHelperOutcome(
+        mode: ExecutionMode,
+        exitStatus: Int32,
+        terminationReason: Process.TerminationReason,
+        output: String
+    ) -> WakeSchedulerBackendError? {
+        if terminationReason == .uncaughtSignal {
+            return .failed("helper_terminated")
+        }
+        if exitStatus == 0 {
+            return nil
+        }
+        switch mode {
+        case .mode1Interactive:
+            guard let code = extractTrailingParensCode(output) else {
+                return .failed("helper_unknown_failure")
+            }
+            if code == -128 { return .cancelled }
+            if let tableCode = Int32(exactly: code).flatMap(WakeHelperExitCode.init(rawValue:)) {
+                return tableCode.clientError
+            }
+            if code == 126 || code == 127 {
+                return .failed("privileged_helper_unavailable")
+            }
+            if code < 0 {
+                return .failed("admin_auth_failed_\(-code)")
+            }
+            return .failed("helper_unknown_failure")
+        case .mode2Passwordless:
+            if exitStatus == 1 {
+                return .failed("wake_auth_required")
+            }
+            if let tableCode = WakeHelperExitCode(rawValue: exitStatus) {
+                return tableCode.clientError
+            }
+            return .failed("helper_exit_\(exitStatus)")
+        }
+    }
+
+    func copyScheduledPowerEventsSnapshot() -> OSScheduledPowerEventsSnapshot? {
+        WakeHelperShared.copyOSScheduledEventsSnapshot()
+    }
+
+    private func runOp(_ op: WakeHelperOp, targetEpochSec: Int64, owner: String, prompt: String) -> Result<Void, WakeSchedulerBackendError> {
         let uid = uidProvider()
-        guard owner == ScheduledWakeStore.ownerForUID(uid) else { return .failure(.failed("invalid_scheduler_args")) }
-        guard let exe = executablePathProvider() else { return .failure(.failed("privileged_helper_unavailable")) }
-        guard let script = Self.buildAdminScript(executablePath: exe, op: op, targetEpochSec: targetEpochSec, uid: uid) else { return .failure(.failed("invalid_scheduler_args")) }
-        if let err = adminRunner(script, prompt) { return err == "cancel" ? .failure(.cancelled) : .failure(.failed(err)) }
-        return .success(())
+        guard owner == WakeHelperShared.ownerForUID(uid),
+              let script = Self.mode1AdminScript(op: op, targetEpochSec: targetEpochSec, uid: uid) else {
+            return .failure(.failed("invalid_scheduler_args"))
+        }
+        let installedDigest: String
+        switch verifyHelper() {
+        case .verified(let d):
+            installedDigest = d
+        case .unavailableInBuild, .missing:
+            return .failure(.failed("privileged_helper_unavailable"))
+        case .unsafePermissions:
+            return .failure(.failed("privileged_helper_untrusted"))
+        case .outdated:
+            return .failure(.failed("privileged_helper_outdated"))
+        }
+
+        switch ruleStateProvider() {
+        case .pmsetPlusWake(let ruleDigest):
+            guard ruleDigest == installedDigest else {
+                return .failure(.failed("wake_rule_outdated"))
+            }
+            let outcome = mode2Runner(["-n", WakeHelperShared.helperInstallPath, op.rawValue, "\(targetEpochSec)", "\(uid)"])
+            if let err = Self.mapWakeHelperOutcome(mode: .mode2Passwordless, exitStatus: outcome.status, terminationReason: outcome.reason, output: outcome.output) {
+                if !outcome.output.isEmpty {
+                    Log.write("wake helper mode2 \(op.rawValue) failed (\(outcome.status)): \(ScheduledWakeStore.sanitizeReason(outcome.output))")
+                }
+                if err == .failed("wake_auth_required") {
+                    invalidateRuleCache()
+                }
+                return .failure(err)
+            }
+            return .success(())
+
+        case .pmsetOnly, .absent, .unrecognized:
+            let outcome = mode1Runner(script, prompt)
+            if let err = Self.mapWakeHelperOutcome(mode: .mode1Interactive, exitStatus: outcome.status, terminationReason: outcome.reason, output: outcome.output) {
+                if !outcome.output.isEmpty {
+                    Log.write("wake helper mode1 \(op.rawValue) failed (\(outcome.status)): \(ScheduledWakeStore.sanitizeReason(outcome.output))")
+                }
+                return .failure(err)
+            }
+            return .success(())
+        }
     }
 
     func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
-        return runAdminOp("schedule", targetEpochSec: targetEpochSec, owner: owner, prompt: L(
-            "StayLid [Experimental] needs administrator authorization to schedule a hardware wake at \(iso).",
-            "StayLid [实验性功能] 需要管理员授权，以在 \(iso) 预约一次硬件唤醒。"
+        return runOp(.schedule, targetEpochSec: targetEpochSec, owner: owner, prompt: L(
+            "StayLid [Experimental] needs administrator authorization to schedule a hardware wake-or-power-on event at \(iso).",
+            "StayLid [实验性功能] 需要管理员授权，以在 \(iso) 预约一次硬件唤醒或开机事件。"
         ))
     }
 
     func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
-        return runAdminOp("cancel", targetEpochSec: targetEpochSec, owner: owner, prompt: L(
-            "StayLid [Experimental] needs administrator authorization to cancel the scheduled hardware wake at \(iso).",
-            "StayLid [实验性功能] 需要管理员授权，以取消 \(iso) 的硬件唤醒预约。"
+        return runOp(.cancel, targetEpochSec: targetEpochSec, owner: owner, prompt: L(
+            "StayLid [Experimental] needs administrator authorization to cancel the scheduled hardware wake-or-power-on event at \(iso).",
+            "StayLid [实验性功能] 需要管理员授权，以取消 \(iso) 的硬件唤醒或开机预约。"
         ))
     }
 }
 
 final class ScheduledWakeStore {
-    static let minHorizonSec: Int64 = 120, maxHorizonSec: Int64 = 2_592_000
+    static let minHorizonSec: Int64 = WakeHelperShared.minHorizonSec, maxHorizonSec: Int64 = WakeHelperShared.maxHorizonSec
     static let defaultHoldSec: Int = 300, minHoldSec: Int = 60, maxHoldSec: Int = 3600
-    static let maxActivePerUID: Int = 8, maxTotalOSEvents: Int = 900, windowEarlySec: Int64 = 5, windowLateSec: Int64 = 90
+    static let maxActivePerUID: Int = WakeHelperShared.maxActivePerUID, maxTotalOSEvents: Int = WakeHelperShared.maxTotalOSEvents, windowEarlySec: Int64 = 5, windowLateSec: Int64 = 90
     static let maxHistoryRecords: Int = 64, maxLoadedActiveRecords: Int = maxActivePerUID + 1
     static let maxReasonBytes: Int = 96, maxOwnerBytes: Int = 64
-    static let persistedEpochRange: ClosedRange<Int64> = -86_400...4_134_067_200
+    static let persistedEpochRange: ClosedRange<Int64> = -86_400...WakeHelperShared.persistedEpochMax
 
     static var defaultStoreURL: URL { CLIProtocol.supportDir.appendingPathComponent("scheduled_wakes.json") }
-    static func ownerForUID(_ uid: uid_t = getuid()) -> String { "io.github.h4ha.staylid.uid.\(uid)" }
+    static func ownerForUID(_ uid: uid_t = getuid()) -> String { WakeHelperShared.ownerForUID(uid) }
 
     static func isValidWakeID(_ raw: String) -> Bool {
         let bytes = raw.utf8
@@ -3744,7 +4174,7 @@ final class ScheduledWakeStore {
     }
 
     static func isValidOwner(_ raw: String) -> Bool {
-        let prefix = "io.github.h4ha.staylid.uid."
+        let prefix = WakeHelperShared.ownerPrefix
         guard raw.utf8.count <= maxOwnerBytes, raw.hasPrefix(prefix) else { return false }
         let suffix = raw.dropFirst(prefix.count)
         return !suffix.isEmpty && UInt32(suffix) != nil
@@ -3769,7 +4199,7 @@ final class ScheduledWakeStore {
     }
 
     static func matchesOSIdentity(_ event: OSScheduledPowerEvent, epoch: Int64, owner: String) -> Bool {
-        event.owner == owner && event.type == (kIOPMAutoWakeOrPowerOn as String) && event.timeEpochSec == epoch
+        WakeHelperShared.matchesOSIdentity(event, epoch: epoch, owner: owner)
     }
 
     static func validateHorizon(targetEpochSec: Int64, nowEpochSec: Int64) -> WakeScheduleError? {
@@ -4093,7 +4523,7 @@ final class ScheduledWakeCoordinator {
 
     init(
         store: ScheduledWakeStore = ScheduledWakeStore(),
-        backend: WakeSchedulerBackend = InteractiveWakeSchedulerBackend(),
+        backend: WakeSchedulerBackend = DualModeWakeSchedulerBackend(),
         bridge: DarkWakeBridgeAssertion = DarkWakeBridgeAssertion(),
         owner: String = ScheduledWakeStore.ownerForUID(),
         evaluationPermitted: Bool = true,
@@ -4230,6 +4660,19 @@ final class ScheduledWakeCoordinator {
         }
     }
 
+    func hasOwnedWakesToCancel() -> Bool {
+        let hasLocal = store.allRecords().contains {
+            $0.owner == owner && ($0.status == .scheduled || $0.status == .pendingAdd || $0.status == .pendingCancel || $0.status == .reserved)
+        }
+        if hasLocal { return true }
+        if let snap = backend.copyScheduledPowerEventsSnapshot() {
+            if snap.events.contains(where: { $0.owner == owner && $0.type == WakeHelperShared.wakeEventType }) {
+                return true
+            }
+        }
+        return false
+    }
+
     func cancelAllWakes() -> Result<[ScheduledWakeRecord], WakeScheduleError> {
         lock.lock()
         guard !cancelAllInProgress else { lock.unlock(); return .failure(.backendFailed("cancel_all_in_progress")) }
@@ -4255,7 +4698,7 @@ final class ScheduledWakeCoordinator {
         }
         lock.lock(); for r in localPending { trustedRecordIDs.remove(r.id) }; lock.unlock()
 
-        var processedEpochs: Set<Int64> = []; let ownedType = kIOPMAutoWakeOrPowerOn as String
+        var processedEpochs: Set<Int64> = []; let ownedType = WakeHelperShared.wakeEventType
         for (idx, rec) in localPending.enumerated() {
             if Self.osPresence(in: initialSnap, epoch: rec.targetEpochSec, owner: owner) != false && !processedEpochs.contains(rec.targetEpochSec) {
                 if case .failure(let bErr) = backend.cancelWake(targetEpochSec: rec.targetEpochSec, owner: owner) {
@@ -4740,6 +5183,9 @@ final class AppStore: NSObject, ObservableObject {
     @Published private(set) var cliInstallState: CLIInstallState = .notInstalled
     @Published private(set) var cliStateLoaded = false
     @Published private(set) var cliBusy = false
+    @Published private(set) var wakeHelperStatus: WakeHelperVerifyResult = .unavailableInBuild
+    @Published private(set) var ruleState: Privileged.RuleState = .absent
+    @Published private(set) var privilegedOpInProgress = false
     private let cliQueue = DispatchQueue(label: "staylid.cli.installer")
     @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
     @Published var urlAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "urlAutomationEnabled") as? Bool ?? false { didSet { defaults.set(urlAutomationEnabled, forKey: "urlAutomationEnabled") } }
@@ -4770,7 +5216,8 @@ final class AppStore: NSObject, ObservableObject {
     private var lastIconState: OwlIcon.State?, lastBadge: String?, lastTip: String?, uninstallInProgress = false
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
     private var appliedCliLeaseGeneration: UInt64 = 0
-    private var canUpdateLoginItem: Bool { !uninstallInProgress && !state.terminating && !state.uninstalled }
+    private var canUpdateLoginItem: Bool { !uninstallInProgress && !privilegedOpInProgress && !state.terminating && !state.uninstalled }
+    var canRunPrivilegedOp: Bool { !privilegedOpInProgress && !uninstallInProgress && !manualEnable.isOpen && !state.terminating && !state.uninstalled }
     static let releasesURL = "https://github.com/H4Ha/StayLid/releases", verificationURL = "https://github.com/H4Ha/StayLid/blob/main/docs/VERIFICATION.md"
     private static let badgeAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)]
 
@@ -5566,7 +6013,7 @@ final class AppStore: NSObject, ObservableObject {
             surface?.clearSuppressedToggle(); RunLoop.main.perform(inModes: [.default]) { [weak self] in if Alerts.modalDepth == 0 { self?.toggleFromUser() } }; return
         }; surface?.toggle()
     }
-    private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn }
+    private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn && !privilegedOpInProgress && !uninstallInProgress }
     private var notificationOffPending = false
     func toggleFromUser() { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil) } }
     func disableFromNotification() {
@@ -5984,11 +6431,77 @@ final class AppStore: NSObject, ObservableObject {
             }
         }
     }
+    func refreshWakeHelperAndRuleStatus() {
+        let latestRule = Privileged.ruleState
+        if ruleState != latestRule { ruleState = latestRule }
+        wakeAdminQueue.async { [weak self] in
+            let helper = WakeHelperVerifier.verifyInstalled()
+            let rule = Privileged.ruleState
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                if s.wakeHelperStatus != helper { s.wakeHelperStatus = helper }
+                if s.ruleState != rule { s.ruleState = rule }
+            }
+        }
+    }
+
+    static func firstEnableAdminPrompt(includesHelper: Bool) -> String {
+        if includesHelper {
+            return L(
+                "StayLid needs one-time administrator authorization to install your scoped sleep-toggle sudoers rule ('pmset -a disablesleep 0' and '1' only) and its read-only root Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Scheduled wakes still ask for administrator confirmation unless you turn on passwordless wake in Settings.",
+                "StayLid 需要一次管理员授权，以写入仅限你账户的防休眠规则（仅允许 'pmset -a disablesleep 0' 与 '1'）并安装位于 \(WakeHelperShared.helperInstallPath) 的只读 root 唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。除非你在设置中明确开启免密预约，否则每次预约唤醒仍会要求管理员确认。"
+            )
+        }
+        return L(
+            "StayLid needs one-time administrator authorization so toggling awake mode won't ask for your password again. This rule only allows your account to run 'pmset -a disablesleep 0' and '1'.",
+            "StayLid 需要配置一次管理员授权，以后开关不再需要输入密码。授权只允许你的账户执行 'pmset -a disablesleep 0' 与 '1' 这两条命令。"
+        )
+    }
+
+    static func helperInstallAdminPrompt(passwordlessWake: Bool) -> String {
+        if passwordlessWake {
+            return L(
+                "StayLid needs administrator authorization to install or update its root Wake Helper at \(WakeHelperShared.helperInstallPath) and enable passwordless scheduling for [Experimental] wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). With passwordless wake on, any program running under this account — not only StayLid — can schedule and cancel StayLid wakes without a password.",
+                "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的 root 唤醒 Helper，并开启 [实验性功能] 免密预约唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。开启后，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约和取消 StayLid 唤醒。"
+            )
+        }
+        return L(
+            "StayLid needs administrator authorization to install or update its read-only root Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Your sudoers rule stays limited to 'pmset -a disablesleep 0' and '1', and each scheduled wake asks for administrator confirmation.",
+            "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的只读 root 唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。免密规则保持仅限 'pmset -a disablesleep 0' 与 '1'，每次预约唤醒都会请求管理员确认。"
+        )
+    }
+
+    @discardableResult
+    func runPrivilegedInstall(
+        restoreTimers: Bool = false,
+        passwordlessWake: Bool? = nil,
+        installHelper: Bool = true,
+        prompt: String,
+        allowInsideManualEnable: Bool = false
+    ) -> String? {
+        guard !privilegedOpInProgress, !uninstallInProgress, !state.terminating, !state.uninstalled,
+              (allowInsideManualEnable || !manualEnable.isOpen) else {
+            return L("Another authorization operation is already in progress.", "另一项授权操作正在进行中。")
+        }
+        privilegedOpInProgress = true
+        defer {
+            privilegedOpInProgress = false
+            refreshWakeHelperAndRuleStatus()
+        }
+        return Privileged.install(
+            restoreTimers: restoreTimers,
+            passwordlessWake: passwordlessWake,
+            installHelper: installHelper,
+            prompt: prompt
+        )
+    }
+
     private func enableWithChecks(timerDuration: TimeInterval?, timerDeadline: TimeInterval? = nil, autoOffOnLidOpen: Bool = false, manualDim: Bool = false) {
         manualEnable.run(canEnable: { self.canEnableManually }, prepare: { () -> (battery: Bool, thermal: Bool)? in
             if !Privileged.anyRuleAvailable {
                 self.surface?.dismiss(animated: false)
-                if let err = Privileged.install(restoreTimers: false, prompt: L("StayLid needs one-time administrator authorization so toggling awake mode won't ask for your password again. This rule only allows your account to run 'pmset -a disablesleep 0' and '1'.", "StayLid 需要配置一次管理员授权，以后开关不再需要输入密码。授权只允许你的账户执行 'pmset -a disablesleep 0' 与 '1' 这两条命令。")) {
+                let includesHelper = WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
+                if let err = self.runPrivilegedInstall(restoreTimers: false, passwordlessWake: nil, installHelper: true, prompt: Self.firstEnableAdminPrompt(includesHelper: includesHelper), allowInsideManualEnable: true) {
                     if err != "cancel" { Alerts.ask(L("Authorization Failed", "免密配置失败"), err) }; return nil
                 }
             }
@@ -6008,21 +6521,62 @@ final class AppStore: NSObject, ObservableObject {
     }
     private var allNeverNotice: String { L("\n\nYour display, system, and disk sleep timers are all set to 'Never', likely left over from a legacy tool (macOS defaults: 2 min on battery, 10 min on AC).", "\n\n检测到显示器、系统和硬盘睡眠时间都是「永不」，很可能是旧版留下的。（macOS 默认：用电池 2 分钟、接电源 10 分钟关显示器。）") }
     func uninstallApp() {
-        guard canUpdateLoginItem, !loginItemBusy else { return }; uninstallInProgress = true
+        guard canUpdateLoginItem, !loginItemBusy, !manualEnable.isOpen else { return }; uninstallInProgress = true
         surface?.dismiss(animated: false); let allNever = Power.legacyTimers() == .allNever
-        var msg = L("This will:\n• Disable StayLid and restore normal sleep\n• Remove the sudoers rule (requires admin password)\n• Delete StayLid logs and preferences\n• Move StayLid.app to Trash\n\nThis action cannot be undone.", "将执行以下操作：\n• 关闭 StayLid，恢复系统正常休眠\n• 删除免密配置（需要输入一次管理员密码）\n• 删除本 App 的日志和偏好设置\n• 把 StayLid 移到废纸篓\n\n此操作不可撤销。")
+        var msg = L("This will:\n• Disable StayLid and restore normal sleep\n• Remove the sudoers rule and Wake Helper (requires admin password)\n• Delete StayLid logs and preferences\n• Move StayLid.app to Trash\n\nThis action cannot be undone.", "将执行以下操作：\n• 关闭 StayLid，恢复系统正常休眠\n• 删除免密配置与唤醒 Helper（需要输入一次管理员密码）\n• 删除本 App 的日志和偏好设置\n• 把 StayLid 移到废纸篓\n\n此操作不可撤销。")
         if allNever { msg += allNeverNotice }
         if Privileged.legacyRulePresent { msg += L("\n\nThe legacy nosleep-mac rule (/etc/sudoers.d/nosleep) will also be removed. If nosleep-mac v1.6 or older is still used on this Mac, it will need to be authorized again.", "\n\n同时会删除旧版 nosleep-mac 的免密配置（/etc/sudoers.d/nosleep）。如果这台 Mac 上还在使用 nosleep-mac v1.6 或更早版本，需要重新授权。") }
         let (resp, restoreTimers) = Alerts.ask(L("Uninstall StayLid?", "确认卸载 StayLid？"), msg, buttons: [L("Uninstall", "确认卸载"), L("Cancel", "取消")], style: .critical, checkbox: allNever ? (L("Also restore macOS default sleep timers", "同时恢复 macOS 默认睡眠时间"), Privileged.legacyRulePresent) : nil)
         guard resp == .alertFirstButtonReturn else { uninstallInProgress = false; return }
-        // Run interactive wake cancellation off-main so AC loss, thermal, and expiry callbacks never stall.
+        startUninstallWakeCancel(restoreTimers: restoreTimers, allowHelperRecovery: true)
+    }
+
+    private func startUninstallWakeCancel(restoreTimers: Bool, allowHelperRecovery: Bool) {
+        // Run wake inventory check & interactive wake cancellation off-main so AC loss, thermal, and expiry callbacks never stall.
         wakeAdminQueue.async { [weak self] in
             guard let self = self else { return }
+            if allowHelperRecovery,
+               self.wakeCoordinator.hasOwnedWakesToCancel(),
+               WakeHelperBuild.expectedSHA256 != nil,
+               Privileged.bundledHelperPath != nil {
+                if case .verified = WakeHelperVerifier.verifyInstalled() {
+                    // Verified helper present; proceed directly to cancelAllWakes.
+                } else {
+                    DispatchQueue.main.async {
+                        self.offerUninstallHelperRecovery(restoreTimers: restoreTimers)
+                    }
+                    return
+                }
+            }
             let wakeRes = self.wakeCoordinator.cancelAllWakes()
             DispatchQueue.main.async {
                 self.continueUninstallAfterWakeCancel(wakeRes, restoreTimers: restoreTimers)
             }
         }
+    }
+
+    /// Security spec B10: if scheduled wakes exist for this account and the Wake Helper is missing/outdated,
+    /// offer a single-prompt helper reinstall so uninstall never dead-ends.
+    private func offerUninstallHelperRecovery(restoreTimers: Bool) {
+        guard !state.terminating, !state.uninstalled else { uninstallInProgress = false; return }
+        let (resp, _) = Alerts.ask(
+            L("Wake Helper Needed to Cancel Scheduled Wakes", "需要先恢复唤醒 Helper 以取消定时唤醒"),
+            L("StayLid found scheduled wake event(s) for your account, but the root Wake Helper at \(WakeHelperShared.helperInstallPath) is missing or outdated. Reinstall the helper once so StayLid can cancel those wakes before uninstalling.", "检测到当前账户仍有待触发的定时唤醒事件，但位于 \(WakeHelperShared.helperInstallPath) 的 root 唤醒 Helper 缺失或版本过旧。请先重新安装一次该 Helper，以便卸载前安全取消这些唤醒。"),
+            buttons: [L("Reinstall Helper & Continue", "重新安装并继续卸载"), L("Cancel", "取消")],
+            style: .warning
+        )
+        guard resp == .alertFirstButtonReturn else { uninstallInProgress = false; return }
+        if let err = Privileged.install(
+            restoreTimers: false,
+            passwordlessWake: nil,
+            installHelper: true,
+            prompt: Self.helperInstallAdminPrompt(passwordlessWake: Privileged.passwordlessWakeDigest != nil)
+        ) {
+            uninstallInProgress = false
+            if err != "cancel" { Alerts.ask(L("Uninstall Failed", "卸载失败"), err) }
+            return
+        }
+        startUninstallWakeCancel(restoreTimers: restoreTimers, allowHelperRecovery: false)
     }
 
     private func continueUninstallAfterWakeCancel(_ wakeRes: Result<[ScheduledWakeRecord], WakeScheduleError>, restoreTimers: Bool) {
@@ -6033,8 +6587,8 @@ final class AppStore: NSObject, ObservableObject {
             return
         }
         workQueue.sync {}; let fm = FileManager.default
-        if fm.fileExists(atPath: Privileged.rulePath) || Privileged.legacyRulePresent || !Power.sleepConfirmedEnabled || restoreTimers {
-            if let err = Privileged.runAsAdmin(Privileged.uninstallScript(restoreTimers: restoreTimers), prompt: L("StayLid needs authorization to remove its sudoers rule and restore normal sleep.", "StayLid 需要管理员授权以删除免密配置并恢复系统休眠。")) { if err != "cancel" { Alerts.ask(L("Uninstall Failed", "卸载失败"), err) }; return }
+        if fm.fileExists(atPath: Privileged.rulePath) || Privileged.legacyRulePresent || fm.fileExists(atPath: WakeHelperShared.helperInstallPath) || !Power.sleepConfirmedEnabled || restoreTimers {
+            if let err = Privileged.runAsAdmin(Privileged.uninstallScript(restoreTimers: restoreTimers), prompt: L("StayLid needs authorization to remove its sudoers rule, clean up the Wake Helper if no other user needs it, and restore normal sleep.", "StayLid 需要管理员授权以删除免密配置、在无其他账户使用时清理唤醒 Helper，并恢复系统休眠。")) { if err != "cancel" { Alerts.ask(L("Uninstall Failed", "卸载失败"), err) }; return }
             Privileged.invalidateRuleCache()
         }
         let ruleGone = !fm.fileExists(atPath: Privileged.rulePath)
@@ -6054,12 +6608,13 @@ final class AppStore: NSObject, ObservableObject {
         if #available(macOS 13.0, *) { loginQueue.async { try? SMAppService.mainApp.unregister(); DispatchQueue.main.async(execute: finish) } } else { finish() }
     }
     private func offerSecurityUpgrade() {
-        guard Privileged.legacyRulePresent else { return }; let timers = Power.legacyTimers()
+        guard Privileged.legacyRulePresent, canRunPrivilegedOp else { return }; let timers = Power.legacyTimers()
+        let includesHelper = WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
         var msg = L("A legacy sudoers rule (/etc/sudoers.d/nosleep) was found that allows any user on this Mac to run any pmset command without a password.\n\nStayLid uses a scoped per-user rule that allows only your account to toggle 'pmset -a disablesleep 0/1'. Upgrading removes the legacy rule; other accounts on this Mac that still use the old app will need to authorize again.", "检测到旧版免密配置（/etc/sudoers.d/nosleep），它允许这台 Mac 上的任何账户免密执行 pmset 的所有功能。\n\nStayLid 仅允许你的账户执行 'pmset -a disablesleep 0/1' 这两条命令。升级会删除旧版配置；这台 Mac 上其他账户如果还在用旧版，需要各自重新授权。")
         if timers == .allNever { msg += allNeverNotice } else if timers == .v16Off { msg += L("\n\nYour battery display sleep timer is set to 10 minutes, possibly overridden by a legacy tool (macOS default: 2 min).", "\n\n检测到用电池时关显示器的时间是 10 分钟，可能是旧版关闭时统一设置的（macOS 默认 2 分钟）。") }
         let (resp, restore) = Alerts.ask(L("Tighten Legacy Sudoers Rule (Recommended)", "收紧旧版免密配置（建议）"), msg, buttons: [L("Upgrade", "升级"), L("Later", "以后再说")], checkbox: timers != .none ? (L("Also restore macOS default sleep timers", "同时恢复 macOS 默认睡眠时间"), timers == .allNever) : nil)
         guard resp == .alertFirstButtonReturn else { defaults.set(Date().timeIntervalSince1970, forKey: "upgradeDeclinedAt"); return }
-        if let err = Privileged.install(restoreTimers: timers != .none && restore, prompt: L("StayLid will tighten the passwordless sudoers configuration to only the two sleep-toggle commands.", "StayLid 将收紧免密配置，只保留开关所需的两条命令。")) { if err != "cancel" { Alerts.ask(L("Upgrade Failed", "升级失败"), err) } }
+        if let err = runPrivilegedInstall(restoreTimers: timers != .none && restore, passwordlessWake: nil, installHelper: true, prompt: Self.firstEnableAdminPrompt(includesHelper: includesHelper)) { if err != "cancel" { Alerts.ask(L("Upgrade Failed", "升级失败"), err) } }
         else { defaults.removeObject(forKey: "upgradeDeclinedAt") }
     }
     func refreshStatusBar() {

@@ -121,7 +121,7 @@ measure("CLIProtocol.parseWireKV(5 pairs+label)", iters: 200_000) {
 EOF
     swiftc -O -swift-version 5 -warnings-as-errors \
         -framework Cocoa -framework IOKit -framework Carbon -framework ServiceManagement -framework UserNotifications \
-        "$ROOT/Sources/StayLidCore.swift" "$TMP_DIR/shell_lib.swift" "$TMP_DIR/main.swift" \
+        "$ROOT/Sources/StayLidCore.swift" "$ROOT/Sources/WakeHelperShared.swift" "$ROOT/Sources/WakeHelperDigestDefault.swift" "$TMP_DIR/shell_lib.swift" "$TMP_DIR/main.swift" \
         -o "$TMP_DIR/bench-micro"
     "$TMP_DIR/bench-micro"
     echo ""

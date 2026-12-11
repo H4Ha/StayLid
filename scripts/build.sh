@@ -30,7 +30,7 @@ echo "🔧 Building $APP_NAME v$VERSION..."
 
 # 1. Clean build directory
 rm -rf "$BUILD_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Helpers"
 TMP_DIR="$(mktemp -d)"
 MOUNT_DEV=""
 cleanup_build() {
@@ -41,21 +41,53 @@ cleanup_build() {
 }
 trap cleanup_build EXIT
 
-# 2. Compile Universal Binary (arm64 + x86_64, minOS 11.0, zero warnings)
+# 2. Compile & sign standalone Universal Wake Helper first (v1.5.0 spec B5)
 WARNINGS_FLAG="-warnings-as-errors"
 if [ "${STAYLID_ALLOW_WARNINGS:-0}" = "1" ]; then WARNINGS_FLAG=""; fi
+HELPER_BIN="$TMP_DIR/staylid-wake-helper"
+for ARCH in arm64 x86_64; do
+    echo "🔐 Compiling staylid-wake-helper ($ARCH)..."
+    swiftc -O -swift-version 5 $WARNINGS_FLAG \
+        -target "$ARCH-apple-macos$MIN_MACOS" \
+        -o "$TMP_DIR/staylid-wake-helper_${ARCH}" \
+        "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
+        "$PROJECT_DIR/Sources/StayLidWakeHelper.swift" \
+        -framework CoreFoundation -framework IOKit
+done
+lipo -create "$TMP_DIR/staylid-wake-helper_arm64" "$TMP_DIR/staylid-wake-helper_x86_64" -output "$HELPER_BIN"
+lipo "$HELPER_BIN" -verify_arch arm64 x86_64
+chmod +x "$HELPER_BIN"
+codesign --force --sign - --identifier io.github.h4ha.staylid.wake-helper -o runtime "$HELPER_BIN"
+
+DIGEST="$(/usr/bin/shasum -a 256 "$HELPER_BIN" | cut -d' ' -f1)"
+if ! printf '%s\n' "$DIGEST" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "❌ Invalid wake helper SHA-256 digest: $DIGEST" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/WakeHelperDigest.swift" <<EOF
+enum WakeHelperBuild {
+    static let expectedSHA256: String? = "$DIGEST"
+    static let compatibleReleasedSHA256s: Set<String> = []
+}
+EOF
+
+# 3. Compile Universal App Binary with pinned helper digest (arm64 + x86_64, minOS 11.0, zero warnings)
 for ARCH in arm64 x86_64; do
     echo "📝 Compiling $APP_NAME ($ARCH)..."
     swiftc -O -swift-version 5 $WARNINGS_FLAG \
         -target "$ARCH-apple-macos$MIN_MACOS" \
         -o "$TMP_DIR/${APP_NAME}_${ARCH}" \
         "$PROJECT_DIR/Sources/StayLidCore.swift" \
+        "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
+        "$TMP_DIR/WakeHelperDigest.swift" \
         "$PROJECT_DIR/Sources/StayLid.swift" \
         -framework Cocoa -framework SwiftUI -framework Carbon -framework IOKit -framework ServiceManagement -framework UserNotifications
 done
 lipo -create "$TMP_DIR/${APP_NAME}_arm64" "$TMP_DIR/${APP_NAME}_x86_64" -output "$APP_DIR/Contents/MacOS/$APP_NAME"
 lipo "$APP_DIR/Contents/MacOS/$APP_NAME" -verify_arch arm64 x86_64
 chmod +x "$APP_DIR/Contents/MacOS/$APP_NAME"
+cp "$HELPER_BIN" "$APP_DIR/Contents/Helpers/staylid-wake-helper"
+chmod 0755 "$APP_DIR/Contents/Helpers/staylid-wake-helper"
 
 # 3. Bundle metadata, localizations, and MIT license
 /usr/bin/plutil -lint "$PROJECT_DIR/Resources/Info.plist" >/dev/null
@@ -84,16 +116,39 @@ else
     exit 1
 fi
 
-# 5. Ad-hoc sign and verify
+# 5. Ad-hoc sign outer bundle WITHOUT --deep (preserving nested helper signature & digest) and verify
 echo "✍️ Signing..."
 xattr -cr "$APP_DIR"
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --sign - "$APP_DIR"
 if codesign --verify --deep --strict "$APP_DIR"; then
     echo "✅ Signature verified"
 else
     echo "❌ Signature verification failed"
     exit 1
 fi
+
+# 5b. Final build-time digest, linkage, and no-spawn stakes (v1.5.0 spec B5, B12.6)
+BUNDLED_HELPER="$APP_DIR/Contents/Helpers/staylid-wake-helper"
+BUNDLED_DIGEST="$(/usr/bin/shasum -a 256 "$BUNDLED_HELPER" | cut -d' ' -f1)"
+if [ "$BUNDLED_DIGEST" != "$DIGEST" ]; then
+    echo "❌ Bundled wake helper digest mismatch: expected $DIGEST, got $BUNDLED_DIGEST" >&2
+    exit 1
+fi
+if ! LC_ALL=C grep -a -q "$DIGEST" "$APP_DIR/Contents/MacOS/$APP_NAME"; then
+    echo "❌ Main app binary does not contain pinned wake helper digest $DIGEST" >&2
+    exit 1
+fi
+if otool -L "$BUNDLED_HELPER" | grep -Eq '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation'; then
+    echo "❌ Wake helper links forbidden framework (Foundation/AppKit/Cocoa/SwiftUI):" >&2
+    otool -L "$BUNDLED_HELPER" >&2
+    exit 1
+fi
+if nm -u "$BUNDLED_HELPER" | grep -Eq '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)'; then
+    echo "❌ Wake helper imports forbidden process-spawning/dlopen symbol:" >&2
+    nm -u "$BUNDLED_HELPER" | grep -E '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)' >&2
+    exit 1
+fi
+echo "🔐 Wake Helper verified: sha256:${DIGEST:0:16}… ($(lipo -archs "$BUNDLED_HELPER"), $(du -sh "$BUNDLED_HELPER" | cut -f1))"
 
 echo ""
 echo "✅ Build complete!"
@@ -109,6 +164,11 @@ if [ "${1:-}" = "dmg" ]; then
     STAGING="$TMP_DIR/dmg"
     mkdir -p "$STAGING"
     cp -R "$APP_DIR" "$STAGING/"
+    STAGED_DIGEST="$(/usr/bin/shasum -a 256 "$STAGING/$APP_NAME.app/Contents/Helpers/staylid-wake-helper" | cut -d' ' -f1)"
+    if [ "$STAGED_DIGEST" != "$DIGEST" ]; then
+        echo "❌ Staged DMG wake helper digest mismatch: expected $DIGEST, got $STAGED_DIGEST" >&2
+        exit 1
+    fi
     ln -s /Applications "$STAGING/Applications"
 
     BG_SRC="$PROJECT_DIR/Resources/dmg-background.tiff"
