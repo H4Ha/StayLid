@@ -9350,8 +9350,8 @@ struct OnboardingView: View {
                         .font(.system(size: 12, weight: .medium)).foregroundColor(Pal.awake.ink).lineLimit(1)
                 }.padding(.bottom, 12)
             } else {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "shield").font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.awake.ink).padding(.top, 1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "shield").font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.awake.ink)
                     Text(L("Never reads keystrokes. No Accessibility or Screen Recording. Never goes online.", "不读取键盘输入，不需要辅助功能或录屏权限，完全不联网。"))
                         .font(.system(size: 11)).foregroundColor(Pal.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -9477,7 +9477,7 @@ struct OnboardingView: View {
                                 if isSel {
                                     Text(item.desc)
                                         .font(.system(size: 11.5)).foregroundColor(Pal.secondary)
-                                        .lineLimit(1)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                             if !item.key.isEmpty {
