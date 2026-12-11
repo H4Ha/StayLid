@@ -3191,15 +3191,15 @@ enum CLIClient {
           staylid lease release --key|--id ID --incarnation|--token TOK [--linger DUR|0] [--quiet] [--json]
           staylid lease list    [--json]                           List active leases
           staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]
-                                                                   [Experimental] Schedule RTC wake (plugged-in by default; admin prompt unless passwordless wake is on;
+                                                                   Schedule RTC wake (plugged-in by default; admin prompt unless passwordless wake is on;
                                                                    explicit TZ required, horizon +2m..+30d, hold 1m..60m, max 8/UID)
           staylid wake --in <dur>     [--hold 5m] [--label NAME] [--json]
-                                                                   [Experimental] Schedule RTC wake after <dur> (e.g. 4h30m, 2d; plugged-in by default)
-          staylid wake list           [--json]                     [Experimental] List scheduled wakes (reconciled with OS events)
-          staylid wake cancel <id | --all> [--json]                [Experimental] Cancel one or all scheduled wakes for this user
+                                                                   Schedule RTC wake after <dur> (e.g. 4h30m, 2d; plugged-in by default)
+          staylid wake list           [--json]                     List scheduled wakes (reconciled with OS events)
+          staylid wake cancel <id | --all> [--json]                Cancel one or all scheduled wakes for this user
           staylid version                                          Print StayLid version
 
-        Experimental Wake Readiness Limits:
+        Scheduled Wake Readiness Limits:
           - FileVault full shutdown (poweron): stops at pre-boot unlock; StayLid.app cannot run until unlock.
           - Logged-out session (LoginWindow): hardware wake occurs, but no user-session StayLid.app runs.
           - Locked logged-in session: user processes run, but Touch ID / unlocked-only Keychain & GUI prompts are
@@ -4072,16 +4072,16 @@ final class DualModeWakeSchedulerBackend: WakeSchedulerBackend {
     func scheduleWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
         return runOp(.schedule, targetEpochSec: targetEpochSec, owner: owner, prompt: L(
-            "StayLid [Experimental] needs administrator authorization to schedule a hardware wake-or-power-on event at \(iso).",
-            "StayLid [实验性功能] 需要管理员授权，以在 \(iso) 预约一次硬件唤醒或开机事件。"
+            "StayLid needs administrator authorization to schedule a hardware wake-or-power-on event at \(iso).",
+            "StayLid 需要管理员授权，以在 \(iso) 预约一次硬件唤醒或开机事件。"
         ))
     }
 
     func cancelWake(targetEpochSec: Int64, owner: String) -> Result<Void, WakeSchedulerBackendError> {
         let iso = ScheduledWakeStore.formatISO8601UTC(targetEpochSec)
         return runOp(.cancel, targetEpochSec: targetEpochSec, owner: owner, prompt: L(
-            "StayLid [Experimental] needs administrator authorization to cancel the scheduled hardware wake-or-power-on event at \(iso).",
-            "StayLid [实验性功能] 需要管理员授权，以取消 \(iso) 的硬件唤醒或开机预约。"
+            "StayLid needs administrator authorization to cancel the scheduled hardware wake-or-power-on event at \(iso).",
+            "StayLid 需要管理员授权，以取消 \(iso) 的硬件唤醒或开机预约。"
         ))
     }
 }
@@ -6885,8 +6885,8 @@ final class AppStore: NSObject, ObservableObject {
     static func firstEnableAdminPrompt(includesHelper: Bool) -> String {
         if includesHelper {
             return L(
-                "StayLid needs one-time administrator authorization to install your scoped sleep-toggle sudoers rule ('pmset -a disablesleep 0' and '1' only) and its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Scheduled wakes still ask for administrator confirmation unless you turn on passwordless wake in Settings.",
-                "StayLid 需要一次管理员授权，以写入仅限你账户的防休眠规则（仅允许 'pmset -a disablesleep 0' 与 '1'）并安装位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。除非你在设置中明确开启免密预约，否则每次预约唤醒仍会要求管理员确认。"
+                "StayLid needs one-time administrator authorization to install your scoped sleep-toggle sudoers rule ('pmset -a disablesleep 0' and '1' only) and its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Scheduled wakes still ask for administrator confirmation unless you turn on passwordless wake in Settings.",
+                "StayLid 需要一次管理员授权，以写入仅限你账户的防休眠规则（仅允许 'pmset -a disablesleep 0' 与 '1'）并安装位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。除非你在设置中明确开启免密预约，否则每次预约唤醒仍会要求管理员确认。"
             )
         }
         return L(
@@ -6898,13 +6898,13 @@ final class AppStore: NSObject, ObservableObject {
     static func helperInstallAdminPrompt(passwordlessWake: Bool) -> String {
         if passwordlessWake {
             return L(
-                "StayLid needs administrator authorization to write your scoped sudoers rule (passwordless 'pmset -a disablesleep 0' and '1'), install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath), and enable passwordless scheduling for [Experimental] wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). With passwordless wake on, any program running under this account — not only StayLid — can schedule and cancel StayLid wakes without a password.",
-                "StayLid 需要管理员授权，以写入仅限你账户的免密规则（免密执行 'pmset -a disablesleep 0' 与 '1'）、安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，并开启 [实验性功能] 免密预约唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。开启后，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约和取消 StayLid 唤醒。"
+                "StayLid needs administrator authorization to write your scoped sudoers rule (passwordless 'pmset -a disablesleep 0' and '1'), install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath), and enable passwordless scheduling for wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). With passwordless wake on, any program running under this account — not only StayLid — can schedule and cancel StayLid wakes without a password.",
+                "StayLid 需要管理员授权，以写入仅限你账户的免密规则（免密执行 'pmset -a disablesleep 0' 与 '1'）、安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，并开启免密预约唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。开启后，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约和取消 StayLid 唤醒。"
             )
         }
         return L(
-            "StayLid needs administrator authorization to install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). After this, your sudoers rule allows only 'pmset -a disablesleep 0' and '1', and each scheduled wake asks for administrator confirmation.",
-            "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。完成后，免密规则仅允许 'pmset -a disablesleep 0' 与 '1'，每次预约唤醒都会请求管理员确认。"
+            "StayLid needs administrator authorization to install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). After this, your sudoers rule allows only 'pmset -a disablesleep 0' and '1', and each scheduled wake asks for administrator confirmation.",
+            "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。完成后，免密规则仅允许 'pmset -a disablesleep 0' 与 '1'，每次预约唤醒都会请求管理员确认。"
         )
     }
 
@@ -8366,7 +8366,7 @@ struct SettingsPage: View {
                                     let floor = max(s.batteryThreshold, StayLidState.minWakeBatteryPercent)
                                     return L("Ready (plugged in, or battery above \(floor)%)", "已就绪（插电或电量高于 \(floor)% 时生效）")
                                 }
-                                return L("Ready (plugged in by default)", "已就绪（默认仅插电时生效）")
+                                return L("Ready (keeps awake on AC by default)", "已就绪（默认仅在插电时唤醒后保活）")
                             case .missing: return L("Not installed yet — needed for scheduled wakes", "尚未安装（定时唤醒需要）")
                             case .outdated: return L("Update available for this version", "有适用于当前版本的更新")
                             case .unsafePermissions: return L("Needs reinstall to restore permissions", "权限异常，需要重新安装")
@@ -8374,7 +8374,7 @@ struct SettingsPage: View {
                             }
                         }()
                         let showMode2Row = helperStatus != .unavailableInBuild || ruleMode2On
-                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Scheduled Wake [Experimental]", "定时唤醒组件 [实验性]"), subtitle: helperSub, divider: true) {
+                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Scheduled Wake", "定时唤醒组件"), subtitle: helperSub, divider: true) {
                             if helperVerified && !ruleDigestOutdated {
                                 Text(L("Ready", "已就绪"))
                                     .font(.system(size: 11, weight: .medium))
@@ -8394,7 +8394,7 @@ struct SettingsPage: View {
                                     Text(btnLabel).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                                 }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.canRunPrivilegedOp)
                             }
-                        }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for [Experimental] hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
+                        }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
                         if showMode2Row {
                             Toggle(L("Skip Password for Wakes", "预约定时唤醒免输密码"), isOn: Binding(
                                 get: { ruleMode2On },
@@ -8654,7 +8654,7 @@ struct HelperUpgradeCard: View {
     }
 }
 
-/// 100% lazy native macOS 11+ window controller for the 700x472 wide-split onboarding wizard.
+/// 100% lazy native macOS 11+ window controller for the 720x524 wide-split onboarding wizard.
 /// Never allocated unless explicitly opened; deallocated immediately on close (zero idle RAM/timers).
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private weak var store: AppStore?
@@ -8666,7 +8666,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     init(store: AppStore, onClose: @escaping () -> Void) {
         self.store = store
         self.onClose = onClose
-        let rect = NSRect(x: 0, y: 0, width: 700, height: 472)
+        let rect = NSRect(x: 0, y: 0, width: 720, height: 524)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -8680,33 +8680,22 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
         window.isMovableByWindowBackground = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
         window.hasShadow = true
         window.isReleasedWhenClosed = false
         window.appearance = store.appearance.nsAppearance
         window.delegate = self
 
-        let vev = NSVisualEffectView(frame: rect)
-        vev.material = .popover
-        vev.blendingMode = .behindWindow
-        vev.state = .active
-        vev.maskImage = StatusPanelController.roundedMask(Pal.tileRadius)
-        vev.autoresizingMask = [.width, .height]
-
         let hosting = FirstMouseHostingView(rootView: OnboardingView(store: store, onComplete: { [weak self] openPanel in
             store.completeOnboarding(openPanel: openPanel)
             self?.finishClose()
         }))
+        if #available(macOS 13.3, *) {
+            hosting.safeAreaRegions = []
+        }
         hosting.wantsLayer = true
-        hosting.frame = vev.bounds
+        hosting.frame = rect
         hosting.autoresizingMask = [.width, .height]
-
-        let border = WindowBorderView(frame: vev.bounds)
-        border.autoresizingMask = [.width, .height]
-        vev.addSubview(hosting)
-        vev.addSubview(border)
-        window.contentView = vev
+        window.contentView = hosting
     }
 
     func applyAppearance(_ mode: AppAppearance) {
@@ -8750,19 +8739,20 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 }
 
 private enum OnboardingStagePal {
-    static let bgTop = Pal.dyn(Pal.hex(0xF1F5F1), Pal.hex(0x10201A))
-    static let bgMid = Pal.dyn(Pal.hex(0xE3ECE6), Pal.hex(0x0B1512))
-    static let bgBot = Pal.dyn(Pal.hex(0xD6E4DC), Pal.hex(0x070D0B))
-    static let glow = Pal.dyn(Pal.hex(0x0E9A63, 0.20), Pal.hex(0x12A068, 0.30))
-    static let ink = Pal.dyn(Pal.hex(0x17392B), Pal.hex(0xE6F3EC))
-    static let mute = Pal.dyn(Pal.hex(0x17392B, 0.55), Pal.hex(0xE6F3EC, 0.52))
-    static let line = Pal.dyn(Pal.hex(0x17392B, 0.16), Pal.hex(0xE6F3EC, 0.12))
-    static let obj = Pal.dyn(.white, Pal.hex(0x17231E))
-    static let objRim = Pal.dyn(Pal.hex(0x17392B, 0.14), Pal.hex(0xE6F3EC, 0.14))
+    static let rightBg = Pal.dyn(.white, Pal.hex(0x1C1D1F))
+    static let bgTop = Pal.dyn(Pal.hex(0xF4F7F5), Pal.hex(0x151918))
+    static let bgMid = Pal.dyn(Pal.hex(0xEEF3F0), Pal.hex(0x121614))
+    static let bgBot = Pal.dyn(Pal.hex(0xE8EFEA), Pal.hex(0x0F1311))
+    static let glow = Pal.dyn(Pal.hex(0x10A365, 0.15), Pal.hex(0x14B86A, 0.22))
+    static let ink = Pal.dyn(Pal.hex(0x142A21), Pal.hex(0xEFF5F2))
+    static let mute = Pal.dyn(Pal.hex(0x142A21, 0.56), Pal.hex(0xEFF5F2, 0.52))
+    static let line = Pal.dyn(Pal.hex(0x142A21, 0.10), Pal.hex(0xFFFFFF, 0.08))
+    static let obj = Pal.dyn(.white, Pal.hex(0x212624))
+    static let objRim = Pal.dyn(Pal.hex(0x142A21, 0.10), Pal.hex(0xFFFFFF, 0.10))
 }
 
-/// Wide-split 3-step first-run onboarding wizard (700x472pt, Light/Dark adaptive, Reduce Motion respectful, bilingual EN/ZH).
-/// Zero resident timers, zero .blur, zero stacked NSVisualEffectView; static LinearGradient + RadialGradient brand stage.
+/// Wide-split 3-step first-run onboarding wizard (720x524pt, Light/Dark adaptive, Reduce Motion respectful, live bilingual EN/ZH).
+/// Zero resident timers, zero .blur, zero stacked NSVisualEffectView; unified native surface + static LinearGradient/RadialGradient brand stage.
 struct OnboardingView: View {
     @ObservedObject var store: AppStore
     let onComplete: (_ openPanel: Bool) -> Void
@@ -8857,13 +8847,15 @@ struct OnboardingView: View {
         let _ = store.appearance
         HStack(spacing: 0) {
             leftBrandStage
-                .frame(width: 256)
+                .frame(width: 248)
                 .frame(maxHeight: .infinity)
             rightContentPane
-                .frame(width: 444)
+                .frame(width: 472)
                 .frame(maxHeight: .infinity)
+                .background(OnboardingStagePal.rightBg)
         }
-        .frame(width: 700, height: 472)
+        .frame(width: 720, height: 524)
+        .edgesIgnoringSafeArea(.all)
         .disabled(authWorking)
         .onAppear {
             passwordlessWakeChoice = nil // B11.3: no carried-over choice; the display follows RuleState
@@ -9119,18 +9111,36 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: Right 444pt Content & Action Column
+    // MARK: Right 472pt Content & Action Column
 
     private var rightContentPane: some View {
         VStack(spacing: 0) {
+            HStack {
+                Spacer(minLength: 0)
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Pal.tertiary)
+                        .accessibility(hidden: true)
+                    Segmented(
+                        items: [(AppLanguage.en, "EN"), (AppLanguage.zh, "中文")],
+                        selection: AppLanguage.resolved,
+                        height: 22
+                    ) { store.setLanguage($0) }
+                    .frame(width: 84)
+                }
+            }
+            .padding(.top, 14)
+            .padding(.trailing, 18)
+
             VStack(alignment: .leading, spacing: 0) {
                 if step == 0 { step1Permissions }
                 else if step == 1 { step2Modes }
                 else { step3Preferences }
                 Spacer(minLength: 0)
             }
-            .padding(.top, 32)
-            .padding(.horizontal, 32)
+            .padding(.top, 6)
+            .padding(.horizontal, 28)
 
             Rectangle().fill(Pal.hairline).frame(height: 0.5)
             footerBar
@@ -9240,15 +9250,16 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 11) {
                         coreGlyph("key", accent: false)
-                        Text(L("Let other apps book wakes without a password", "允许其他程序免密预约唤醒"))
-                            .font(.system(size: 12.5, weight: .medium)).foregroundColor(Pal.primary).lineLimit(1)
+                        Text(L("Skip the password when booking wakes", "预约唤醒时免输密码"))
+                            .font(.system(size: 12.5, weight: .medium)).foregroundColor(Pal.primary)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button(action: { passwordlessWakeChoice = !passwordlessWake }) {
                             SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: mode2Disabled)
                         }
                         .buttonStyle(PlainButtonStyle())
                         .disabled(mode2Disabled)
-                        .accessibility(label: Text(L("Let other apps book wakes without a password", "允许其他程序免密预约唤醒")))
+                        .accessibility(label: Text(L("Skip the password when booking wakes", "预约唤醒时免输密码")))
                         .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
                     }
                     Text(passwordlessWake

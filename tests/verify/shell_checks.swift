@@ -6167,7 +6167,9 @@ enum ShellChecks {
             let pMode1 = AppStore.helperInstallAdminPrompt(passwordlessWake: false)
             AppLanguage.current = .system
             let promptsOK = pFirst.contains(WakeHelperShared.helperInstallPath)
-                && pFirst.contains("[Experimental]")
+                // MARKED EDIT 2026-12-10: owner graduated Scheduled Wake out of [Experimental] label; assert non-experimental prompt text instead
+                && pFirst.contains("scheduled wake or power-on")
+                && !pFirst.contains("[Experimental]")
                 && pFirst.contains("2 minutes to 30 days")
                 && pFirst.contains("8")
                 && pFirst.contains("wake or power-on")
