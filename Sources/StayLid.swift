@@ -1,4 +1,4 @@
-// StayLid v1.4.0 — Pure-Swift macOS Control-Center Menu Bar App
+// StayLid v1.5.0 — Pure-Swift macOS Control-Center Menu Bar App
 // Author: H4Ha (MIT License)
 
 @_silgen_name("_NSGetEnviron")
@@ -5091,7 +5091,7 @@ enum StatusJSONBuilder {
         confirmedAC: Bool,
         scheduledWakes: [[String: Any]] = [],
         scheduledWakeRecords: [(record: ScheduledWakeRecord, osPresent: Bool?)]? = nil,
-        version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0",
+        version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0",
         now: TimeInterval = Date().timeIntervalSince1970,
         lingerNow: TimeInterval? = nil
     ) -> String {
@@ -5184,8 +5184,11 @@ final class AppStore: NSObject, ObservableObject {
     @Published private(set) var cliStateLoaded = false
     @Published private(set) var cliBusy = false
     @Published private(set) var wakeHelperStatus: WakeHelperVerifyResult = .unavailableInBuild
+    @Published private(set) var wakeHelperStatusChecked = false
     @Published private(set) var ruleState: Privileged.RuleState = .absent
     @Published private(set) var privilegedOpInProgress = false
+    @Published private(set) var dismissedUpgradeDigest: String? = UserDefaults.standard.string(forKey: "dismissedUpgradeDigest")
+    private var onboardingController: OnboardingWindowController?
     private let cliQueue = DispatchQueue(label: "staylid.cli.installer")
     @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
     @Published var urlAutomationEnabled: Bool = UserDefaults.standard.object(forKey: "urlAutomationEnabled") as? Bool ?? false { didSet { defaults.set(urlAutomationEnabled, forKey: "urlAutomationEnabled") } }
@@ -5478,7 +5481,14 @@ final class AppStore: NSObject, ObservableObject {
     }
     func panelVisibilityChanged(_ visible: Bool) {
         guard panelVisible != visible else { return }; panelVisible = visible; panelVisVer &+= 1
-        if visible { let d = Date(); now = d; clock.now = d; let v = panelVisVer; DispatchQueue.main.async { [weak self] in guard let s = self, s.panelVisible, s.panelVisVer == v else { return }; s.syncNow() } }
+        if visible {
+            let d = Date(); now = d; clock.now = d; let v = panelVisVer
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self, s.panelVisible, s.panelVisVer == v else { return }
+                s.syncNow()
+                s.refreshWakeHelperAndRuleStatus()
+            }
+        }
         reconcileTimersAndWatchers()
     }
     static func resolveCliLeaseEvent(
@@ -6406,7 +6416,141 @@ final class AppStore: NSObject, ObservableObject {
     func openLockScreenSettings() {
         openSystemSettings(extensionID: "com.apple.Lock-Screen-Settings.extension", fallbackURL: "x-apple.systempreferences:com.apple.preference.battery", fallbackPane: "EnergySaver.prefPane")
     }
-    func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode) }
+    func setAppearance(_ mode: AppAppearance) { AppAppearance.current = mode; appearance = mode; NSApp?.appearance = mode.nsAppearance; surface?.applyAppearance(mode); onboardingController?.applyAppearance(mode) }
+    func openLoginItemsSettings() {
+        surface?.dismiss(animated: false)
+        if #available(macOS 13.0, *) { SMAppService.openSystemSettingsLoginItems() }
+        else { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Accounts.prefPane")) }
+    }
+
+    static func shouldAutoShowOnboarding(onboardingCompleted: Bool, anyRuleAvailable: Bool) -> Bool {
+        !onboardingCompleted && !anyRuleAvailable
+    }
+
+    static func shouldShowHelperUpgradeCard(
+        anyRuleAvailable: Bool,
+        expectedDigest: String?,
+        hasBundledHelper: Bool,
+        helperStatusChecked: Bool,
+        helperStatus: WakeHelperVerifyResult,
+        dismissedDigest: String?
+    ) -> Bool {
+        guard anyRuleAvailable, let digest = expectedDigest, hasBundledHelper, helperStatusChecked else { return false }
+        switch helperStatus {
+        case .verified, .unavailableInBuild: return false
+        case .missing, .outdated, .unsafePermissions: return dismissedDigest != digest
+        }
+    }
+
+    var shouldShowHelperUpgradeCard: Bool {
+        Self.shouldShowHelperUpgradeCard(
+            anyRuleAvailable: Privileged.anyRuleAvailable,
+            expectedDigest: WakeHelperBuild.expectedSHA256,
+            hasBundledHelper: Privileged.bundledHelperPath != nil,
+            helperStatusChecked: wakeHelperStatusChecked,
+            helperStatus: wakeHelperStatus,
+            dismissedDigest: dismissedUpgradeDigest
+        )
+    }
+
+    func dismissHelperUpgradeCard() {
+        guard let digest = WakeHelperBuild.expectedSHA256 else { return }
+        dismissedUpgradeDigest = digest
+        defaults.set(digest, forKey: "dismissedUpgradeDigest")
+    }
+
+    func openOnboarding() {
+        surface?.dismiss(animated: false)
+        if let existing = onboardingController {
+            existing.show()
+            return
+        }
+        refreshLoginStatusAsync()
+        refreshCLIInstallState()
+        refreshNotificationAuthStatus()
+        refreshWakeHelperAndRuleStatus()
+        let ctrl = OnboardingWindowController(store: self) { [weak self] in
+            self?.defaults.set(true, forKey: "onboardingCompleted")
+            self?.onboardingController = nil
+        }
+        onboardingController = ctrl
+        ctrl.show()
+    }
+
+    func completeOnboarding(openPanel: Bool) {
+        defaults.set(true, forKey: "onboardingCompleted")
+        onboardingController?.close()
+        onboardingController = nil
+        if openPanel {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                self?.surface?.show()
+            }
+        }
+    }
+
+    func registerLoginItemForOnboarding(completion: @escaping (Int) -> Void) {
+        guard #available(macOS 13.0, *), canUpdateLoginItem, !loginItemBusy else {
+            completion(loginItemStatus); return
+        }
+        loginItemBusy = true
+        loginQueue.async { [weak self] in
+            let svc = SMAppService.mainApp
+            let st0 = svc.status
+            if st0 != .enabled && st0 != .requiresApproval {
+                try? svc.register()
+            }
+            let st = svc.status
+            let m = st == .enabled ? 1 : (st == .requiresApproval ? 2 : 0)
+            DispatchQueue.main.async {
+                guard let s = self else { completion(m); return }
+                s.loginItemBusy = false
+                s.loginItemStatus = m
+                s.defaults.set(m, forKey: "loginItemStatusCache")
+                completion(m)
+            }
+        }
+    }
+
+    func installCLIForOnboarding(completion: @escaping (CLIInstallState) -> Void) {
+        guard !cliBusy else { completion(cliInstallState); return }
+        cliBusy = true
+        cliQueue.async { [weak self] in
+            _ = CLIInstaller.install()
+            let latest = CLIInstaller.detectState()
+            DispatchQueue.main.async {
+                guard let s = self else { completion(latest); return }
+                s.cliBusy = false
+                s.cliStateLoaded = true
+                s.cliInstallState = latest
+                completion(latest)
+            }
+        }
+    }
+
+    func installOrUpdateWakeHelper(passwordlessWake: Bool? = nil) -> Bool {
+        let effectiveMode2 = passwordlessWake ?? (Privileged.passwordlessWakeDigest != nil)
+        if let err = runPrivilegedInstall(
+            restoreTimers: false,
+            passwordlessWake: passwordlessWake,
+            installHelper: true,
+            prompt: Self.helperInstallAdminPrompt(passwordlessWake: effectiveMode2)
+        ) {
+            if err != "cancel" { Alerts.ask(L("Wake Helper Setup Failed", "唤醒 Helper 安装失败"), err) }
+            return false
+        }
+        return true
+    }
+
+    func setPasswordlessWake(_ enabled: Bool) {
+        if let err = runPrivilegedInstall(
+            restoreTimers: false,
+            passwordlessWake: enabled,
+            installHelper: true,
+            prompt: Self.helperInstallAdminPrompt(passwordlessWake: enabled)
+        ) {
+            if err != "cancel" { Alerts.ask(L("Authorization Failed", "授权失败"), err) }
+        }
+    }
     func quitApp() { surface?.dismiss(animated: false); state.userQuit = true; NSApp.terminate(nil) }
     func cleanupForExit(interactive: Bool) { syncTimer?.invalidate(); syncTimer = nil; uiTimer?.invalidate(); uiTimer = nil; deadlineTimer?.cancel(); deadlineTimer = nil; scheduleTimer?.cancel(); scheduleTimer = nil; disableRetryWork?.cancel(); disableRetryWork = nil; manualDimMonitor.stop(); systemPowerMonitor.stop(); wakeCoordinator.stop(); cliServer.stop(); workQueue.sync {}; dispatch(.exitCleanup(interactive: interactive, beforeCleanupSleepDisabled: Power.sleepDisabledReading)); if Power.sleepConfirmedEnabled { watchdog.disarm() }; Log.flush() }
 
@@ -6441,6 +6585,7 @@ final class AppStore: NSObject, ObservableObject {
                 guard let s = self else { return }
                 if s.wakeHelperStatus != helper { s.wakeHelperStatus = helper }
                 if s.ruleState != rule { s.ruleState = rule }
+                if !s.wakeHelperStatusChecked { s.wakeHelperStatusChecked = true }
             }
         }
     }
@@ -7371,10 +7516,16 @@ struct HomePage: View {
         let s = store.state, model = HeroModel(state: s, visual: visual, backlightWarning: backlightWarning)
         let canDim = s.isOn && s.lidClosed != true && store.backlight.available
         let showLast = !s.isOn && !s.isPaused && !ui.drawerOpen && s.lastSession != nil
-        let layoutKey = "\(visual)-\(canDim)-\(s.deadline != nil)-\(s.autoOffOnLidOpen)-\(s.lidClosedSeenWhileArmed)-\(ui.drawerOpen)-\(!store.cliLeaseLabels.isEmpty)-\(s.isCliLingering)-\(s.isRecoveringOwnerlessDisable)-\(showLast)-\(s.isOn && backlightWarning)"
+        let showUpgrade = store.shouldShowHelperUpgradeCard
+        let layoutKey = "\(visual)-\(canDim)-\(s.deadline != nil)-\(s.autoOffOnLidOpen)-\(s.lidClosedSeenWhileArmed)-\(ui.drawerOpen)-\(!store.cliLeaseLabels.isEmpty)-\(s.isCliLingering)-\(s.isRecoveringOwnerlessDisable)-\(showLast)-\(s.isOn && backlightWarning)-\(showUpgrade)"
         VStack(alignment: .leading, spacing: 0) {
             statusTile(s, model).padding(.top, 12).padding(.horizontal, 12)
             powerLine(s)
+            if showUpgrade {
+                HelperUpgradeCard(store: store)
+                    .padding(.top, 10).padding(.horizontal, 12)
+                    .transition(Motion.drawerSlide)
+            }
             timerSection(s, model).padding(.top, 14).padding(.horizontal, 12)
             if showLast, let last = s.lastSession {
                 HStack(spacing: 5) {
@@ -7716,7 +7867,7 @@ struct SettingsPage: View {
         }
     }
     var body: some View {
-        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0", th = s.batteryThreshold
+        let s = store.state, ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0", th = s.batteryThreshold
         let batSub = th == 0 ? L("Never pauses for battery", "不会因电量暂停") : (s.isAcOnly ? L("Pauses when unplugged", "拔掉电源即暂停") : L("Resumes at \(s.batteryResumePercent)% or on AC", "≥\(s.batteryResumePercent)% 或接电后恢复"))
         let presets = [(0, L("Off", "关")), (10, "10%"), (20, "20%"), (30, "30%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))]
         let dayPresets = [(DailySchedule.maskEveryDay, L("Daily", "每天")), (DailySchedule.maskWeekdays, L("Weekdays", "工作日")), (DailySchedule.maskWeekends, L("Weekends", "周末"))]
@@ -7897,6 +8048,66 @@ struct SettingsPage: View {
                         }
                     }
                     VStack(spacing: 0) {
+                        let helperStatus = store.wakeHelperStatus
+                        let helperVerified: Bool = { if case .verified = helperStatus { return true }; return false }()
+                        let helperInstalledDigest: String? = { if case .verified(let d) = helperStatus { return d }; return nil }()
+                        let ruleMode2Digest: String? = { if case .pmsetPlusWake(let d) = store.ruleState { return d }; return nil }()
+                        let ruleMode2On = ruleMode2Digest != nil
+                        let ruleDigestOutdated = ruleMode2Digest != nil && helperInstalledDigest != nil && ruleMode2Digest != helperInstalledDigest
+                        let helperSub: String = {
+                            switch helperStatus {
+                            case .verified:
+                                return ruleDigestOutdated
+                                    ? L("Rule digest outdated — click Update", "规则摘要已过旧，请点击更新")
+                                    : L("Installed at PrivilegedHelperTools", "已安装到 PrivilegedHelperTools")
+                            case .missing: return L("Not installed (required for staylid wake)", "未安装（staylid wake 需要）")
+                            case .outdated: return L("Update available for this build", "此版本有可用的 Helper 更新")
+                            case .unsafePermissions: return L("Permissions invalid — reinstall required", "权限校验未通过，需要重新安装")
+                            case .unavailableInBuild: return L("Unavailable in development build", "开发构建未内置 Helper")
+                            }
+                        }()
+                        let showMode2Row = helperStatus != .unavailableInBuild || ruleMode2On
+                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Wake Helper [Experimental]", "唤醒 Helper [实验性]"), subtitle: helperSub, divider: showMode2Row) {
+                            if helperVerified && !ruleDigestOutdated {
+                                Text(L("Installed", "已安装"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Pal.awake.ink)
+                                    .padding(.horizontal, 9).frame(height: 22)
+                                    .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
+                            } else if helperStatus != .unavailableInBuild {
+                                let btnLabel: String = {
+                                    switch helperStatus {
+                                    case .missing: return L("Install", "安装")
+                                    case .outdated, .verified: return L("Update", "更新")
+                                    case .unsafePermissions: return L("Reinstall", "重装")
+                                    case .unavailableInBuild: return L("Install", "安装")
+                                    }
+                                }()
+                                Button(action: { _ = store.installOrUpdateWakeHelper(passwordlessWake: nil) }) {
+                                    Text(btnLabel).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                                }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.canRunPrivilegedOp)
+                            }
+                        }.zIndex(1).help(L("Read-only root helper at \(WakeHelperShared.helperInstallPath) for [Experimental] hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的只读 root 助手，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
+                        if showMode2Row {
+                            Toggle(L("Passwordless CLI / AI Wake", "允许 CLI 与 AI 免密预约唤醒"), isOn: Binding(
+                                get: { ruleMode2On },
+                                set: { nextVal in store.setPasswordlessWake(nextVal) }
+                            ))
+                                .toggleStyle(RowSwitch(
+                                    symbol: "cpu",
+                                    title: L("Passwordless CLI / AI Wake", "允许 CLI 与 AI 免密预约唤醒"),
+                                    tone: Pal.awake,
+                                    subtitle: ruleMode2On
+                                        ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8)", "当前账户下任何程序均可免密预约或取消唤醒（+2m 至 30d，最多 8 条）")
+                                        : L("Off: sudoers stays pmset 0/1 only; each wake asks admin", "关：规则仅限 pmset 0/1，每次预约均需管理员确认"),
+                                    busy: store.privilegedOpInProgress,
+                                    divider: true
+                                ))
+                                .disabled(!store.canRunPrivilegedOp || helperStatus == .unavailableInBuild)
+                                .help(L("When enabled, your sudoers file pins the Wake Helper by SHA-256 so any program running under this account can schedule and cancel StayLid wake-or-power-on events (+2m to +30d, max 8 active) without a password prompt. Off leaves sudoers unchanged.", "开启后，免密规则按 SHA-256 绑定唤醒 Helper，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约或取消 StayLid 唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。关闭则保持免密规则仅限 pmset disablesleep 0/1。"))
+                        }
+                    }
+                    VStack(spacing: 0) {
                         Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.layoutAnim) { store.urlAutomationEnabled = v } }))
                             .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
                             .zIndex(1)
@@ -7931,8 +8142,9 @@ struct SettingsPage: View {
                     }.padding(.horizontal, 12).atomicMotion()
 
                     Card {
+                        Button(action: { store.openOnboarding() }) { Row(symbol: "book", title: L("Setup Guide", "使用向导")) { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                         Button(action: { ui.nav(.about, forward: true) }) { Row(symbol: "info", title: L("About StayLid", "关于 StayLid")) { Text(ver).font(.system(size: 12).monospacedDigit()).foregroundColor(Pal.secondary); Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
-                        Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy)
+                        Button(action: { store.uninstallApp() }) { Row(symbol: "trash", tone: Pal.dangerTone, on: true, title: L("Uninstall StayLid…", "卸载 StayLid…"), titleColor: Pal.danger, divider: false) { EmptyView() } }.buttonStyle(Press(kind: .danger, radius: 0)).disabled(store.loginItemBusy || store.privilegedOpInProgress)
                     }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
                 }
                 .measureSettingsTabHeight(.general)
@@ -7941,7 +8153,7 @@ struct SettingsPage: View {
             }
         }
         .coordinateSpace(name: "settingsPage")
-        .onAppear { store.refreshLoginStatusAsync(); store.refreshCLIInstallState(); store.refreshNotificationAuthStatus() }
+        .onAppear { store.refreshLoginStatusAsync(); store.refreshCLIInstallState(); store.refreshNotificationAuthStatus(); store.refreshWakeHelperAndRuleStatus() }
         .onChange(of: ui.settingsTab) { _ in shortcutError = nil }
         .onChange(of: shortcutError) { if let t = $0 { NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: t]) } }
     }
@@ -7957,7 +8169,7 @@ struct AboutPage: View {
         }.buttonStyle(Press(kind: .plain, radius: 0))
     }
     var body: some View {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
         VStack(spacing: 0) {
             PageHeader(title: L("About", "关于"), showHints: ui.showKeyHints) { ui.nav(.settings, forward: false) }.padding(.horizontal, -12)
             Image(nsImage: Assets.appIcon).resizable().interpolation(.high).frame(width: 76, height: 76)
@@ -7968,6 +8180,7 @@ struct AboutPage: View {
                 .font(.system(size: 12)).foregroundColor(Pal.secondary).multilineTextAlignment(.center).lineSpacing(2)
                 .frame(maxWidth: 300).fixedSize(horizontal: false, vertical: true).padding(.top, 10)
             Card {
+                Button(action: { store.openOnboarding() }) { Row(symbol: "book", title: L("Setup Guide", "使用向导")) { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Pal.tertiary).accessibility(hidden: true) } }.buttonStyle(Press(kind: .plain, radius: 0))
                 link("arrow.down.circle", L("Releases & Updates", "版本与更新")) { if let u = URL(string: AppStore.releasesURL) { NSWorkspace.shared.open(u) } }
                 link("checkmark.seal.fill", tone: Pal.awake, L("Model-Checked Core", "核心逻辑已模型检验")) { if let u = URL(string: AppStore.verificationURL) { NSWorkspace.shared.open(u) } }
                     .help(L("Automated tests and a state-space search of the decision core. Strong evidence, not a mathematical proof.", "核心决策逻辑经过自动化测试和状态空间搜索；是有力证据，不是数学证明。"))
@@ -7975,6 +8188,791 @@ struct AboutPage: View {
             }.padding(.top, 16)
             Text("MIT License  © 2026 H4Ha").font(.system(size: 11)).foregroundColor(Pal.tertiary).padding(.top, 12)
         }.padding(.horizontal, 12).padding(.bottom, 14)
+    }
+}
+
+// MARK: - Existing-User Upgrade Card & Plan B First-Run Onboarding Wizard (v1.5.0)
+
+/// Compact, dismissible 1-step Wake Helper upgrade card shown in the 336pt menu bar panel for existing users
+/// whose sleep rule is already installed but whose Wake Helper is missing or outdated. Never auto-prompts.
+struct HelperUpgradeCard: View {
+    @ObservedObject var store: AppStore
+    @State private var passwordlessWake: Bool
+    @State private var installedNow = false
+
+    init(store: AppStore) {
+        self.store = store
+        // Security spec B11.1/B11.2: initialize strictly from root-owned RuleState, never UserDefaults.
+        let initialMode2: Bool = {
+            if case .pmsetPlusWake = store.ruleState { return true }
+            return false
+        }()
+        _passwordlessWake = State(initialValue: initialMode2)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Pal.tileRadius, style: .continuous)
+        VStack(alignment: .leading, spacing: 9) {
+            if installedNow {
+                HStack(alignment: .top, spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.14))
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundColor(Pal.awake.ink)
+                    }.frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Wake Helper Installed", "唤醒 Helper 已安装")).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
+                        Text(passwordlessWake
+                             ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒（+2 分钟至 30 天，最多 8 条）。")
+                             : L("Each scheduled wake asks for administrator confirmation.", "每次预约唤醒都会请求管理员确认。"))
+                            .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack {
+                    Spacer()
+                    Button(action: { store.dismissHelperUpgradeCard() }) {
+                        Text(L("OK", "好")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 12).frame(height: 24)
+                    }.buttonStyle(Press(kind: .control, radius: 7))
+                }
+            } else {
+                HStack(alignment: .top, spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.14))
+                        Image(systemName: "sparkles").font(.system(size: 11.5, weight: .semibold)).foregroundColor(Pal.awake.ink)
+                    }.frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("New in 1.5: Scheduled Wake [Experimental]", "1.5 新增：插电合盖定时唤醒 [实验性]"))
+                            .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
+                        Text(L("Your sleep rule stays intact. Authorize once to add the root Wake Helper.", "已有的防休眠规则保留不变，授权一次即可安装或更新唤醒 Helper。"))
+                            .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(L("Passwordless wakes for CLI & AI", "允许 CLI 与 AI Agent 免密预约唤醒"))
+                            .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
+                        Text(passwordlessWake
+                             ? L("Any program under this account may schedule/cancel wake or power-on events (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
+                             : L("Off: sudoers stays pmset 0/1 only; each wake asks admin.", "关闭时：免密规则不变，每次预约唤醒均需管理员确认。"))
+                            .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: { passwordlessWake.toggle() }) {
+                        SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: store.privilegedOpInProgress)
+                    }.buttonStyle(PlainButtonStyle()).disabled(store.privilegedOpInProgress)
+                        .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "允许 CLI 与 AI 免密预约唤醒")))
+                        .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
+                }
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button(action: { store.dismissHelperUpgradeCard() }) {
+                        Text(L("Later", "稍后")).font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 10).frame(height: 24)
+                    }.buttonStyle(Press(kind: .plain, radius: 7)).disabled(store.privilegedOpInProgress)
+                    Button(action: {
+                        if store.installOrUpdateWakeHelper(passwordlessWake: passwordlessWake) {
+                            withAnimation(Motion.layoutAnim) { installedNow = true }
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "touchid").font(.system(size: 11, weight: .medium))
+                            Text(L("Authorize Install", "授权安装")).font(.system(size: 11.5, weight: .semibold))
+                        }.padding(.horizontal, 10).frame(height: 24)
+                    }.buttonStyle(Press(kind: .primary, radius: 7)).disabled(!store.canRunPrivilegedOp)
+                }
+            }
+        }
+        .padding(11)
+        .background(shape.fill(Pal.tile))
+        .overlay(shape.strokeBorder(installedNow ? Pal.tileRim : Pal.awake.fill.opacity(0.85), lineWidth: 1))
+        .clipShape(shape)
+    }
+}
+
+/// 100% lazy native macOS 11+ window controller for the Plan B 3-step onboarding wizard (480x480pt).
+/// Never allocated unless explicitly opened; deallocated immediately on close (zero idle RAM/timers).
+final class OnboardingWindowController: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let onClose: () -> Void
+    private var didNotifyClose = false
+
+    init(store: AppStore, onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        let rect = NSRect(x: 0, y: 0, width: 480, height: 480)
+        window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+        window.title = "StayLid"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+        window.isMovableByWindowBackground = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.isReleasedWhenClosed = false
+        window.appearance = store.appearance.nsAppearance
+        window.delegate = self
+
+        let vev = NSVisualEffectView(frame: rect)
+        vev.material = .popover
+        vev.blendingMode = .behindWindow
+        vev.state = .active
+        vev.maskImage = StatusPanelController.roundedMask(Pal.windowRadius)
+        vev.autoresizingMask = [.width, .height]
+
+        let hosting = FirstMouseHostingView(rootView: OnboardingView(store: store, onComplete: { [weak self] openPanel in
+            store.completeOnboarding(openPanel: openPanel)
+            self?.finishClose()
+        }))
+        hosting.wantsLayer = true
+        hosting.frame = vev.bounds
+        hosting.autoresizingMask = [.width, .height]
+
+        let border = WindowBorderView(frame: vev.bounds)
+        border.autoresizingMask = [.width, .height]
+        vev.addSubview(hosting)
+        vev.addSubview(border)
+        window.contentView = vev
+    }
+
+    func applyAppearance(_ mode: AppAppearance) {
+        window.appearance = mode.nsAppearance
+        window.contentView?.needsDisplay = true
+        window.contentView?.subviews.forEach { $0.needsDisplay = true }
+    }
+
+    func show() {
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func close() {
+        window.close()
+        finishClose()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        finishClose()
+    }
+
+    private func finishClose() {
+        guard !didNotifyClose else { return }
+        didNotifyClose = true
+        onClose()
+    }
+}
+
+/// Plan B 3-step checklist onboarding wizard (480x480pt, Light/Dark adaptive, Reduce Motion respectful, bilingual EN/ZH).
+struct OnboardingView: View {
+    @ObservedObject var store: AppStore
+    let onComplete: (_ openPanel: Bool) -> Void
+
+    @State private var step = 0
+    @State private var maxStep = 0
+    @State private var pickHelper = WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
+    @State private var pickNotif = true
+    @State private var pickLogin = true
+    @State private var pickCLI = true
+    // Security spec B11.3: MUST default OFF on every presentation and NEVER be persisted to UserDefaults.
+    @State private var passwordlessWake = false
+    @State private var authWorking = false
+    @State private var authDone = false
+    @State private var progressFraction: Double = 0
+    @State private var copiedPrompt = false
+    @State private var selectedMode = 0
+
+    private var helperAvailableInBuild: Bool {
+        WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
+    }
+
+    private var ruleReady: Bool {
+        switch store.ruleState {
+        case .pmsetOnly, .pmsetPlusWake: return true
+        case .absent, .unrecognized: return Privileged.anyRuleAvailable
+        }
+    }
+
+    private var helperReady: Bool {
+        if case .verified = store.wakeHelperStatus { return true }
+        return false
+    }
+
+    private var cliAlreadyInstalled: Bool {
+        store.cliInstallState.isInstalled
+    }
+
+    private var selectedActionCount: Int {
+        var n = ruleReady ? 0 : 1
+        if helperAvailableInBuild && pickHelper && !helperReady { n += 1 }
+        if pickNotif && store.notificationAuthState != .authorized { n += 1 }
+        if pickLogin && store.loginItemStatus != 1 { n += 1 }
+        if pickCLI && !cliAlreadyInstalled { n += 1 }
+        return max(1, n)
+    }
+
+    var body: some View {
+        let _ = store.language
+        let _ = store.appearance
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                stepHeader.padding(.bottom, 14)
+                Group {
+                    if step == 0 { step1Permissions }
+                    else if step == 1 { step2Modes }
+                    else { step3Preferences }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 26)
+            .padding(.horizontal, 24)
+
+            Rectangle().fill(Pal.hairline).frame(height: 1)
+            footerBar
+                .frame(height: 54)
+                .padding(.horizontal, 20)
+        }
+        .frame(width: 480, height: 480)
+        .onAppear {
+            passwordlessWake = false // B11.3: always OFF on presentation
+            if ruleReady && (!helperAvailableInBuild || helperReady) {
+                maxStep = max(maxStep, 1)
+            }
+        }
+    }
+
+    private var stepHeader: some View {
+        let labels = [L("Access", "权限"), L("Modes", "用法"), L("Preferences", "偏好")]
+        return HStack(spacing: 6) {
+            ForEach(0..<3, id: \.self) { idx in
+                let isCurrent = idx == step
+                let isPast = idx < step
+                let canJump = idx <= maxStep || idx < step
+                Button(action: {
+                    guard canJump else { return }
+                    withAnimation(Motion.layoutAnim) { step = idx }
+                }) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Capsule()
+                            .fill(isCurrent ? Pal.awake.fill : (isPast ? Pal.awake.fill.opacity(0.45) : Pal.controlHover))
+                            .frame(height: 3)
+                        Text("\(idx + 1)  \(labels[idx])")
+                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular))
+                            .foregroundColor(isCurrent ? Pal.primary : Pal.tertiary)
+                    }
+                }
+                .buttonStyle(PlainButtonStyle())
+                .disabled(!canJump)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, 56) // clear macOS traffic light close button
+    }
+
+    private func checkboxGlyph(checked: Bool, done: Bool, locked: Bool) -> some View {
+        Group {
+            if done {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(Pal.awake.ink)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(checked ? Pal.cta : Pal.controlHover)
+                        .frame(width: 16, height: 16)
+                    if checked {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white)
+                    }
+                }.opacity(locked ? 0.65 : 1)
+            }
+        }.frame(width: 18, height: 18)
+    }
+
+    private func checklistRow<T: View>(
+        checked: Bool,
+        done: Bool,
+        locked: Bool = false,
+        title: String,
+        subtitle: String,
+        subtitleColor: Color = Pal.secondary,
+        divider: Bool = true,
+        onToggle: (() -> Void)? = nil,
+        @ViewBuilder trailing: () -> T
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let toggle = onToggle, !locked && !done && !authWorking && !authDone {
+                    Button(action: toggle) { checkboxGlyph(checked: checked, done: done, locked: locked) }
+                        .buttonStyle(PlainButtonStyle())
+                        .accessibility(label: Text(title))
+                        .accessibility(value: Text(checked ? L("Selected", "已勾选") : L("Unselected", "未勾选")))
+                } else {
+                    checkboxGlyph(checked: checked, done: done, locked: locked)
+                }
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
+                    Text(subtitle).font(.system(size: 11)).foregroundColor(subtitleColor).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                trailing()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .frame(minHeight: 42)
+            if divider { Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 40) }
+        }
+    }
+
+    private var step1Permissions: some View {
+        let cliDisplay = store.cliInstallState.path.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
+        let loginNeedsApproval = store.loginItemStatus == 2
+        let notifDenied = store.notificationAuthState == .denied
+        let step1Ready = authDone || (ruleReady && (!helperAvailableInBuild || helperReady))
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Card(pad: 0) {
+                checklistRow(
+                    checked: true,
+                    done: ruleReady,
+                    locked: true,
+                    title: L("Sleep-toggle rule", "防休眠开关规则"),
+                    subtitle: L("Allows only your account to run pmset disablesleep 0/1", "只允许你的账户执行 pmset disablesleep 0/1")
+                ) { EmptyView() }
+
+                checklistRow(
+                    checked: helperAvailableInBuild && pickHelper,
+                    done: helperReady,
+                    locked: !helperAvailableInBuild,
+                    title: L("Wake Helper [Experimental]", "唤醒 Helper [实验性]"),
+                    subtitle: helperAvailableInBuild
+                        ? L("Read-only root helper for wake-or-power-on events (+2m–30d, max 8)", "只读 root 组件，用于定时唤醒或开机事件（+2 分钟至 30 天，最多 8 条）")
+                        : L("Not bundled in development build", "开发构建未内置此组件"),
+                    onToggle: {
+                        pickHelper.toggle()
+                        if !pickHelper { passwordlessWake = false }
+                    }
+                ) { EmptyView() }
+
+                checklistRow(
+                    checked: pickNotif,
+                    done: store.notificationAuthState == .authorized,
+                    title: L("Notifications", "通知"),
+                    subtitle: notifDenied
+                        ? L("Notifications are off in System Settings", "系统设置中已关闭通知")
+                        : L("Unplug, low-battery, overheat & timer alerts", "拔电、低电量、过热与定时结束提醒"),
+                    subtitleColor: notifDenied ? Pal.battery.ink : Pal.secondary,
+                    onToggle: { pickNotif.toggle() }
+                ) {
+                    if notifDenied {
+                        Button(action: { store.openNotificationSettings() }) {
+                            Text(L("Open Settings", "打开设置")).font(.system(size: 11, weight: .medium)).padding(.horizontal, 8).frame(height: 22)
+                        }.buttonStyle(Press(kind: .control, radius: 6))
+                    }
+                }
+
+                checklistRow(
+                    checked: pickLogin,
+                    done: store.loginItemStatus == 1,
+                    title: L("Launch at Login", "开机自动启动"),
+                    subtitle: loginNeedsApproval
+                        ? L("Approve once in System Settings → Login Items", "需要在「系统设置 → 登录项」中批准一次")
+                        : L("Resumes your session after a restart or update", "重启或升级后自动接上之前的会话"),
+                    subtitleColor: loginNeedsApproval ? Pal.battery.ink : Pal.secondary,
+                    onToggle: { pickLogin.toggle() }
+                ) {
+                    if loginNeedsApproval || ({ if #available(macOS 13.0, *) { return false }; return true }()) {
+                        Button(action: { store.openLoginItemsSettings() }) {
+                            Text(L("Open Login Items", "打开登录项")).font(.system(size: 11, weight: .medium)).padding(.horizontal, 8).frame(height: 22)
+                        }.buttonStyle(Press(kind: .control, radius: 6))
+                    }
+                }
+
+                checklistRow(
+                    checked: cliAlreadyInstalled || pickCLI,
+                    done: cliAlreadyInstalled,
+                    locked: cliAlreadyInstalled,
+                    title: L("staylid CLI", "staylid 命令行"),
+                    subtitle: cliAlreadyInstalled
+                        ? (store.cliInstallState.isExternal
+                            ? L("Detected at \(cliDisplay ?? "/opt/homebrew/bin/staylid")", "已检测到安装：\(cliDisplay ?? "/opt/homebrew/bin/staylid")")
+                            : L("Installed at \(cliDisplay ?? "/usr/local/bin/staylid")", "已安装到 \(cliDisplay ?? "/usr/local/bin/staylid")"))
+                        : L("Installs staylid for scripts & AI agents", "安装到 /usr/local/bin，供脚本与 AI Agent 使用"),
+                    onToggle: { pickCLI.toggle() }
+                ) {
+                    if cliAlreadyInstalled {
+                        Button(action: {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(CLIInstaller.agentPrompt, forType: .string)
+                            withAnimation(Motion.hintFade) { copiedPrompt = true }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                withAnimation(Motion.hintFade) { copiedPrompt = false }
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedPrompt ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium))
+                                Text(copiedPrompt ? L("Copied", "已复制") : L("Copy AI Prompt", "复制 AI 提示词")).font(.system(size: 11, weight: .medium))
+                            }.padding(.horizontal, 8).frame(height: 22)
+                        }.buttonStyle(Press(kind: .control, radius: 6))
+                    }
+                }
+
+                // Row 6: Mode 2 opt-in switch (defaults OFF on every presentation per B11.3)
+                let mode2Disabled = !helperAvailableInBuild || !pickHelper || authWorking || step1Ready
+                HStack(spacing: 10) {
+                    Image(systemName: "cpu").font(.system(size: 12, weight: .medium)).foregroundColor(Pal.tertiary).frame(width: 18, height: 18)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(L("Passwordless wakes for CLI & AI [Experimental]", "CLI 与 AI Agent 免密预约唤醒 [实验性]"))
+                            .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
+                        Text(passwordlessWake
+                             ? L("Any program under this account can schedule/cancel wake-or-power-on events (+2m–30d, max 8) without password.", "开启后，当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
+                             : L("Off: sudoers stays pmset 0/1 only; each wake asks admin confirmation.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
+                            .font(.system(size: 10.5)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Button(action: { passwordlessWake.toggle() }) {
+                        SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: mode2Disabled)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .disabled(mode2Disabled)
+                    .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "CLI 与 AI Agent 免密预约唤醒")))
+                    .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: 46)
+            }
+
+            if authWorking || authDone {
+                ProgressView(value: authDone ? 1.0 : progressFraction)
+                    .progressViewStyle(LinearProgressViewStyle(tint: Pal.awake.fill))
+                    .frame(height: 4)
+            }
+
+            HStack(spacing: 10) {
+                trustChip("keyboard", L("No Input Monitoring", "无需输入监控"))
+                trustChip("hand.raised", L("No Accessibility", "无需辅助功能"))
+                trustChip("eye.slash", L("No Screen Recording", "无需屏幕录制"))
+                trustChip("wifi.slash", L("Zero Network", "零联网"))
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private func trustChip(_ symbol: String, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 9.5, weight: .medium)).foregroundColor(Pal.awake.ink)
+            Text(label).font(.system(size: 10)).foregroundColor(Pal.secondary).lineLimit(1).minimumScaleFactor(0.85)
+        }
+    }
+
+    private func runChecklistAuthorize() {
+        guard !authWorking, store.canRunPrivilegedOp else { return }
+        authWorking = true
+        progressFraction = 0.15
+
+        let includeHelper = helperAvailableInBuild && pickHelper
+        let wantMode2 = includeHelper && passwordlessWake
+        let prompt = includeHelper
+            ? (wantMode2 ? AppStore.helperInstallAdminPrompt(passwordlessWake: true) : AppStore.firstEnableAdminPrompt(includesHelper: true))
+            : AppStore.firstEnableAdminPrompt(includesHelper: false)
+
+        if !ruleReady || (includeHelper && !helperReady) || wantMode2 {
+            if let err = store.runPrivilegedInstall(
+                restoreTimers: false,
+                passwordlessWake: wantMode2 ? true : false,
+                installHelper: includeHelper,
+                prompt: prompt
+            ) {
+                authWorking = false
+                progressFraction = 0
+                if err != "cancel" { Alerts.ask(L("Authorization Failed", "授权失败"), err) }
+                return
+            }
+        }
+        progressFraction = 0.45
+
+        let finishCLIAndDone: () -> Void = {
+            let complete = {
+                withAnimation(Motion.layoutAnim) {
+                    self.progressFraction = 1.0
+                    self.authWorking = false
+                    self.authDone = true
+                    self.maxStep = max(self.maxStep, 1)
+                }
+            }
+            if self.pickCLI && !self.cliAlreadyInstalled {
+                self.store.installCLIForOnboarding { _ in complete() }
+            } else {
+                complete()
+            }
+        }
+
+        let runLoginStep: () -> Void = {
+            self.progressFraction = 0.72
+            if self.pickLogin && self.store.loginItemStatus != 1 {
+                if #available(macOS 13.0, *) {
+                    self.store.registerLoginItemForOnboarding { _ in finishCLIAndDone() }
+                    return
+                }
+            }
+            finishCLIAndDone()
+        }
+
+        if pickNotif && store.notificationAuthState != .authorized {
+            Notifications.requestIfNotDetermined { status in
+                DispatchQueue.main.async {
+                    self.store.refreshNotificationAuthStatus()
+                    _ = status
+                    runLoginStep()
+                }
+            }
+        } else {
+            runLoginStep()
+        }
+    }
+
+    private var step2Modes: some View {
+        let items: [(symbol: String, key: String, title: String, sub: String, cap: String)] = [
+            ("infinity", "1–5", L("Keep Awake & Timers", "一直运行或定时"), L("30m to 8h, or custom (T)", "30m 到 8h，或自定义（T）"), L("One click to start; the countdown ring shows time left, +15m in one click.", "点一下开始；倒计时环显示剩余时间，可一键 +15m。")),
+            ("laptopcomputer", "O", L("Until Lid Reopens", "单次合盖"), L("Stays on while closed, ends on open", "这次合盖保持，再开盖就关"), L("Ideal for one closed-lid run; never revives after a restart.", "适合单次合盖跑完任务；重启后不会自己复活。")),
+            ("calendar", "", L("Daily Schedule", "每日日程"), L("Auto on/off by weekday, AC-only", "按星期自动开关，默认仅插电"), L("Turns on and off automatically on your weekday window; AC-only by default.", "按设定工作日时间段自动开关，默认仅插电生效。")),
+            ("terminal", "", L("CLI, AI & Wake [Exp]", "CLI、AI 与定时唤醒"), L("run (60s linger), watch, lease, wake", "任务租约与插电定时唤醒"), L("Task leases auto-release on exit; plugged-in hardware wake stays [Experimental].", "任务结束自动释放（默认 60s 缓冲）；插电定时唤醒为 [实验性功能]。"))
+        ]
+        let cur = items[max(0, min(items.count - 1, selectedMode))]
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    modeCard(items[0], index: 0)
+                    modeCard(items[1], index: 1)
+                }
+                HStack(spacing: 8) {
+                    modeCard(items[2], index: 2)
+                    modeCard(items[3], index: 3)
+                }
+            }
+            Card(pad: 12) {
+                VStack(spacing: 8) {
+                    modePreview(selectedMode)
+                    Text(cur.cap)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Pal.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 118)
+            }
+            Text(L("Default keeps macOS idle display-off (press D to dim anytime). Right-click the menu bar owl to toggle; global hotkey ⌃⌥⌘L.", "默认保留 macOS 闲置息屏（按 D 随时立即熄屏）。右键菜单栏猫头鹰可一键开关，全局快捷键 ⌃⌥⌘L。"))
+                .font(.system(size: 11))
+                .foregroundColor(Pal.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func modeCard(_ item: (symbol: String, key: String, title: String, sub: String, cap: String), index: Int) -> some View {
+        let selected = selectedMode == index
+        let shape = RoundedRectangle(cornerRadius: Pal.tileRadius, style: .continuous)
+        return Button(action: { withAnimation(Motion.layoutAnim) { selectedMode = index } }) {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected ? Pal.awake.fill : Pal.control)
+                    Image(systemName: item.symbol).font(.system(size: 12, weight: .semibold)).foregroundColor(selected ? .white : Pal.secondary)
+                }.frame(width: 26, height: 26)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(item.title).font(.system(size: 12, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
+                    Text(item.sub).font(.system(size: 10.5)).foregroundColor(Pal.secondary).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if !item.key.isEmpty {
+                    Text(item.key)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundColor(Pal.primary)
+                        .padding(.horizontal, 5).frame(height: 17)
+                        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Pal.keycapFill).overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Pal.tileRim, lineWidth: 0.5)))
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .background(shape.fill(Pal.tile))
+            .overlay(shape.strokeBorder(selected ? Pal.awake.fill : Pal.tileRim, lineWidth: selected ? 1.5 : 0.75))
+            .contentShape(shape)
+        }.buttonStyle(PlainButtonStyle())
+    }
+
+    @ViewBuilder private func modePreview(_ index: Int) -> some View {
+        if index == 0 {
+            VStack(spacing: 7) {
+                ZStack {
+                    Circle().stroke(Pal.controlHover, lineWidth: 3).frame(width: 50, height: 50)
+                    Circle().trim(from: 0, to: 0.72).stroke(Pal.awake.fill, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90)).frame(width: 50, height: 50)
+                    Circle().fill(Pal.awake.fill).frame(width: 36, height: 36)
+                    Image(nsImage: OwlIcon.glyph(.on)).resizable().renderingMode(.template).frame(width: 20, height: 20).foregroundColor(.white)
+                }
+                HStack(spacing: 4) {
+                    ForEach(["30m", "1h", "2h", "4h", "8h"], id: \.self) { lbl in
+                        Text(lbl).font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundColor(lbl == "1h" ? .white : Pal.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(lbl == "1h" ? Pal.awake.fill : Pal.chip))
+                    }
+                }
+            }
+        } else if index == 1 {
+            VStack(spacing: 4) {
+                Image(systemName: "laptopcomputer").font(.system(size: 38, weight: .light)).foregroundColor(Pal.awake.ink)
+                Text(L("Closed → awake  ·  Reopen → auto-off", "合盖 → 保持运行  ·  开盖 → 自动关闭"))
+                    .font(.system(size: 11, weight: .medium)).foregroundColor(Pal.primary)
+            }
+        } else if index == 2 {
+            let days = L("M,T,W,T,F,S,S", "一,二,三,四,五,六,日").split(separator: ",").map(String.init)
+            HStack(spacing: 4) {
+                ForEach(0..<days.count, id: \.self) { i in
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(i < 5 ? Pal.awake.fill : Pal.controlHover)
+                            .frame(width: 20, height: 7)
+                        Text(days[i]).font(.system(size: 10, weight: .medium)).foregroundColor(i < 5 ? Pal.primary : Pal.tertiary)
+                    }
+                    .frame(width: 26, height: 32)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Pal.control))
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("$ staylid run --label \"build\" -- make").foregroundColor(Color(Pal.hex(0xD9E6DF)))
+                Text(L("awake (60s linger after exit)", "保持运行中（结束后缓冲 60 秒释放）")).foregroundColor(Color(Pal.hex(0x45D79C)))
+                Text("$ staylid wake --in 4h30m --hold 5m").foregroundColor(Color(Pal.hex(0xD9E6DF)))
+            }
+            .font(.system(size: 10.5, design: .monospaced))
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .frame(maxWidth: 340, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(Pal.hex(0x1C1F1D))))
+        }
+    }
+
+    private var step3Preferences: some View {
+        let s = store.state
+        let th = s.batteryThreshold
+        let battSelection: Int? = (th == 0 || th == 20 || th == StayLidState.acOnlyThreshold) ? th : nil
+        let battSub: String = th == 0
+            ? L("No battery pause (thermal guard stays on)", "不按电量暂停（过热保护仍开启）")
+            : (s.isAcOnly
+                ? L("Pauses on battery, resumes on power", "拔掉电源就暂停，插回自动恢复")
+                : L("Pauses below \(th)%, resumes at +5% (recommended)", "低于 \(th)% 自动暂停，回升 5% 后恢复（推荐）"))
+        return VStack(alignment: .leading, spacing: 12) {
+            Card(pad: 0) {
+                VStack(spacing: 0) {
+                    Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Low-Battery Protection", "低电量保护"), subtitle: battSub, divider: false) {
+                        Segmented(
+                            items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
+                            selection: battSelection,
+                            height: 24
+                        ) { store.dispatch(.setBatteryThreshold($0)) }
+                        .frame(width: 158)
+                    }
+                    Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                }
+
+                VStack(spacing: 0) {
+                    Toggle(L("Keep Display Awake While Open", "开盖时保持屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { store.dispatch(.setKeepDisplayAwakeWhileOpen($0)) }))
+                        .toggleStyle(RowSwitch(
+                            symbol: "sun.max",
+                            title: L("Keep Display Awake While Open", "开盖时保持屏幕常亮"),
+                            tone: Pal.awake,
+                            subtitle: s.keepDisplayAwakeWhileOpen
+                                ? L("Stays lit while open; dims when closed", "开盖不自动熄屏，合盖后正常熄屏")
+                                : L("Off by default: macOS idles display while tasks keep running", "默认关闭：保留 macOS 闲置息屏，后台任务照跑"),
+                            divider: false
+                        ))
+                    if !s.keepDisplayAwakeWhileOpen {
+                        SettingsCalloutLink(
+                            icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
+                            tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
+                            height: 24, radius: 6,
+                            helpText: L("Open macOS Lock Screen settings.", "打开 macOS「系统设置 → 锁定屏幕」。"),
+                            a11yLabel: L("Open Lock Screen settings", "打开锁定屏幕设置"),
+                            action: { store.openLockScreenSettings() }
+                        )
+                        .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8)
+                    }
+                    if ScreenLocker.available {
+                        Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44)
+                    }
+                }
+
+                if ScreenLocker.available {
+                    Toggle(L("Lock on Lid Close", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
+                        .toggleStyle(RowSwitch(
+                            symbol: "lock",
+                            title: L("Lock on Lid Close", "合盖立即锁屏"),
+                            tone: Pal.awake,
+                            subtitle: L("Locks the moment the lid closes; background work continues.", "合盖瞬间立刻锁屏，后台任务不受影响。"),
+                            divider: false
+                        ))
+                }
+            }
+
+            Text(L("Finer thresholds (5%–80%) live in Settings. Reopen this guide anytime in Settings → General; Uninstall removes rules & helper cleanly.", "5%–80% 细档可在设置中调整。随时可在 设置 → 通用 重看本向导；卸载会一并清除规则与 Helper。"))
+                .font(.system(size: 11.5))
+                .foregroundColor(Pal.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    private var footerBar: some View {
+        let step1Ready = authDone || (ruleReady && (!helperAvailableInBuild || helperReady))
+        return HStack(spacing: 8) {
+            if step == 0 {
+                Text(step1Ready
+                     ? (store.loginItemStatus == 2 ? L("One Login Items approval left", "还差登录项批准一步") : L("All set", "全部就绪"))
+                     : L("One password or Touch ID", "一次密码或触控 ID"))
+                    .font(.system(size: 11.5)).foregroundColor(Pal.tertiary)
+                Spacer()
+                if !step1Ready {
+                    Button(action: {
+                        withAnimation(Motion.layoutAnim) { maxStep = max(maxStep, 1); step = 1 }
+                    }) {
+                        Text(L("Later", "稍后")).font(.system(size: 12.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 10).frame(height: 28)
+                    }.buttonStyle(Press(kind: .plain)).disabled(authWorking)
+                    Button(action: { runChecklistAuthorize() }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "touchid").font(.system(size: 12, weight: .medium))
+                            Text(L("Authorize & Finish \(selectedActionCount) Items", "授权并完成 \(selectedActionCount) 项")).font(.system(size: 12.5, weight: .semibold))
+                        }.padding(.horizontal, 14).frame(height: 28)
+                    }.buttonStyle(Press(kind: .primary)).disabled(authWorking || !store.canRunPrivilegedOp)
+                } else {
+                    Button(action: {
+                        withAnimation(Motion.layoutAnim) { maxStep = max(maxStep, 1); step = 1 }
+                    }) {
+                        Text(L("Continue", "继续")).font(.system(size: 12.5, weight: .semibold)).padding(.horizontal, 16).frame(height: 28)
+                    }.buttonStyle(Press(kind: .primary))
+                }
+            } else if step == 1 {
+                Button(action: { withAnimation(Motion.layoutAnim) { step = 0 } }) {
+                    Text(L("Back", "上一步")).font(.system(size: 12.5, weight: .medium)).padding(.horizontal, 14).frame(height: 28)
+                }.buttonStyle(Press(kind: .control))
+                Spacer()
+                Button(action: {
+                    withAnimation(Motion.layoutAnim) { maxStep = max(maxStep, 2); step = 2 }
+                }) {
+                    Text(L("Continue", "继续")).font(.system(size: 12.5, weight: .semibold)).padding(.horizontal, 16).frame(height: 28)
+                }.buttonStyle(Press(kind: .primary))
+            } else {
+                Button(action: { withAnimation(Motion.layoutAnim) { step = 1 } }) {
+                    Text(L("Back", "上一步")).font(.system(size: 12.5, weight: .medium)).padding(.horizontal, 14).frame(height: 28)
+                }.buttonStyle(Press(kind: .control))
+                Spacer()
+                Button(action: { onComplete(true) }) {
+                    Text(L("Start Using StayLid", "开始使用")).font(.system(size: 12.5, weight: .semibold)).padding(.horizontal, 16).frame(height: 28)
+                }.buttonStyle(Press(kind: .primary))
+            }
+        }
     }
 }
 
@@ -8003,9 +9001,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             Notifications.registerCategories()
         }
         let s = AppStore(); let p = StatusPanelController(store: s); s.surface = p; store = s; panel = p
-        s.requestNotificationAuthIfNeeded()
+        let willShowOnboarding = AppStore.shouldAutoShowOnboarding(
+            onboardingCompleted: UserDefaults.standard.bool(forKey: "onboardingCompleted"),
+            anyRuleAvailable: Privileged.anyRuleAvailable
+        )
+        if !willShowOnboarding { s.requestNotificationAuthIfNeeded() }
         Alerts.dismissSurface = { [weak p] in p?.dismiss(animated: false) }
-        DispatchQueue.main.async { [weak self] in p.prewarm(); let queued = self?.pendingURLs ?? []; self?.pendingURLs = []; queued.forEach { s.handleURL($0) } }
+        DispatchQueue.main.async { [weak self] in
+            p.prewarm()
+            let queued = self?.pendingURLs ?? []; self?.pendingURLs = []
+            queued.forEach { s.handleURL($0) }
+            if willShowOnboarding { s.openOnboarding() }
+        }
         for sig in [SIGTERM, SIGINT, SIGHUP] { signal(sig, SIG_IGN); let src = DispatchSource.makeSignalSource(signal: sig, queue: .main); src.setEventHandler { [weak self] in self?.store?.cleanupForExit(interactive: false); exit(0) }; src.resume(); signals.append(src) }
     }
     @objc private func handleGetURL(_ e: NSAppleEventDescriptor, withReply r: NSAppleEventDescriptor) {

@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20(Universal)-blue" alt="平台">
-  <img src="https://img.shields.io/badge/version-v1.4.0-green" alt="版本">
+  <img src="https://img.shields.io/badge/version-v1.5.0-green" alt="版本">
   <img src="https://img.shields.io/badge/Swift-Pure%20Native-orange" alt="Swift">
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="许可证">
 </p>
@@ -89,9 +89,9 @@ brew install --cask staylid
 
 ### 下载预编译 DMG
 
-1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.4.0.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.4.0.dmg.sha256` 校验文件完整性：
+1. 前往 **[GitHub Releases](https://github.com/H4Ha/StayLid/releases)** 下载 **`StayLid_v1.5.0.dmg`**（Apple Silicon 与 Intel 通用版），可选一并下载 `StayLid_v1.5.0.dmg.sha256` 校验文件完整性：
    ```bash
-   shasum -a 256 -c StayLid_v1.4.0.dmg.sha256
+   shasum -a 256 -c StayLid_v1.5.0.dmg.sha256
    ```
 2. 双击打开 DMG，将 **StayLid.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 从「应用程序」或聚焦搜索启动 **StayLid**。
@@ -107,7 +107,7 @@ StayLid 为开源软件，使用本地 ad-hoc 签名（不含付费 Apple 开发
   xattr -cr /Applications/StayLid.app
   ```
 
-首次开启 StayLid 时，系统会请求一次管理员密码用于写入最小权限的免密规则；完成后日常开关均无需再输密码。
+首次启动（尚未配置规则时）会打开简洁的三步使用向导，把免密规则、唤醒 Helper、通知、开机自启与 `staylid` 命令行整合为一张预勾选清单，点击「授权」前不会自动弹出管理员密码框；后续可随时在 **设置 → 通用 → 使用向导** 重看。
 
 ### 从源码构建、验证与 Homebrew Cask 模板
 
@@ -269,10 +269,12 @@ staylid version
 
 ### 安全与隐私设计
 
-- **最小权限免密规则**：写入 `/etc/sudoers.d/staylid-<uid>`，仅允许**当前 UID** 免密执行两条固定命令：
+- **最小权限免密规则（默认模式 1 与可选模式 2）**：默认（模式 1）写入 `/etc/sudoers.d/staylid-<uid>`，仅允许**当前 UID** 免密执行两条固定命令（零 sudoers 权限扩展）：
   ```text
   #<uid> ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
   ```
+  仅当你在使用向导或 **设置 → 自动化** 中显式开启 **允许 CLI 与 AI 免密预约唤醒**（模式 2）时，才会在同一规则文件末尾追加带 `NOSETENV:` 与 `sha256:<摘要>` 绑定的两条固定规则，严格限定 `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper`、10 位时间戳通配和当前 UID。开启模式 2 后，**当前账户下运行的任何程序**（不仅限 StayLid）均可免密预约与取消 StayLid 唤醒或开机事件（`+2m`..`+30d`，单账户最多 `8` 条活跃预约）。
+- **独立 root 唤醒 Helper（`[实验性功能]`）**：以非 setuid、`root:wheel 0555`、零 Foundation 依赖的通用二进制安装于 `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper`（构建期 `otool -L` / `nm -u` 硬校验禁止链接 Foundation/AppKit 及任何进程派生/动态加载符号；客户端每次唤醒操作前实时校验目录链、属主权限与 SHA-256 摘要）。
 - **写入前强制语法校验**：先写临时文件并通过 `visudo -cf` 验证通过后再原子替换，避免破坏系统 sudo 配置。
 - **私有本地命令行套接字**：在经过符号链接校验、权限为 `0700` 的 `~/Library/Application Support/StayLid/` 目录内创建 `0600` 权限套接字与实例互斥锁，并发非阻塞限时读取，并双向使用 `getpeereid` 校验同 UID。
 - **全程零联网**：不发起任何网络请求，不收集任何遥测数据。
@@ -285,7 +287,7 @@ staylid version
 - **135** 项确定性回归检查（`S1`–`S134`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4 实验性仅插电定时唤醒保活/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
 - **25,000** 组固定种子随机轨迹覆盖 **79** 条步进不变量（I1–I79），另有纯函数与历史缺陷属性测试（B1–B63）。B63 含 5,000 组多时区日程及指定时刻差分测试，前 1,000 组另做时长与标签校验。
 - 四层多核 BFS 模型检验（3A–3D，共 **2,647,204 个抽象状态 / 164,500,672 次状态转移**）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i79)。
-- **53** 项离线壳层与安全集成校验（含原有 50 项安全/协议/监控/唤醒校验，以及新增随机线协议/JSON/ISO-8601、监控器与 300 步定时唤醒日志双射及 9 条活跃上限属性验证器 Check 51–53）
+- **60** 项离线壳层与安全集成校验（涵盖原有 53 项校验，以及 v1.5.0 新增的独立 root 唤醒 Helper 构建与链接校验、严格 UTF-8 参数与 `SUDO_UID` 校验、纯 CoreFoundation `CFArray?` 解码与取消后置条件、`RuleState` 与双模式后端路由/退出码映射、逐字节一致安装/卸载脚本 `/bin/sh -n` + `visudo -cf`、离线参数化 `WakeHelperVerifier` 及使用向导/升级卡判定 Check 54–60）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。79 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)** 与 **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)**。
 
@@ -295,7 +297,7 @@ staylid version
 - **看门狗适用范围**：按需拉起的 `--watchdog` 子进程会在主进程崩溃或遭遇 `kill -9` 时执行 `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` 恢复正常休眠，并尝试恢复被调暗的屏幕亮度（前提是免密规则仍然有效）。但若辅助进程同时被结束（例如 `killall -9 StayLid` 会因同名一并杀掉两者），或遇到内核崩溃、强制断电，看门狗无法生效；此时重新打开 StayLid 或执行 `sudo pmset -a disablesleep 0` 即可恢复。已保存的可恢复手动开启选择会保留，下次启动会自动继续运行（定时已过期或触发电量/温控保护时除外）。
 - **低电量强制开启行为**：低电量保护仅在 StayLid 运行期间生效；若在电量不高于阈值时手动点击「仍然开启」，本次将暂时跳过自动暂停，直到接通电源或电量回到阈值以上。
 - **私有系统框架说明**：合盖与开盖息屏依赖苹果私有框架 `DisplayServices`，可选的「合盖立即锁屏」依赖 `login.framework` 中的 `SACLockScreenImmediate`。若未来 macOS 版本变更接口，StayLid 仍会保持电脑不休眠，并在亮度接口不可用时给出提示、在锁屏接口不可用时自动隐藏该开关。
-- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过严格交互式管理员授权写入带类型的绝对 UTC `kIOPMAutoWakeOrPowerOn` 事件（零 sudoers 扩展，绝不使用 `pmset relative wake`；在独立且由 root 控制的特权助手完成安装、接入生产路径并验证之前，默认交互后端会失败关闭），强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），开启 `SleepDisabled` 前必须同时满足明确接通交流电源（`kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源）、温度为 `nominal`/`fair`、看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言。普通系统唤醒或 Mac 已经醒着时，也可能在预约窗口内启动保活。StayLid 无法判定唤醒是否由 RTC 触发。硬件可能在电池供电时唤醒，此时 StayLid 会拒绝保活。整个 `--hold` 与继承的命令行租约期间会持续校验插电状态，并在拔电、电源未知、温控触发、保活到期、取消或撤销时立即收回继承的仅插电租约。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在独立 root 受控特权助手完成安装、生产接入并验证且完成 `docs/VERIFICATION.md` 中 9 项真机 Apple Silicon 实测矩阵前始终标注为 `[实验性功能]`。
+- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过独立、非 setuid、零 Foundation 依赖的 root 助手 `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` 写入绝对 UTC `kIOPMAutoWakeOrPowerOn`（唤醒或开机）事件（绝不使用 `pmset relative wake`，也绝不以 root 身份运行 `StayLid.app`）。**模式 1（默认）** 保持免密规则仅限 `pmset -a disablesleep 0/1`（零 sudoers 扩展），每次预约或取消均请求管理员确认；**模式 2（显式可选）** 在 `/etc/sudoers.d/staylid-<uid>` 中使用 `NOSETENV:` 与 `sha256:` 绑定该助手，开启后当前账户下运行的任何程序均可免密预约或取消 StayLid 唤醒或开机事件（若助手或规则摘要过旧则直接失败关闭，绝不退回弹窗）。强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），开启 `SleepDisabled` 前必须同时满足明确接通交流电源（`kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源）、温度为 `nominal`/`fair`、看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言。普通系统唤醒或 Mac 已经醒着时，也可能在预约窗口内启动保活。StayLid 无法判定唤醒是否由 RTC 触发。硬件可能在电池供电时唤醒，此时 StayLid 会拒绝保活。整个 `--hold` 与继承的命令行租约期间会持续校验插电状态，并在拔电、电源未知、温控触发、保活到期、取消或撤销时立即收回继承的仅插电租约。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在完成 `docs/VERIFICATION.md` §4 中 9 项真机 Apple Silicon RTC 实测与 9 项 root 助手真机检查并记录证据前始终标注为 `[实验性功能]`。
 - **外接显示器合盖模式**：合盖并外接显示器时，若 macOS 已自行关闭内建屏幕，StayLid 不会干预背光亮度。
 
 ---
@@ -317,7 +319,10 @@ StayLid/
 │   └── release.yml                    # 草稿发布附带 DMG 与 SHA-256，Cask 作为工作流构建产物上传
 ├── Sources/
 │   ├── StayLidCore.swift              # 零 IO 纯函数状态机核心与辅助逻辑
-│   └── StayLid.swift                  # 非激活控制中心界面、CLI、IOKit 与 DisplayServices 壳层
+│   ├── WakeHelperShared.swift         # 零 Foundation 共享唤醒 Helper 常量、严格解析器、CFArray 解码与退出码表
+│   ├── StayLidWakeHelper.swift        # 独立非 setuid root 唤醒 Helper（仅链接 CoreFoundation + IOKit）
+│   ├── WakeHelperDigestDefault.swift  # 仓库默认 nil 摘要占位（由 build.sh 替换为构建期锁定摘要）
+│   └── StayLid.swift                  # 非激活控制中心界面、使用向导、CLI、IOKit 与 DisplayServices 壳层
 ├── Resources/
 │   ├── AppIcon.png                    # 1024x1024 macOS 应用图标源文件
 │   ├── dmg-background.tiff            # HiDPI (1x + 2x) 拖拽安装指引背景
@@ -336,7 +341,7 @@ StayLid/
 ├── tests/
 │   └── verify/
 │       ├── main.swift                 # 135 项回归检查、25k 随机序列、B1–B63 属性、I1–I79 与 3A–3D 多核 BFS 检验
-│       └── shell_checks.swift         # 53 项壳层、唤醒/桥接/电源、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
+│       └── shell_checks.swift         # 60 项壳层、唤醒 Helper/校验器/脚本、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、实验性定时唤醒、JSON 状态、Hook 与 URL 自动化指南
 │   ├── QUALITY_CHALLENGE.md           # 热路径性能基准、结构化精简、历史缺陷属性化与隐式不变量验证报告
@@ -348,7 +353,7 @@ StayLid/
 │   ├── highlights-{en,zh}-{light,dark}.svg
 │   └── preview-*.png
 ├── AGENTS.md                          # 面向修改 StayLid 仓库的开发契约（区别于 docs/AGENTS.md）
-├── CHANGELOG.md                       # 版本更新日志（至 v1.4.0）
+├── CHANGELOG.md                       # 版本更新日志（至 v1.5.0）
 ├── README.md
 ├── README_zh.md
 └── LICENSE

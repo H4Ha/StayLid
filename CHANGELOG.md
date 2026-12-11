@@ -2,6 +2,23 @@
 
 All notable changes to StayLid are documented in this file.
 
+## [1.5.0] - 2026-12-10
+
+### Added
+- **Standalone Root Wake Helper & Dual-Mode Authorization (`[Experimental]`)**:
+  - Added Foundation-free Universal standalone root helper (`Sources/WakeHelperShared.swift` + `Sources/StayLidWakeHelper.swift`, installed at `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` with `root:wheel 0555`, hard 20s lifetime bound, root-only transaction lock, strict UTF-8 argument parsing, `SUDO_UID` binding, pure CoreFoundation `CFArray?` snapshot decoding, postcondition-verified cancel, and a 14-code one-to-one exit table).
+  - Replaced legacy `--wake-helper` app-binary invocation with `DualModeWakeSchedulerBackend` and `WakeHelperVerifier` (verifying directory chain, symlink safety, ownership/mode, and live `CC_SHA256` digest on every wake call, with D3 compatible-digest support).
+  - **Mode 1 (default)** keeps `/etc/sudoers.d/staylid-<uid>` unchanged (`pmset -a disablesleep 0/1` only) and runs `/usr/bin/env -i <helper>` via interactive administrator prompt; **Mode 2 (explicit opt-in)** appends `NOSETENV: sha256:<digest>` rules pinned to exact 10-digit epoch globs and literal UID, failing closed without modal fallback if the rule or helper digest is outdated.
+  - Upgraded `Privileged.RuleState` (`absent`, `pmsetOnly`, `pmsetPlusWake(digest:)`, `unrecognized`) behind the existing `kqueue` vnode cache so Mode 2 users never lose their core sleep toggle across app updates.
+  - Hardened root install and uninstall scripts with `umask 077`, explicit `PATH`, bounded root-owned copy (`/usr/bin/head -c 16777216`), clean-environment SHA-256 verification, `okdir` chain checks, and uninstall helper recovery when owned wakes exist.
+  - Updated `scripts/build.sh` to sign the standalone helper with `-o runtime`, pin its SHA-256 into the app at compile time, sign the outer `.app` without `--deep`, and enforce final digest, `otool -L` (no Foundation/AppKit), and `nm -u` (no `exec*`/`posix_spawn*`/`fork`/`system`/`popen`/`dlopen`) stakes.
+- **3-Step First-Run Setup Guide & Existing-User Upgrade Card**:
+  - Added a 100% lazy native macOS 11+ 3-step onboarding window (`480×480pt`, deallocated on close, Light/Dark adaptive, Reduce Motion respectful, bilingual EN/ZH): Step 1 one-click checklist (sleep rule, Wake Helper, Notifications, Launch at Login, `staylid` CLI with Homebrew detection & AI prompt copy, and opt-in Mode 2 switch defaulting OFF), Step 2 interactive 2×2 modes & shortcuts preview, and Step 3 low-battery/display/lock preferences.
+  - Added a compact, dismissible 1-step Wake Helper upgrade card in the `336pt` menu bar panel for existing users, plus Wake Helper status/Install/Update and rule-backed Mode 2 controls in **Settings → Automation** and a **Setup Guide** entry in **Settings → General** and **About**.
+- **Expanded Verification & Graduation Matrix**:
+  - Added Layer 0b host-arch helper stakes and Shell Checks 54–60 (60 total offline shell/security checks) covering strict parsers, `SUDO_UID` binding, `CFArray?` snapshot decoding, cancel postconditions, `RuleState`, dual-mode routing and localized `(-128)` outcome mapping, byte-exact install/uninstall scripts (`/bin/sh -n` + `visudo -cf`), parameterized temp-dir `WakeHelperVerifier`, and onboarding/upgrade-card gates.
+  - Added the 9 live root wake-helper verification checks alongside the 9 Apple Silicon RTC hardware cases in `docs/VERIFICATION.md` §4 (`staylid wake` remains `[Experimental]` until live hardware evidence is recorded).
+
 ## [1.4.0] - 2026-12-10
 
 ### Added

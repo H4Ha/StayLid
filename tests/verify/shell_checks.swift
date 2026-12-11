@@ -6129,6 +6129,41 @@ enum ShellChecks {
                    missingOK && validOK && outdatedOK && compatOK && badModeOK && badOwnerOK && writableDirOK && symlinkFileOK && symlinkDirOK)
         }
 
+        // Check 60: Onboarding auto-show gate, existing-user upgrade card eligibility & B11.6 prompt truthfulness
+        do {
+            let d1 = String(repeating: "c", count: 64)
+            let d2 = String(repeating: "d", count: 64)
+            let onboardOK = AppStore.shouldAutoShowOnboarding(onboardingCompleted: false, anyRuleAvailable: false)
+                && !AppStore.shouldAutoShowOnboarding(onboardingCompleted: true, anyRuleAvailable: false)
+                && !AppStore.shouldAutoShowOnboarding(onboardingCompleted: false, anyRuleAvailable: true)
+                && !AppStore.shouldAutoShowOnboarding(onboardingCompleted: true, anyRuleAvailable: true)
+            let upgradeOK = AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .missing, dismissedDigest: nil)
+                && AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .outdated, dismissedDigest: nil)
+                && AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .unsafePermissions, dismissedDigest: nil)
+                && !AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .verified(digest: d1), dismissedDigest: nil)
+                && !AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: false, helperStatus: .missing, dismissedDigest: nil)
+                && !AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: false, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .missing, dismissedDigest: nil)
+                && !AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: nil, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .missing, dismissedDigest: nil)
+                && !AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d1, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .missing, dismissedDigest: d1)
+                && AppStore.shouldShowHelperUpgradeCard(anyRuleAvailable: true, expectedDigest: d2, hasBundledHelper: true, helperStatusChecked: true, helperStatus: .outdated, dismissedDigest: d1)
+            AppLanguage.current = .en
+            let pFirst = AppStore.firstEnableAdminPrompt(includesHelper: true)
+            let pMode2 = AppStore.helperInstallAdminPrompt(passwordlessWake: true)
+            let pMode1 = AppStore.helperInstallAdminPrompt(passwordlessWake: false)
+            AppLanguage.current = .system
+            let promptsOK = pFirst.contains(WakeHelperShared.helperInstallPath)
+                && pFirst.contains("[Experimental]")
+                && pFirst.contains("2 minutes to 30 days")
+                && pFirst.contains("8")
+                && pFirst.contains("wake or power-on")
+                && pMode2.contains(WakeHelperShared.helperInstallPath)
+                && pMode2.contains("any program running under this account")
+                && pMode2.contains("wake or power-on")
+                && pMode1.contains("'pmset -a disablesleep 0' and '1'")
+            sCheck("Check 60: Onboarding auto-show gate, existing-user upgrade card eligibility & B11.6 admin prompt facts",
+                   onboardOK && upgradeOK && promptsOK)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

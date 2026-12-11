@@ -143,7 +143,7 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 ```json
 {
   "schema_version": 1,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "status": "active",
   "display_phase": "on",
   "wants_awake": true,
@@ -202,7 +202,9 @@ Optional keys when active:
 
 ### [Experimental] Hardware RTC Scheduled Wake (`staylid wake`)
 
-> **Experimental Status:** `staylid wake` is explicitly marked **`[Experimental]`** in v1.4.0. It uses strictly interactive administrator authorization per schedule/cancel action (zero sudoers expansion beyond `disablesleep 0/1`, never `pmset relative wake`). The default interactive backend fails closed until a separate root-controlled privileged helper is installed, wired into production, and verified, and `staylid wake` will not graduate from experimental until that helper is active and real-hardware Apple Silicon evidence is recorded across all 9 cases in `docs/VERIFICATION.md`.
+> **Experimental Status:** `staylid wake` remains explicitly marked **`[Experimental]`** in v1.5.0 until recorded real-hardware Apple Silicon evidence covers all 9 hardware RTC cases and 9 live root helper checks in `docs/VERIFICATION.md` §4. It runs through a standalone, non-setuid, Foundation-free root helper installed at `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` (never `pmset relative wake`, never running `StayLid.app` as root):
+> - **Mode 1 (default):** Leaves `/etc/sudoers.d/staylid-<uid>` completely unchanged (`pmset -a disablesleep 0/1` only — zero sudoers expansion) and asks for administrator confirmation on each schedule or cancel.
+> - **Mode 2 (explicit opt-in in Setup Guide or Settings → Automation):** Pins `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` by exact path, SHA-256 digest, `NOSETENV:`, 10-digit epoch glob, and literal UID in `/etc/sudoers.d/staylid-<uid>`, allowing unattended `sudo -n` scheduling/cancellation (fail-closed without modal fallback if the digest or rule is outdated). When Mode 2 is on, **any program running under this account** — not only StayLid — can schedule and cancel StayLid wake-or-power-on events (`+2m`..`+30d`, up to `8` active per account) without a password.
 
 ```bash
 # Schedule an AC-scoped wake at an explicit-timezone ISO-8601 instant or relative duration
