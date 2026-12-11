@@ -8816,7 +8816,7 @@ struct OnboardingView: View {
             return AppStore.firstEnableAdminPrompt(includesHelper: false)
         }()
 
-        if needsAdmin {
+        if !liveRuleExists || (includeHelper && (!helperReady || effectiveMode2 != liveMode2)) {
             if let err = store.runPrivilegedInstall(
                 restoreTimers: false,
                 passwordlessWake: choice,
