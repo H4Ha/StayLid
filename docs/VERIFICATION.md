@@ -100,7 +100,7 @@ Because `packCanonical`, `packV130`, and `packV140` abstract continuous timestam
 | **I77** | `isPaused` never coexists with `hasAcScopedWakeOwnership` | Safety |
 | **I78** | Confirmed `uninstallCommit(true, true)` zeroes all wake-hold, CLI lease, user, schedule, recovery, and busy state | Safety |
 | **I79** | A fresh `cliLingerDeadline` is bounded by the event's monotonic clock plus `maxCliLingerSeconds`; repeated ownerless `.disabling` failures advance `disableRetryAttempt` monotonically up to `maxOwnerlessDisableRetries` | Bounds |
-| **I80** | While `hasAcScopedWakeOwnership == true` on battery (`!confirmedAC`), `thermal` is at most `.fair` (`.serious` and `.critical` both revoke on battery) | Safety |
+| **I80** | Active wake-scoped ownership forbids critical thermal pressure on any power source. On battery with Hot selected, it also forbids serious thermal pressure. | Safety |
 | **I81** | `setAllowScheduledWakeOnBattery` never turns StayLid on, never activates `wakeHoldActive`, and never increases `cliLeaseCount` | Safety |
 | **I82** | `setAllowScheduledWakeOnBattery(on)` sets `allowScheduledWakeOnBattery == on` when `!terminating && !uninstalled`, and leaves it unchanged otherwise | Consistency |
 | **I83** | `setAllowScheduledWakeOnBattery` never causes a collateral wake-scope revoke while `confirmedAC == true` | Stability |
@@ -199,8 +199,8 @@ This section stays marked **`[Experimental]`** until recorded real-hardware Appl
 8. **Built-in display backlight behavior:** Verify panel state on closed-lid RTC wake (including whether Apple's `AutoWakeScheduler` display callout illuminates the panel).
 9. **Confirmed automatic re-sleep (`pmset -g log`):** Verify automatic re-sleep after `--hold` + scheduled-work completion.
 10. **On battery, lid closed, battery wake allowed:** Confirm the RTC wake reaches the user session, the hold starts (honoring full `--hold` with no battery cap), an active `staylid run` lease keeps running across `--hold` expiry until the job finishes (or an idle hold sleeps at `--hold` expiry), then sleeps (`pmset -g log`).
-11. **Battery charge floor mid-hold:** With charge crossing `max(batteryThreshold, 20%)` mid-hold, record the measured time until `SleepDisabled` returns to `0`.
-12. **Thermal pressure on battery (`serious`):** Lid closed under load on battery, record when macOS first reports `.serious` and the case temperature at that moment (backs the Settings help text).
+11. **Battery charge floor mid-hold:** Set a non-default wake floor and measure how long `SleepDisabled` takes to return to `0` when charge reaches `max(batteryThreshold, scheduledWakeMinBattery)`. Repeat with Low-Battery Pause set higher than the wake floor.
+12. **Thermal pressure on battery:** Under Hot, confirm revocation at `.serious`. Under Critical only, confirm an existing hold survives `.serious` and is revoked at `.critical`. Confirm that starting a new hold at `.serious` is declined under both settings.
 13. **Plugged-in-only default on battery:** With **Only while plugged in** on, confirm a wake on battery is declined and the Mac re-sleeps.
 
 ### 4.2 Live Root Wake-Helper Checks (Require Explicit Owner Approval & Root)

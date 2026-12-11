@@ -6294,9 +6294,75 @@ enum ShellChecks {
                 }
             }
             bwCoord.stop()
+
+            // 3b. Overlapping wake B while wake A's handed-off scoped lease is live declines with app_busy_or_paused, and cancelling B never revokes A's lease
+            var overlapNow: TimeInterval = 1_800_200_000
+            var overlapState = StayLidState()
+            overlapState.battery = bat60; overlapState.confirmedAC = false; overlapState.allowScheduledWakeOnBattery = true
+            let overlapBridge = DarkWakeBridgeAssertion(isConfirmedOnAC: { true }, createAssertion: { _ in (kIOReturnSuccess, 93) }, releaseAssertion: { _ in kIOReturnSuccess })
+            let overlapCoord = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: URL(fileURLWithPath: batDir).appendingPathComponent("overlap.json")),
+                backend: MockWakeSchedulerBackend(nowEpochSec: { Int64(overlapNow) }),
+                bridge: overlapBridge,
+                nowWallSec: { overlapNow },
+                isConfirmedOnAC: { false },
+                providingPowerSource: { provBat },
+                batteryReading: { bat60 },
+                batteryThreshold: { 20 },
+                minWakeBattery: { 20 },
+                allowWakeOnBattery: { true },
+                stopOnSeriousThermal: { true },
+                thermalLevel: { .nominal },
+                ruleAvailable: { true },
+                armWatchdog: { true },
+                isAppBusyOrPaused: { overlapState.isPaused || overlapState.terminating || overlapState.uninstalled || overlapState.isBusy || overlapState.pendingRestore != nil || overlapState.hasAcScopedWakeOwnership },
+                dispatchMain: { $0() }
+            )
+            var overlapAdmittedID: String? = nil
+            overlapCoord.onWakeHoldAdmitted = { rec, done in
+                guard !overlapState.hasAcScopedWakeOwnership else { done(.declined("app_busy_or_paused")); return }
+                overlapAdmittedID = rec.id
+                _ = StayLidCore.reduce(&overlapState, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: overlapNow)
+                _ = StayLidCore.reduce(&overlapState, event: .enableCompleted(ok: true), now: overlapNow + 1)
+                done(.accepted)
+            }
+            overlapCoord.onWakeHoldExpired = { rec in
+                guard overlapAdmittedID == rec.id else { return }
+                overlapAdmittedID = nil
+                _ = StayLidCore.reduce(&overlapState, event: .wakeHoldEnded, now: overlapNow)
+            }
+            overlapCoord.onWakeHoldRevoked = { recID, _ in
+                guard overlapAdmittedID == recID else { return }
+                overlapAdmittedID = nil
+                _ = StayLidCore.reduce(&overlapState, event: .wakeHoldRevoked, now: overlapNow)
+            }
+            var overlapOK = false
+            if case .success(let recA) = overlapCoord.scheduleWake(targetEpochSec: Int64(overlapNow) + 600, holdSec: 300, label: "wake-a"),
+               case .success(let recB) = overlapCoord.scheduleWake(targetEpochSec: Int64(overlapNow) + 1200, holdSec: 300, label: "wake-b") {
+                overlapNow = Double(recA.targetEpochSec)
+                let outA = overlapCoord.evaluateDueWakes()
+                if case .fired(let firedA)? = outA.first, firedA.id == recA.id {
+                    _ = StayLidCore.reduce(&overlapState, event: .cliLeaseChanged(count: 1, ruleAvailable: true, acScopedCount: 1), now: overlapNow + 10)
+                    overlapNow += 300
+                    overlapCoord.handleHoldTimerExpiredOnMain(record: firedA)
+                    let aHandedOff = !overlapState.wakeHoldActive && overlapState.acScopedCliLeaseCount == 1 && overlapState.isOn && overlapState.hasAcScopedWakeOwnership
+                    overlapNow = Double(recB.targetEpochSec)
+                    let outB = overlapCoord.evaluateDueWakes()
+                    let bDeclined: Bool = {
+                        if case .declined(let decB, let reason)? = outB.first { return decB.id == recB.id && reason == "app_busy_or_paused" }
+                        return false
+                    }()
+                    _ = overlapCoord.cancelWake(id: recB.id)
+                    let aSurvived = overlapState.isOn && overlapState.acScopedCliLeaseCount == 1 && overlapState.cliLeaseCount == 1 && overlapState.hasAcScopedWakeOwnership
+                    overlapOK = aHandedOff && bDeclined && aSurvived
+                }
+            }
+            overlapCoord.stop()
             let wiringOK: Bool = {
                 guard let p = ProcessInfo.processInfo.environment["STAYLID_SRC"], let src = try? String(contentsOfFile: p, encoding: .utf8) else { return false }
                 return src.contains("resolvedBridge.isConfirmedOnAC = { [weak self] in self?.isPowerPermittedForWake() ?? false }")
+                    && src.contains("|| s.state.pendingRestore != nil || s.state.hasAcScopedWakeOwnership")
+                    && src.contains("s.cliServer.leaseOwnershipSnapshot().acScopedCount == 0")
                     && !src.contains("maxBatteryHoldSeconds")
                     && !src.contains("effectiveHoldSeconds")
                     && !src.contains("clampActiveHoldForBatteryIfNeeded")
@@ -6347,7 +6413,7 @@ enum ShellChecks {
             let minStr = AppStore.loadScheduledWakeMinBattery(from: ud) == 20
             ud.set(15, forKey: "scheduledWakeMinBattery")
             let minInvalidInt = AppStore.loadScheduledWakeMinBattery(from: ud) == 20
-            ud.set(20.5, forKey: "scheduledWakeMinBattery")
+            ud.set(30.5, forKey: "scheduledWakeMinBattery")
             let minFloat = AppStore.loadScheduledWakeMinBattery(from: ud) == 20
             var minChoicesOK = true
             for choice in [10, 20, 30, 50] {
@@ -6375,8 +6441,8 @@ enum ShellChecks {
             // 6. StayLidState memory layout unchanged (227 bytes size, 232 bytes stride)
             let layoutOK = MemoryLayout<StayLidState>.size == 227 && MemoryLayout<StayLidState>.stride == 232
 
-            sCheck("Check 61: Battery-allowed wake verdict tokens, work-queue pre/post checks, no battery hold cap, StatusJSON fields, strict defaults loads & StayLidState size unchanged",
-                   tokensOK && workQueueOK && coordCapOK && wiringOK && statusJSONOK && defaultsOK && layoutOK)
+            sCheck("Check 61: Battery-allowed wake verdict tokens, work-queue pre/post checks, no battery hold cap, overlapping-wake lease safety, StatusJSON fields, strict defaults loads & StayLidState size unchanged",
+                   tokensOK && workQueueOK && coordCapOK && overlapOK && wiringOK && statusJSONOK && defaultsOK && layoutOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
