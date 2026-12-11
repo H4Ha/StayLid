@@ -81,6 +81,25 @@ setter_refs = re.findall(r"\bsetScheduledWakeOnlyWhilePluggedIn\s*\(", app_src)
 setter_ui_calls = re.findall(r"set:\s*\{\s*store\.setScheduledWakeOnlyWhilePluggedIn\(\$0\)\s*\}", app_src)
 if len(setter_refs) != 3 or len(setter_ui_calls) != 2:
     sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeOnlyWhilePluggedIn exactly 3 times (1 definition + 2 switch bindings); found {len(setter_refs)} refs / {len(setter_ui_calls)} switch bindings")
+min_bat_dispatches = re.findall(r"(?<!\w)\.setScheduledWakeMinBattery\s*\(", app_src)
+if len(min_bat_dispatches) != 1:
+    sys.exit(f"Sources/StayLid.swift must dispatch .setScheduledWakeMinBattery(...) in exactly 1 place; found {len(min_bat_dispatches)}")
+min_bat_refs = re.findall(r"\bsetScheduledWakeMinBattery\s*\(", app_src)
+min_bat_ui_calls = re.findall(r"store\.setScheduledWakeMinBattery\(\$0\)", app_src)
+if len(min_bat_refs) != 4 or len(min_bat_ui_calls) != 2:
+    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeMinBattery exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(min_bat_refs)} refs / {len(min_bat_ui_calls)} UI bindings")
+therm_cut_dispatches = re.findall(r"(?<!\w)\.setScheduledWakeStopOnSeriousThermal\s*\(", app_src)
+if len(therm_cut_dispatches) != 1:
+    sys.exit(f"Sources/StayLid.swift must dispatch .setScheduledWakeStopOnSeriousThermal(...) in exactly 1 place; found {len(therm_cut_dispatches)}")
+therm_cut_refs = re.findall(r"\bsetScheduledWakeStopOnSeriousThermal\s*\(", app_src)
+therm_cut_ui_calls = re.findall(r"store\.setScheduledWakeStopOnSeriousThermal\(\$0\)", app_src)
+if len(therm_cut_refs) != 4 or len(therm_cut_ui_calls) != 2:
+    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeStopOnSeriousThermal exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(therm_cut_refs)} refs / {len(therm_cut_ui_calls)} UI bindings")
+for src_file in (root / "Sources").glob("*.swift"):
+    txt = src_file.read_text(encoding="utf-8")
+    for forbidden in ("maxBatteryHoldSeconds", "effectiveHoldSeconds", "clampActiveHoldForBatteryIfNeeded"):
+        if forbidden in txt:
+            sys.exit(f"{src_file.name} must not contain removed battery hold cap symbol `{forbidden}`")
 
 print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core & helper imports, nil digest default, single battery-wake dispatch): PASS")
 EOF

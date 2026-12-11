@@ -148,6 +148,7 @@ enum Power {
         case .fair: return .fair
         case .serious: return .serious
         case .critical: return .critical
+        // Unknown future macOS ThermalState values map to .serious (allowed on battery only if the user selects Critical only; kept non-.critical so unrelated user sessions are not thermal-paused).
         @unknown default: return unknownAsRestrictive ? .serious : .nominal
         }
     }
@@ -3204,7 +3205,7 @@ enum CLIClient {
           - Logged-out session (LoginWindow): hardware wake occurs, but no user-session StayLid.app runs.
           - Locked logged-in session: user processes run, but Touch ID / unlocked-only Keychain & GUI prompts are
             unavailable; Wi-Fi/VPN reconnect typically adds 3-15s delay.
-          - Plugged-in by default: declines on battery unless "Only while plugged in" is off in Settings (then: above 20% or your battery limit, normal/fair thermal pressure, holds capped at 30m). Always declines on unknown power.
+          - Plugged-in by default: declines on battery unless "Only while plugged in" is off in Settings (then: starts only at normal/fair heat and above your chosen battery floor [10/20/30/50%, or Low-Battery Pause if higher]; --hold is the handoff window — if no task takes over, the Mac sleeps when it ends; a task holding a StayLid lease runs until it finishes, its lease expires, or your battery/thermal stop condition is met). Always declines on unknown power.
         """
     }
 
@@ -4501,12 +4502,6 @@ final class ScheduledWakeCoordinator {
         case missed(ScheduledWakeRecord), persistenceFailed(String)
     }
 
-    static let maxBatteryHoldSeconds = 1800
-
-    static func effectiveHoldSeconds(holdSec: Int, onBattery: Bool) -> Int {
-        onBattery ? min(holdSec, maxBatteryHoldSeconds) : holdSec
-    }
-
     static func declineToken(
         for verdict: StayLidState.WakePowerVerdict,
         providing: String?,
@@ -4530,7 +4525,7 @@ final class ScheduledWakeCoordinator {
     var nowWallSec: () -> TimeInterval
     var nowEpochSec: () -> Int64 { { Int64(floor(self.nowWallSec())) } }
     var isConfirmedOnAC: () -> Bool, providingPowerSource: () -> String?, batteryReading: () -> BatteryReading?
-    var batteryThreshold: () -> Int, allowWakeOnBattery: () -> Bool
+    var batteryThreshold: () -> Int, minWakeBattery: () -> Int, allowWakeOnBattery: () -> Bool, stopOnSeriousThermal: () -> Bool
     var powerSnapshotProvider: (() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?))?
     var thermalLevel: () -> ThermalLevel, ruleAvailable: () -> Bool
     var armWatchdog: () -> Bool, isAppBusyOrPaused: () -> Bool, dispatchMain: (@escaping () -> Void) -> Void
@@ -4541,7 +4536,6 @@ final class ScheduledWakeCoordinator {
     private var inFlightIDs: Set<String> = [], trustedRecordIDs: Set<String> = []
     private var wakeWallTimer: DispatchSourceTimer?, holdTimer: DispatchSourceTimer?
     private var reservingRecordID: String?, activeHoldRecordID: String?, evaluationGeneration: UInt64 = 0
-    private var activeHoldRecord: ScheduledWakeRecord?, activeHoldStartedMono: TimeInterval?, activeHoldOnBattery = false
     private var _lastArmedHoldSeconds: Int?
     private var cancelAllInProgress = false, evaluationPermitted: Bool, isStopped = false
 
@@ -4556,7 +4550,9 @@ final class ScheduledWakeCoordinator {
         providingPowerSource: @escaping () -> String? = { Power.providingPowerSource },
         batteryReading: @escaping () -> BatteryReading? = { Power.battery() },
         batteryThreshold: @escaping () -> Int = { 20 },
+        minWakeBattery: @escaping () -> Int = { StayLidState.defaultScheduledWakeMinBattery },
         allowWakeOnBattery: @escaping () -> Bool = { false },
+        stopOnSeriousThermal: @escaping () -> Bool = { true },
         powerSnapshotProvider: (() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?))? = nil,
         thermalLevel: @escaping () -> ThermalLevel = { Power.wakeThermalLevel },
         ruleAvailable: @escaping () -> Bool = { Privileged.anyRuleAvailable },
@@ -4568,8 +4564,8 @@ final class ScheduledWakeCoordinator {
         self.store = store; self.backend = backend; self.bridge = resolvedBridge; self.owner = owner; self.evaluationPermitted = evaluationPermitted
         self.nowWallSec = nowWallSec ?? (nowEpochSec.map { fn in { TimeInterval(fn()) } } ?? { Date().timeIntervalSince1970 })
         self.isConfirmedOnAC = isConfirmedOnAC; self.providingPowerSource = providingPowerSource
-        self.batteryReading = batteryReading; self.batteryThreshold = batteryThreshold
-        self.allowWakeOnBattery = allowWakeOnBattery; self.powerSnapshotProvider = powerSnapshotProvider
+        self.batteryReading = batteryReading; self.batteryThreshold = batteryThreshold; self.minWakeBattery = minWakeBattery
+        self.allowWakeOnBattery = allowWakeOnBattery; self.stopOnSeriousThermal = stopOnSeriousThermal; self.powerSnapshotProvider = powerSnapshotProvider
         self.thermalLevel = thermalLevel
         self.ruleAvailable = ruleAvailable; self.armWatchdog = armWatchdog; self.isAppBusyOrPaused = isAppBusyOrPaused; self.dispatchMain = dispatchMain
         if bridge == nil {
@@ -4593,6 +4589,7 @@ final class ScheduledWakeCoordinator {
             confirmedAC: snap.confirmedAC,
             allowOnBattery: allowWakeOnBattery(),
             batteryThreshold: batteryThreshold(),
+            minWakeBattery: minWakeBattery(),
             battery: snap.battery
         ).permitted
     }
@@ -4680,9 +4677,6 @@ final class ScheduledWakeCoordinator {
             holdTimer?.cancel()
             holdTimer = nil
             activeHoldRecordID = nil
-            activeHoldRecord = nil
-            activeHoldStartedMono = nil
-            activeHoldOnBattery = false
         }
         if isReserving { reservingRecordID = nil }
         lock.unlock()
@@ -4738,7 +4732,7 @@ final class ScheduledWakeCoordinator {
         cancelAllInProgress = true
         defer { lock.lock(); cancelAllInProgress = false; lock.unlock(); rearmWallTimer() }
         let activeID = activeHoldRecordID, reservingID = reservingRecordID
-        if activeID != nil { holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false }
+        if activeID != nil { holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil }
         reservingRecordID = nil
         lock.unlock()
         if let aid = activeID { bridge.release(forWakeID: aid); dispatchMain { [weak self] in self?.onWakeHoldRevoked?(aid, "user_cancelled") } }
@@ -4848,16 +4842,19 @@ final class ScheduledWakeCoordinator {
     private func checkPreEnableGates(_ rec: ScheduledWakeRecord) -> String? {
         let snap = takePowerSnapshot()
         let threshold = batteryThreshold()
+        let minBat = minWakeBattery()
+        let stopSerious = stopOnSeriousThermal()
         let verdict = StayLidState.wakePowerVerdict(
             confirmedAC: snap.confirmedAC,
             allowOnBattery: allowWakeOnBattery(),
             batteryThreshold: threshold,
+            minWakeBattery: minBat,
             battery: snap.battery
         )
         if let token = Self.declineToken(for: verdict, providing: snap.providing, battery: snap.battery) { return token }
         if threshold > 0 && snap.battery == nil { return "battery_unavailable" }
         let therm = thermalLevel()
-        if StayLidState.wakeThermalBlocks(therm, onBatteryPower: verdict == .battery, holding: false) { return "thermal_\(therm)" }
+        if StayLidState.wakeThermalBlocks(therm, onBatteryPower: verdict == .battery, holding: false, stopOnSerious: stopSerious) { return "thermal_\(therm)" }
         guard ruleAvailable() else { return "missing_rule" }
         guard !isAppBusyOrPaused() else { return "app_busy_or_paused" }
         guard armWatchdog() else { return "watchdog_unavailable" }
@@ -4867,6 +4864,7 @@ final class ScheduledWakeCoordinator {
                 confirmedAC: postSnap.confirmedAC,
                 allowOnBattery: allowWakeOnBattery(),
                 batteryThreshold: batteryThreshold(),
+                minWakeBattery: minWakeBattery(),
                 battery: postSnap.battery
             )
             return Self.declineToken(for: postVerdict, providing: postSnap.providing, battery: postSnap.battery) ?? "bridge_assertion_failed"
@@ -4933,6 +4931,7 @@ final class ScheduledWakeCoordinator {
             confirmedAC: preSnap.confirmedAC,
             allowOnBattery: allowWakeOnBattery(),
             batteryThreshold: batteryThreshold(),
+            minWakeBattery: minWakeBattery(),
             battery: preSnap.battery
         )
         if let r = Self.declineToken(for: preVerdict, providing: preSnap.providing, battery: preSnap.battery) {
@@ -4966,17 +4965,20 @@ final class ScheduledWakeCoordinator {
                 }
                 let postSnap = self.takePowerSnapshot()
                 let postThreshold = self.batteryThreshold()
+                let postMinBat = self.minWakeBattery()
+                let postStopSerious = self.stopOnSeriousThermal()
                 let postVerdict = StayLidState.wakePowerVerdict(
                     confirmedAC: postSnap.confirmedAC,
                     allowOnBattery: self.allowWakeOnBattery(),
                     batteryThreshold: postThreshold,
+                    minWakeBattery: postMinBat,
                     battery: postSnap.battery
                 )
                 let postDecline: String? = {
                     if let token = Self.declineToken(for: postVerdict, providing: postSnap.providing, battery: postSnap.battery, lostPhase: "ac_lost_during_enable") { return token }
                     if postThreshold > 0 && postSnap.battery == nil { return "battery_unavailable" }
                     let therm = self.thermalLevel()
-                    if StayLidState.wakeThermalBlocks(therm, onBatteryPower: postVerdict == .battery, holding: true) { return "thermal_\(therm)" }
+                    if StayLidState.wakeThermalBlocks(therm, onBatteryPower: postVerdict == .battery, holding: true, stopOnSerious: postStopSerious) { return "thermal_\(therm)" }
                     return nil
                 }()
                 if let declineReason = postDecline {
@@ -4989,9 +4991,8 @@ final class ScheduledWakeCoordinator {
                 switch self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .fired, reason: nil, nowEpochSec: resolutionEpoch(self.nowWallSec())) {
                 case .success(let fired):
                     let onBattery = (postVerdict == .battery)
-                    let effectiveHold = Self.effectiveHoldSeconds(holdSec: fired.holdSec, onBattery: onBattery)
-                    Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(effectiveHold)s\(onBattery ? " [battery]" : ""))")
-                    self.armHoldTimer(for: fired, onBattery: onBattery); syncOutcome = .fired(fired)
+                    Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(fired.holdSec)s\(onBattery ? " [battery]" : ""))")
+                    self.armHoldTimer(for: fired); syncOutcome = .fired(fired)
                 case .failure:
                     Log.write("⚠️ Failed to persist .fired outcome for \(rec.id); retaining durable .reserved claim and revoking hold")
                     self.invalidateActiveHold(forID: rec.id)
@@ -5009,48 +5010,21 @@ final class ScheduledWakeCoordinator {
         return syncOutcome
     }
 
-    private func armHoldTimer(for record: ScheduledWakeRecord, onBattery: Bool) {
-        let effectiveHold = Self.effectiveHoldSeconds(holdSec: record.holdSec, onBattery: onBattery)
+    private func armHoldTimer(for record: ScheduledWakeRecord) {
         lock.lock()
         guard !isStopped, activeHoldRecordID == record.id else { lock.unlock(); return }
         holdTimer?.cancel(); holdTimer = nil
-        activeHoldRecord = record
-        activeHoldStartedMono = MonotonicClock.continuousNowSeconds()
-        activeHoldOnBattery = onBattery
-        _lastArmedHoldSeconds = effectiveHold
+        _lastArmedHoldSeconds = record.holdSec
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
-        t.schedule(deadline: .now() + .seconds(effectiveHold), leeway: .milliseconds(250))
+        t.schedule(deadline: .now() + .seconds(record.holdSec), leeway: .milliseconds(250))
         t.setEventHandler { [weak self] in self?.dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: record) } }
-        holdTimer = t; lock.unlock(); t.resume()
-    }
-
-    func clampActiveHoldForBatteryIfNeeded() {
-        lock.lock()
-        guard !isStopped, !activeHoldOnBattery,
-              let rec = activeHoldRecord, activeHoldRecordID == rec.id,
-              let started = activeHoldStartedMono else { lock.unlock(); return }
-        activeHoldOnBattery = true
-        let cappedTotal = Self.effectiveHoldSeconds(holdSec: rec.holdSec, onBattery: true)
-        guard cappedTotal < rec.holdSec else { lock.unlock(); return }
-        let elapsed = max(0, MonotonicClock.continuousNowSeconds() - started)
-        let remaining = Double(cappedTotal) - elapsed
-        holdTimer?.cancel(); holdTimer = nil
-        _lastArmedHoldSeconds = cappedTotal
-        if remaining <= 0 {
-            lock.unlock()
-            dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: rec) }
-            return
-        }
-        let t = DispatchSource.makeTimerSource(queue: timerQueue)
-        t.schedule(deadline: .now() + remaining, leeway: .milliseconds(250))
-        t.setEventHandler { [weak self] in self?.dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: rec) } }
         holdTimer = t; lock.unlock(); t.resume()
     }
 
     func handleHoldTimerExpiredOnMain(record: ScheduledWakeRecord) {
         lock.lock()
         guard !isStopped, activeHoldRecordID == record.id else { lock.unlock(); return }
-        holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
+        holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil
         lock.unlock()
         onWakeHoldExpired?(record)
     }
@@ -5058,7 +5032,7 @@ final class ScheduledWakeCoordinator {
     func invalidateActiveHold(forID id: String? = nil) {
         lock.lock()
         if let id = id, activeHoldRecordID != id { lock.unlock(); return }
-        let prev = activeHoldRecordID; holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
+        let prev = activeHoldRecordID; holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil
         lock.unlock()
         if let prev = prev { bridge.release(forWakeID: prev) }
     }
@@ -5089,7 +5063,7 @@ final class ScheduledWakeCoordinator {
         isStopped = true; evaluationPermitted = false; evaluationGeneration &+= 1
         wakeWallTimer?.cancel(); wakeWallTimer = nil
         holdTimer?.cancel(); holdTimer = nil
-        reservingRecordID = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
+        reservingRecordID = nil; activeHoldRecordID = nil
         lock.unlock()
         bridge.release()
     }
@@ -5271,6 +5245,8 @@ enum StatusJSONBuilder {
             w.field("rule_available", state.ruleAvailable)
             w.field("safety_pause", state.pauseReason?.rawValue)
             w.field("scheduled_wake_allow_battery", state.allowScheduledWakeOnBattery)
+            w.field("scheduled_wake_min_battery", state.scheduledWakeMinBattery)
+            w.field("scheduled_wake_stop_on_serious_thermal", state.scheduledWakeStopOnSeriousThermal)
             w.key("scheduled_wakes")
             if let legacyWakes = legacyWakes {
                 w.writeSerializedJSON(legacyWakes)
@@ -5357,6 +5333,8 @@ final class AppStore: NSObject, ObservableObject {
         let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = (dl.isFinite && dl > 0 && dl < 1e11) ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
         state.batteryThreshold = StayLidCore.clampBatteryThreshold(defaults.object(forKey: "batteryThreshold") as? Int ?? 20)
         state.allowScheduledWakeOnBattery = Self.loadAllowScheduledWakeOnBattery(from: defaults)
+        state.scheduledWakeMinBattery = Self.loadScheduledWakeMinBattery(from: defaults)
+        state.scheduledWakeStopOnSeriousThermal = Self.loadScheduledWakeStopOnSeriousThermal(from: defaults)
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
         state.unplugReminderEnabled = defaults.object(forKey: "unplugReminderEnabled") as? Bool ?? true
         state.lockOnLidClose = defaults.object(forKey: "lockOnLidClose") as? Bool ?? false
@@ -5400,7 +5378,9 @@ final class AppStore: NSObject, ObservableObject {
         evaluateScheduleNow()
         wakeCoordinator.powerSnapshotProvider = { Power.powerSnapshot() }
         wakeCoordinator.batteryThreshold = { [weak self] in self?.state.batteryThreshold ?? 20 }
+        wakeCoordinator.minWakeBattery = { [weak self] in self?.state.scheduledWakeMinBattery ?? 50 }
         wakeCoordinator.allowWakeOnBattery = { [weak self] in self?.state.allowScheduledWakeOnBattery ?? false }
+        wakeCoordinator.stopOnSeriousThermal = { [weak self] in self?.state.scheduledWakeStopOnSeriousThermal ?? true }
         wakeCoordinator.armWatchdog = { [weak self] in
             guard let s = self else { return false }
             _ = s.setWatchdogDisarmGate(allowed: false, bumpGen: true)
@@ -5692,20 +5672,44 @@ final class AppStore: NSObject, ObservableObject {
         return value.boolValue
     }
 
+    static func loadScheduledWakeMinBattery(from defaults: UserDefaults) -> Int {
+        guard let value = defaults.object(forKey: "scheduledWakeMinBattery") as? NSNumber,
+              CFGetTypeID(value) != CFBooleanGetTypeID(), !CFNumberIsFloatType(value as CFNumber),
+              StayLidState.scheduledWakeMinBatteryChoices.contains(value.intValue) else { return StayLidState.defaultScheduledWakeMinBattery }
+        return value.intValue
+    }
+
+    static func loadScheduledWakeStopOnSeriousThermal(from defaults: UserDefaults) -> Bool {
+        guard let value = defaults.object(forKey: "scheduledWakeStopOnSeriousThermal") as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return true }
+        return value.boolValue
+    }
+
     func setScheduledWakeOnlyWhilePluggedIn(_ onlyPluggedIn: Bool) {
         dispatch(.setAllowScheduledWakeOnBattery(!onlyPluggedIn))
+    }
+
+    func setScheduledWakeMinBattery(_ pct: Int) {
+        dispatch(.setScheduledWakeMinBattery(pct))
+    }
+
+    func setScheduledWakeStopOnSeriousThermal(_ stopOnSerious: Bool) {
+        dispatch(.setScheduledWakeStopOnSeriousThermal(stopOnSerious))
     }
 
     static func evaluateWakePreEnableCheck(
         snap: (battery: BatteryReading?, confirmedAC: Bool, providing: String?),
         allowOnBattery: Bool,
         batteryThreshold: Int,
+        minWakeBattery: Int,
+        stopOnSerious: Bool,
         thermal: ThermalLevel
     ) -> ScheduledWakeCoordinator.WakeAdmissionResult? {
         let verdict = StayLidState.wakePowerVerdict(
             confirmedAC: snap.confirmedAC,
             allowOnBattery: allowOnBattery,
             batteryThreshold: batteryThreshold,
+            minWakeBattery: minWakeBattery,
             battery: snap.battery
         )
         if let token = ScheduledWakeCoordinator.declineToken(
@@ -5717,7 +5721,7 @@ final class AppStore: NSObject, ObservableObject {
             return .declined(token)
         }
         if batteryThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
-        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: false) {
+        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: false, stopOnSerious: stopOnSerious) {
             return .declined("thermal_\(thermal)")
         }
         return nil
@@ -5727,12 +5731,15 @@ final class AppStore: NSObject, ObservableObject {
         snap: (battery: BatteryReading?, confirmedAC: Bool, providing: String?),
         allowOnBattery: Bool,
         batteryThreshold: Int,
+        minWakeBattery: Int,
+        stopOnSerious: Bool,
         thermal: ThermalLevel
     ) -> String? {
         let verdict = StayLidState.wakePowerVerdict(
             confirmedAC: snap.confirmedAC,
             allowOnBattery: allowOnBattery,
             batteryThreshold: batteryThreshold,
+            minWakeBattery: minWakeBattery,
             battery: snap.battery
         )
         if let token = ScheduledWakeCoordinator.declineToken(
@@ -5744,7 +5751,7 @@ final class AppStore: NSObject, ObservableObject {
             return token
         }
         if batteryThreshold > 0 && snap.battery == nil { return "battery_unavailable" }
-        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: true) {
+        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: true, stopOnSerious: stopOnSerious) {
             return "thermal_\(thermal)"
         }
         return nil
@@ -5892,7 +5899,7 @@ final class AppStore: NSObject, ObservableObject {
                 fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: battery, thermal: thermal, confirmedAC: confirmedAC, lidClosed: lid, clamshellCausesSleep: causes, ruleAvailable: rule), now: nowEpoch, lingerNow: monoNow))
             }
             switch event {
-            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .setAllowScheduledWakeOnBattery, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed:
+            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .setAllowScheduledWakeOnBattery, .setScheduledWakeMinBattery, .setScheduledWakeStopOnSeriousThermal, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed:
                 let snap = Power.powerSnapshot()
                 applySample(battery: snap.battery, thermal: sampledThermal, confirmedAC: snap.confirmedAC, lid: Power.lidClosed, causes: Power.clamshellCausesSleep, rule: Privileged.anyRuleAvailable)
             case .cliLeaseChanged(let count, _, _, _, _) where count > 0 && !next.isOn && !next.isBusy:
@@ -5940,8 +5947,6 @@ final class AppStore: NSObject, ObservableObject {
             admittedWakeRecordID = nil
             if isRequestDisable { wakeCoordinator.cancelActiveHoldTimer() }
             else if let prevID = prevID { wakeCoordinator.invalidateActiveHold(forID: prevID) }
-        } else if state.wakeHoldActive && !state.confirmedAC {
-            wakeCoordinator.clampActiveHoldForBatteryIfNeeded()
         }
         switch event {
         case .enableCompleted(let ok, _):
@@ -6019,6 +6024,8 @@ final class AppStore: NSObject, ObservableObject {
         else { defaults.removeObject(forKey: "autoOffDeadline"); defaults.removeObject(forKey: "autoOffTotalDuration") }
         defaults.set(state.batteryThreshold, forKey: "batteryThreshold"); defaults.set(state.thermalGuardEnabled, forKey: "thermalGuardEnabled")
         sb(state.allowScheduledWakeOnBattery, "allowScheduledWakeOnBattery")
+        defaults.set(state.scheduledWakeMinBattery, forKey: "scheduledWakeMinBattery")
+        defaults.set(state.scheduledWakeStopOnSeriousThermal, forKey: "scheduledWakeStopOnSeriousThermal")
         defaults.set(state.unplugReminderEnabled, forKey: "unplugReminderEnabled"); defaults.set(state.lockOnLidClose, forKey: "lockOnLidClose")
         defaults.set(state.keepDisplayAwakeWhileOpen, forKey: "keepDisplayAwakeWhileOpen")
         defaults.set(state.schedule.enabled, forKey: "scheduleEnabled"); defaults.set(state.schedule.startMinute, forKey: "scheduleStartMinute")
@@ -6131,7 +6138,9 @@ final class AppStore: NSObject, ObservableObject {
             }()
             let capturedWakeRecord = isWakeHoldEnable ? pendingWakeEnable?.record : nil
             let capturedThreshold = state.batteryThreshold
+            let capturedMinWakeBattery = state.scheduledWakeMinBattery
             let capturedAllowBattery = state.allowScheduledWakeOnBattery
+            let capturedStopSerious = state.scheduledWakeStopOnSeriousThermal
             let wakePreCheck: (() -> ScheduledWakeCoordinator.WakeAdmissionResult?)? = isWakeHoldEnable ? { [weak self] in
                 guard let self = self, let rec = capturedWakeRecord else { return .declined("cancelled_before_enable") }
                 let snap = Power.powerSnapshot()
@@ -6139,6 +6148,8 @@ final class AppStore: NSObject, ObservableObject {
                     snap: snap,
                     allowOnBattery: capturedAllowBattery,
                     batteryThreshold: capturedThreshold,
+                    minWakeBattery: capturedMinWakeBattery,
+                    stopOnSerious: capturedStopSerious,
                     thermal: Power.wakeThermalLevel
                 ) {
                     return declined
@@ -6152,6 +6163,8 @@ final class AppStore: NSObject, ObservableObject {
                     snap: Power.powerSnapshot(),
                     allowOnBattery: capturedAllowBattery,
                     batteryThreshold: capturedThreshold,
+                    minWakeBattery: capturedMinWakeBattery,
+                    stopOnSerious: capturedStopSerious,
                     thermal: Power.wakeThermalLevel
                 ) == nil
             } : nil
@@ -6162,6 +6175,8 @@ final class AppStore: NSObject, ObservableObject {
                     snap: Power.powerSnapshot(),
                     allowOnBattery: capturedAllowBattery,
                     batteryThreshold: capturedThreshold,
+                    minWakeBattery: capturedMinWakeBattery,
+                    stopOnSerious: capturedStopSerious,
                     thermal: Power.wakeThermalLevel
                 )
             } : nil
@@ -6185,6 +6200,7 @@ final class AppStore: NSObject, ObservableObject {
                         confirmedAC: snap.confirmedAC,
                         allowOnBattery: capturedAllowBattery,
                         batteryThreshold: capturedThreshold,
+                        minWakeBattery: capturedMinWakeBattery,
                         battery: snap.battery
                     ).permitted
                 },
@@ -8363,8 +8379,8 @@ struct SettingsPage: View {
                                     return L("Needs a quick update for this version", "需要更新以匹配当前版本")
                                 }
                                 if s.allowScheduledWakeOnBattery && !s.isAcOnly {
-                                    let floor = max(s.batteryThreshold, StayLidState.minWakeBatteryPercent)
-                                    return L("Ready (plugged in, or battery above \(floor)%)", "已就绪（插电或电量高于 \(floor)% 时生效）")
+                                    let floor = max(s.batteryThreshold, s.scheduledWakeMinBattery)
+                                    return L("Ready (AC, or battery above \(floor)%)", "已就绪（插电或电量高于 \(floor)% 时保活）")
                                 }
                                 return L("Ready (keeps awake on AC by default)", "已就绪（默认仅在插电时唤醒后保活）")
                             case .missing: return L("Not installed yet — needed for scheduled wakes", "尚未安装（定时唤醒需要）")
@@ -8425,7 +8441,44 @@ struct SettingsPage: View {
                                 divider: true
                             ))
                             .disabled(s.isAcOnly)
-                            .help(WakePowerCopy.helpText(passwordlessWakeOn: ruleMode2On))
+                            .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2On))
+                        if s.allowScheduledWakeOnBattery && !s.isAcOnly {
+                            Row(
+                                symbol: "battery.25",
+                                tone: Pal.battery,
+                                on: true,
+                                title: L("Stop on Battery At", "电池供电停止电量"),
+                                subtitle: WakePowerCopy.batteryCutoffSubtitle(for: s),
+                                divider: true
+                            ) {
+                                Segmented(
+                                    items: StayLidState.scheduledWakeMinBatteryChoices.map { ($0, "\($0)%") },
+                                    selection: s.scheduledWakeMinBattery,
+                                    height: 24
+                                ) { store.setScheduledWakeMinBattery($0) }
+                                .frame(width: 158)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Row(
+                                    symbol: "thermometer",
+                                    tone: s.scheduledWakeStopOnSeriousThermal ? Pal.awake : Pal.battery,
+                                    on: true,
+                                    title: L("Stop on Battery When", "电池供电停止温度"),
+                                    subtitle: WakePowerCopy.thermalCutoffSubtitle(for: s),
+                                    divider: false
+                                ) { EmptyView() }
+                                Segmented(
+                                    items: [
+                                        (true, L("Hot (recommended)", "高温即停（推荐）")),
+                                        (false, L("Critical only", "严重过热才停"))
+                                    ],
+                                    selection: s.scheduledWakeStopOnSeriousThermal,
+                                    height: 24
+                                ) { store.setScheduledWakeStopOnSeriousThermal($0) }
+                                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
+                                Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
+                            }
+                        }
                     }
                     VStack(spacing: 0) {
                         Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.layoutAnim) { store.urlAutomationEnabled = v } }))
@@ -8514,6 +8567,10 @@ struct AboutPage: View {
 // MARK: - Scheduled Wake Power Copy, Minimalist Upgrade Card & Wide Split Onboarding Wizard (v1.5.0)
 
 private enum WakePowerCopy {
+    static func effectiveFloor(for state: StayLidState) -> Int {
+        max(state.batteryThreshold, state.scheduledWakeMinBattery)
+    }
+
     static func subtitle(for state: StayLidState) -> String {
         if state.isAcOnly {
             return L("Your battery limit is AC Only, so wake holds stay plugged-in only", "电量保护已设为「仅插电」，唤醒后仍仅在插电时保活")
@@ -8521,14 +8578,38 @@ private enum WakePowerCopy {
         if !state.allowScheduledWakeOnBattery {
             return L("On: keeps the Mac awake after a scheduled wake only while plugged in", "开启时：定时唤醒后仅在插电时保活")
         }
-        let floor = max(state.batteryThreshold, StayLidState.minWakeBatteryPercent)
-        return L("Off: also keeps the Mac awake on battery above \(floor)%, up to 30 min; ends early at \(floor)% or when macOS reports heat", "关闭时：电量高于 \(floor)% 时也可在电池供电下保活，最长 30 分钟；降到 \(floor)% 或系统报告过热会提前结束")
+        let floor = effectiveFloor(for: state)
+        let heatEN = state.scheduledWakeStopOnSeriousThermal ? "high heat" : "critical heat"
+        let heatZH = state.scheduledWakeStopOnSeriousThermal ? "系统报告高温" : "系统报告严重过热"
+        return L(
+            "Off: also keeps the Mac awake on battery above \(floor)%. No fixed time limit; stops at \(floor)%, on \(heatEN), or when the task ends",
+            "关闭时：电量高于 \(floor)% 时也可在电池供电下保活。不设固定时长；电量降到 \(floor)%、\(heatZH)或任务结束时停止"
+        )
     }
 
-    static func helpText(passwordlessWakeOn: Bool) -> String {
+    static func batteryCutoffSubtitle(for state: StayLidState) -> String {
+        let floor = effectiveFloor(for: state)
+        if state.batteryThreshold > state.scheduledWakeMinBattery {
+            let t = state.batteryThreshold
+            return L("Your Low-Battery Pause limit (\(t)%) is higher, so \(t)% applies", "你的低电量保护阈值（\(t)%）更高，以 \(t)% 为准")
+        }
+        return L("After a scheduled wake on battery, StayLid stops keeping the Mac awake when the charge drops to \(floor)%", "定时唤醒后使用电池供电时，电量降到 \(floor)% 即停止保活")
+    }
+
+    static func thermalCutoffSubtitle(for state: StayLidState) -> String {
+        if state.scheduledWakeStopOnSeriousThermal {
+            return L("Stops keeping the Mac awake on battery when macOS reports high or critical heat. Scheduled wakes always start only at normal or fair heat.", "电池供电时系统报告高温或严重过热即停止保活。无论哪种设置，定时唤醒启动时均要求系统处于正常或偏热状态。")
+        }
+        return L("Keeps running on battery while macOS reports high heat, and stops only at critical heat. Not recommended with the lid closed in a bag.", "电池供电时系统报告高温仍继续运行，仅在报告严重过热时停止。合盖放在包里时不建议使用。")
+    }
+
+    static func helpText(for state: StayLidState, passwordlessWakeOn: Bool) -> String {
+        let floor = effectiveFloor(for: state)
+        let heatEN = state.scheduledWakeStopOnSeriousThermal ? "high or critical heat" : "critical heat"
+        let heatZH = state.scheduledWakeStopOnSeriousThermal ? "高温或严重过热" : "严重过热"
         let base = L(
-            "On by default, so a scheduled wake does not keep your Mac awake on battery, for example closed in a bag. When off, a scheduled wake may keep your Mac awake on battery only while the charge is above 20% (or your Low Battery limit, if higher) and macOS reports normal or fair thermal pressure (capped at 30 minutes on battery). StayLid stops keeping it awake within about 20 seconds of either limit being crossed. StayLid cannot tell whether your Mac is in a bag, and macOS reports heat late: a Mac in a closed bag can get hot before this stops it.",
-            "默认开启，定时唤醒不会在电池供电时让 Mac 保持运行（例如合盖放在包里时）。关闭后，仅当电量高于 20%（若你的低电量保护阈值更高，则以它为准）且系统温度压力为「正常」或「偏热」时，定时唤醒才会在电池供电下保持运行（单次电池保活上限 30 分钟）；任一条件不再满足后约 20 秒内，StayLid 会停止保持唤醒。StayLid 无法判断 Mac 是否在包里，且系统对温度的报告有滞后：合盖放在包里的 Mac 可能在停止前就已经变热。"
+            "On by default, so a scheduled wake does not keep your Mac awake on battery, for example closed in a bag. --hold sets how long StayLid waits for a task to take over; if none does, the Mac goes back to sleep when it ends. A task that took over runs until it finishes, its lease expires, or a stop condition is met. When off, a scheduled wake starts on battery only at normal or fair heat above \(floor)%, and stops within about 20 seconds when charge drops to \(floor)% or macOS reports \(heatEN) (on AC power, only critical heat stops it). StayLid cannot tell whether your Mac is in a bag, and macOS reports heat late: a Mac in a closed bag can get hot before this stops it.",
+            "默认开启，定时唤醒不会在电池供电时让 Mac 保持运行（例如合盖放在包里时）。--hold 用于设置唤醒后等待任务接管的时长；若无任务接管，到期即恢复休眠；已接管的任务会一直运行到任务结束、租约到期或触发停止条件为止。关闭后，电池供电下仅在电量高于 \(floor)% 且系统报告正常或偏热时才启动保活，电量降到 \(floor)% 或系统报告\(heatZH)后约 20 秒内停止（插电时仅严重过热会停止）。StayLid 无法判断 Mac 是否在包里，且系统对温度的报告有滞后：合盖放在包里的 Mac 可能在停止前就已经变热。"
         )
         guard passwordlessWakeOn else { return base }
         return base + " " + L(
@@ -9572,68 +9653,107 @@ struct OnboardingView: View {
             Text(L("Safe defaults are already set. Adjust anything you like.", "都已设成稳妥的默认值，看一眼就好。"))
                 .font(.system(size: 12.5)).foregroundColor(Pal.secondary).padding(.top, 5)
 
-            Card(pad: 0) {
-                VStack(spacing: 0) {
-                    Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Pause on low battery", "电量低时暂停"), subtitle: battSub, divider: false) {
-                        Segmented(
-                            items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
-                            selection: battSelection,
-                            height: 24
-                        ) { store.dispatch(.setBatteryThreshold($0)) }
-                        .frame(width: 158)
+            ScrollView(.vertical, showsIndicators: false) {
+                Card(pad: 0) {
+                    VStack(spacing: 0) {
+                        Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Pause on low battery", "电量低时暂停"), subtitle: battSub, divider: false) {
+                            Segmented(
+                                items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
+                                selection: battSelection,
+                                height: 24
+                            ) { store.dispatch(.setBatteryThreshold($0)) }
+                            .frame(width: 158)
+                        }
+                        Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
                     }
-                    Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
-                }
 
-                VStack(spacing: 0) {
-                    Toggle(L("Keep display on while open", "开盖时屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { store.dispatch(.setKeepDisplayAwakeWhileOpen($0)) }))
-                        .toggleStyle(RowSwitch(
-                            symbol: "sun.max",
-                            title: L("Keep display on while open", "开盖时屏幕常亮"),
-                            tone: Pal.awake,
-                            subtitle: s.keepDisplayAwakeWhileOpen
-                                ? L("Display stays on while open; dims when closed", "开盖不自动熄屏，合盖后正常熄屏")
-                                : L("Off: display sleeps as usual while work keeps running", "关闭：屏幕照常熄灭，后台照跑"),
-                            divider: false
-                        ))
-                    if !s.keepDisplayAwakeWhileOpen {
-                        SettingsCalloutLink(
-                            icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
-                            tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
-                            height: 22, radius: 6,
-                            helpText: L("Open macOS Lock Screen settings.", "打开 macOS「系统设置 → 锁定屏幕」。"),
-                            a11yLabel: L("Open Lock Screen settings", "打开锁定屏幕设置"),
-                            action: { store.openLockScreenSettings() }
-                        )
-                        .padding(.leading, 44).padding(.trailing, 12).padding(.top, -3).padding(.bottom, 6)
+                    VStack(spacing: 0) {
+                        Toggle(L("Keep display on while open", "开盖时屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { store.dispatch(.setKeepDisplayAwakeWhileOpen($0)) }))
+                            .toggleStyle(RowSwitch(
+                                symbol: "sun.max",
+                                title: L("Keep display on while open", "开盖时屏幕常亮"),
+                                tone: Pal.awake,
+                                subtitle: s.keepDisplayAwakeWhileOpen
+                                    ? L("Display stays on while open; dims when closed", "开盖不自动熄屏，合盖后正常熄屏")
+                                    : L("Off: display sleeps as usual while work keeps running", "关闭：屏幕照常熄灭，后台照跑"),
+                                divider: false
+                            ))
+                        if !s.keepDisplayAwakeWhileOpen {
+                            SettingsCalloutLink(
+                                icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
+                                tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
+                                height: 22, radius: 6,
+                                helpText: L("Open macOS Lock Screen settings.", "打开 macOS「系统设置 → 锁定屏幕」。"),
+                                a11yLabel: L("Open Lock Screen settings", "打开锁定屏幕设置"),
+                                action: { store.openLockScreenSettings() }
+                            )
+                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -3).padding(.bottom, 6)
+                        }
+                        Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
                     }
-                    Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
-                }
 
-                if ScreenLocker.available {
-                    Toggle(L("Lock when the lid closes", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                        .toggleStyle(RowSwitch(
-                            symbol: "lock",
-                            title: L("Lock when the lid closes", "合盖立即锁屏"),
-                            tone: Pal.awake,
-                            subtitle: L("Background work keeps running", "合上就锁，后台任务不受影响"),
-                            divider: true
-                        ))
-                }
+                    if ScreenLocker.available {
+                        Toggle(L("Lock when the lid closes", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
+                            .toggleStyle(RowSwitch(
+                                symbol: "lock",
+                                title: L("Lock when the lid closes", "合盖立即锁屏"),
+                                tone: Pal.awake,
+                                subtitle: L("Background work keeps running", "合上就锁，后台任务不受影响"),
+                                divider: true
+                            ))
+                    }
 
-                Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
-                    get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
-                    set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
-                ))
-                    .toggleStyle(RowSwitch(
-                        symbol: "bolt.fill",
-                        title: L("Only While Plugged In", "仅插电时生效"),
-                        tone: Pal.awake,
-                        subtitle: WakePowerCopy.subtitle(for: s),
-                        divider: false
+                    Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
+                        get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
+                        set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
                     ))
-                    .disabled(s.isAcOnly)
-                    .help(WakePowerCopy.helpText(passwordlessWakeOn: ruleMode2OnNow))
+                        .toggleStyle(RowSwitch(
+                            symbol: "bolt.fill",
+                            title: L("Only While Plugged In", "仅插电时生效"),
+                            tone: Pal.awake,
+                            subtitle: WakePowerCopy.subtitle(for: s),
+                            divider: s.allowScheduledWakeOnBattery && !s.isAcOnly
+                        ))
+                        .disabled(s.isAcOnly)
+                        .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2OnNow))
+
+                    if s.allowScheduledWakeOnBattery && !s.isAcOnly {
+                        Row(
+                            symbol: "battery.25",
+                            tone: Pal.battery,
+                            on: true,
+                            title: L("Stop on Battery At", "电池供电停止电量"),
+                            subtitle: WakePowerCopy.batteryCutoffSubtitle(for: s),
+                            divider: true
+                        ) {
+                            Segmented(
+                                items: StayLidState.scheduledWakeMinBatteryChoices.map { ($0, "\($0)%") },
+                                selection: s.scheduledWakeMinBattery,
+                                height: 24
+                            ) { store.setScheduledWakeMinBattery($0) }
+                            .frame(width: 158)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Row(
+                                symbol: "thermometer",
+                                tone: s.scheduledWakeStopOnSeriousThermal ? Pal.awake : Pal.battery,
+                                on: true,
+                                title: L("Stop on Battery When", "电池供电停止温度"),
+                                subtitle: WakePowerCopy.thermalCutoffSubtitle(for: s),
+                                divider: false
+                            ) { EmptyView() }
+                            Segmented(
+                                items: [
+                                    (true, L("Hot (recommended)", "高温即停（推荐）")),
+                                    (false, L("Critical only", "严重过热才停"))
+                                ],
+                                selection: s.scheduledWakeStopOnSeriousThermal,
+                                height: 24
+                            ) { store.setScheduledWakeStopOnSeriousThermal($0) }
+                            .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
+                        }
+                    }
+                }
             }
             .padding(.top, 14)
 
