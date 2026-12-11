@@ -8129,18 +8129,18 @@ struct SettingsPage: View {
                             switch helperStatus {
                             case .verified:
                                 return ruleDigestOutdated
-                                    ? L("Rule digest outdated — click Update", "规则摘要已过旧，请点击更新")
-                                    : L("Installed at PrivilegedHelperTools", "已安装到 PrivilegedHelperTools")
-                            case .missing: return L("Not installed (required for staylid wake)", "未安装（staylid wake 需要）")
-                            case .outdated: return L("Update available for this build", "此版本有可用的 Helper 更新")
-                            case .unsafePermissions: return L("Permissions invalid — reinstall required", "权限校验未通过，需要重新安装")
-                            case .unavailableInBuild: return L("Unavailable in development build", "开发构建未内置 Helper")
+                                    ? L("Needs a quick update for this version", "需要更新以匹配当前版本")
+                                    : L("Ready for plugged-in scheduled wakes", "已就绪，支持插电定时唤醒")
+                            case .missing: return L("Not installed yet — needed for scheduled wakes", "尚未安装（定时唤醒需要）")
+                            case .outdated: return L("Update available for this version", "有适用于当前版本的更新")
+                            case .unsafePermissions: return L("Needs reinstall to restore permissions", "权限异常，需要重新安装")
+                            case .unavailableInBuild: return L("Not included in this dev build", "开发构建未内置此组件")
                             }
                         }()
                         let showMode2Row = helperStatus != .unavailableInBuild || ruleMode2On
-                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Wake Helper [Experimental]", "唤醒 Helper [实验性]"), subtitle: helperSub, divider: showMode2Row) {
+                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Scheduled Wake [Experimental]", "定时唤醒组件 [实验性]"), subtitle: helperSub, divider: showMode2Row) {
                             if helperVerified && !ruleDigestOutdated {
-                                Text(L("Installed", "已安装"))
+                                Text(L("Ready", "已就绪"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(Pal.awake.ink)
                                     .padding(.horizontal, 9).frame(height: 22)
@@ -8160,17 +8160,17 @@ struct SettingsPage: View {
                             }
                         }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for [Experimental] hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
                         if showMode2Row {
-                            Toggle(L("Passwordless CLI / AI Wake", "允许 CLI 与 AI 免密预约唤醒"), isOn: Binding(
+                            Toggle(L("Skip Password for Wakes", "预约定时唤醒免输密码"), isOn: Binding(
                                 get: { ruleMode2On },
                                 set: { nextVal in store.setPasswordlessWake(nextVal) }
                             ))
                                 .toggleStyle(RowSwitch(
                                     symbol: "cpu",
-                                    title: L("Passwordless CLI / AI Wake", "允许 CLI 与 AI 免密预约唤醒"),
+                                    title: L("Skip Password for Wakes", "预约定时唤醒免输密码"),
                                     tone: Pal.awake,
                                     subtitle: ruleMode2On
-                                        ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8)", "当前账户下任何程序均可免密预约或取消唤醒（+2m 至 30d，最多 8 条）")
-                                        : L("Off: sudoers is limited to pmset 0/1; each wake asks admin", "关：规则仅限 pmset 0/1，每次预约均需管理员确认"),
+                                        ? L("Any app under this account can schedule wake or power-on (2m–30d, up to 8)", "当前账户下任何程序均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）")
+                                        : L("Off: asks for your password each time a wake is scheduled", "关闭时：每次预约定时唤醒都会请你输入密码确认"),
                                     busy: store.privilegedOpInProgress,
                                     divider: true
                                 ))
@@ -8289,11 +8289,11 @@ struct HelperUpgradeCard: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(Pal.awake.fill)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(L("Wake Helper Installed", "唤醒 Helper 已安装"))
+                        Text(L("Scheduled Wake Ready", "定时唤醒已就绪"))
                             .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
                         Text(passwordlessWake
-                             ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒（+2 分钟至 30 天，最多 8 条）。")
-                             : L("Each scheduled wake asks for administrator confirmation.", "每次预约唤醒都会请求管理员确认。"))
+                             ? L("Any app under this account (including CLI & AI tools) can schedule wake or power-on events without a password (2m–30d, up to 8).", "当前账户下的命令行、AI 助手或任何程序均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                             : L("Enabled. Each scheduled wake will ask for your admin password.", "已启用。之后每次预约定时唤醒都会请你输入密码确认。"))
                             .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
@@ -8306,9 +8306,9 @@ struct HelperUpgradeCard: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Circle().fill(Pal.awake.fill).frame(width: 6, height: 6).accessibility(hidden: true)
-                            Text(L("Scheduled Wake", "插电定时唤醒"))
+                            Text(L("Scheduled Wake", "定时唤醒"))
                                 .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
-                            Text(L("1.5 · Exp", "1.5 · 实验性"))
+                            Text(L("1.5 · [Experimental]", "1.5 · [实验性]"))
                                 .font(.system(size: 9.5, weight: .medium)).foregroundColor(Pal.secondary)
                                 .padding(.horizontal, 6).frame(height: 17)
                                 .background(Capsule().fill(Pal.control))
@@ -8319,7 +8319,7 @@ struct HelperUpgradeCard: View {
                             }.buttonStyle(Press(kind: .plain, radius: 5)).disabled(store.privilegedOpInProgress)
                                 .help(L("Later", "稍后")).accessibility(label: Text(L("Later", "稍后")))
                         }
-                        Text(L("Keeps your sleep rule intact. Authorize once to add the root Wake Helper.", "保留现有防休眠规则，授权一次即可装好唤醒 Helper。"))
+                        Text(L("Wake a plugged-in Mac on schedule to run tasks. Authorize once to enable; your current setup stays unchanged.", "插电时让休眠中的 Mac 到点自动醒来跑任务。授权一次即可启用，不影响现有设置。"))
                             .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }.padding(.horizontal, 12).padding(.top, 11).padding(.bottom, 10)
 
@@ -8327,23 +8327,23 @@ struct HelperUpgradeCard: View {
 
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L("Passwordless CLI & AI wakes", "CLI / AI 免密预约唤醒"))
+                            Text(L("Skip password when scheduling wakes", "预约唤醒时不再反复输密码"))
                                 .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
                             Text(passwordlessWake
-                                 ? L("Any program under this account may schedule/cancel wake or power-on events (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
-                                 : L("Off: sudoers is limited to pmset 0/1; each wake asks admin.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
+                                 ? L("On: CLI, AI tools, or any app under this account can schedule wake or power-on events without a password (2m–30d, up to 8).", "开启后：命令行、AI 助手或当前账户下的任何程序都能免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                                 : L("Off: asks for your admin password each time a wake is scheduled.", "关闭时：每次预约定时唤醒都会请你输入密码确认。"))
                                 .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 4)
                         Button(action: { passwordlessOverride = !passwordlessWake }) {
                             SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: store.privilegedOpInProgress)
                         }.buttonStyle(PlainButtonStyle()).disabled(store.privilegedOpInProgress)
-                            .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "允许 CLI 与 AI 免密预约唤醒")))
+                            .accessibility(label: Text(L("Skip password when scheduling wakes", "预约唤醒时不再反复输密码")))
                             .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
                     }.padding(.horizontal, 12).padding(.vertical, 9)
 
                     HStack(spacing: 8) {
-                        Text(L("One administrator authorization", "一次管理员授权"))
+                        Text(L("One admin password prompt", "只需输入一次管理员密码"))
                             .font(.system(size: 10.5)).foregroundColor(Pal.tertiary)
                         Spacer(minLength: 4)
                         Button(action: {
@@ -8353,7 +8353,7 @@ struct HelperUpgradeCard: View {
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: "lock.shield").font(.system(size: 10.5, weight: .medium))
-                                Text(L("Authorize Install", "授权安装")).font(.system(size: 11.5, weight: .semibold))
+                                Text(L("Authorize & Enable", "授权并启用")).font(.system(size: 11.5, weight: .semibold))
                             }.padding(.horizontal, 11).frame(height: 25)
                         }.buttonStyle(Press(kind: .primary, radius: 7)).disabled(!store.canRunPrivilegedOp)
                     }.padding(.horizontal, 12).padding(.bottom, 11)
@@ -8673,18 +8673,18 @@ struct OnboardingView: View {
                     checked: true,
                     done: ruleReady,
                     locked: true,
-                    title: L("Sleep-toggle rule", "防休眠开关规则"),
-                    subtitle: L("Allows only your account to run pmset disablesleep 0/1", "只允许你的账户执行 pmset disablesleep 0/1")
+                    title: L("Allow stay-awake while closed", "允许合盖不休眠"),
+                    subtitle: L("Authorize once so toggling StayLid won't keep asking for your password", "授权一次后，平时开关 StayLid 都不再反复输密码")
                 ) { EmptyView() }
 
                 checklistRow(
                     checked: helperAvailableInBuild && pickHelper,
                     done: helperReady,
                     locked: !helperAvailableInBuild,
-                    title: L("Wake Helper [Experimental]", "唤醒 Helper [实验性]"),
+                    title: L("Scheduled wake component [Experimental]", "定时唤醒组件 [实验性]"),
                     subtitle: helperAvailableInBuild
-                        ? L("Root-owned helper for wake-or-power-on events (+2m–30d, max 8)", "归 root 所有的组件，用于定时唤醒或开机事件（+2 分钟至 30 天，最多 8 条）")
-                        : L("Not bundled in development build", "开发构建未内置此组件"),
+                        ? L("Lets a plugged-in Mac wake or power on at a set time (2m–30d, up to 8)", "插电时可预约到点自动唤醒或开机（2 分钟至 30 天，最多 8 条）")
+                        : L("Not included in this dev build", "开发构建未内置此组件"),
                     onToggle: {
                         pickHelper.toggle()
                         if !pickHelper { passwordlessWakeChoice = nil }
@@ -8694,10 +8694,10 @@ struct OnboardingView: View {
                 checklistRow(
                     checked: pickNotif,
                     done: store.notificationAuthState == .authorized,
-                    title: L("Notifications", "通知"),
+                    title: L("Notifications", "系统通知"),
                     subtitle: notifDenied
                         ? L("Notifications are off in System Settings", "系统设置中已关闭通知")
-                        : L("Unplug, low-battery, overheat & timer alerts", "拔电、低电量、过热与定时结束提醒"),
+                        : L("Alerts you on unplug, low battery, overheating & timer end", "拔掉电源、电量低、过热或定时结束时及时提醒"),
                     subtitleColor: notifDenied ? Pal.battery.ink : Pal.secondary,
                     onToggle: { pickNotif.toggle() }
                 ) {
@@ -8715,7 +8715,7 @@ struct OnboardingView: View {
                     title: L("Launch at Login", "开机自动启动"),
                     subtitle: loginNeedsApproval
                         ? L("Approve once in System Settings → Login Items", "需要在「系统设置 → 登录项」中批准一次")
-                        : L("Resumes your session after a restart or update", "重启或升级后自动接上之前的会话"),
+                        : L("Starts quietly in your menu bar after restarting your Mac", "重启 Mac 后自动在菜单栏待命，无需手动打开"),
                     subtitleColor: loginNeedsApproval ? Pal.battery.ink : Pal.secondary,
                     onToggle: { pickLogin.toggle() }
                 ) {
@@ -8735,7 +8735,7 @@ struct OnboardingView: View {
                         ? (store.cliInstallState.isExternal
                             ? L("Detected at \(cliDisplay ?? "/opt/homebrew/bin/staylid")", "已检测到安装：\(cliDisplay ?? "/opt/homebrew/bin/staylid")")
                             : L("Installed at \(cliDisplay ?? "/usr/local/bin/staylid")", "已安装到 \(cliDisplay ?? "/usr/local/bin/staylid")"))
-                        : L("Installs staylid for scripts & AI agents", "安装 staylid 命令行，供脚本与 AI Agent 使用"),
+                        : L("Lets scripts and AI coding assistants keep your Mac awake", "让终端脚本和 AI 编程助手跑长任务时自动防休眠"),
                     onToggle: { pickCLI.toggle() }
                 ) {
                     if cliAlreadyInstalled {
@@ -8757,11 +8757,11 @@ struct OnboardingView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "cpu").font(.system(size: 12, weight: .medium)).foregroundColor(Pal.tertiary).frame(width: 18, height: 18)
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text(L("Passwordless wakes for CLI & AI [Experimental]", "CLI 与 AI Agent 免密预约唤醒 [实验性]"))
+                        Text(L("Skip password for scheduled wakes [Experimental]", "预约定时唤醒时免输密码 [实验性]"))
                             .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
                         Text(passwordlessWake
-                             ? L("Any program under this account can schedule/cancel wake-or-power-on events (+2m–30d, max 8) without password.", "开启后，当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
-                             : L("Off: sudoers is limited to pmset 0/1; each wake asks admin confirmation.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
+                             ? L("On: any app under this account (including CLI & AI) can schedule wake or power-on without a password (2m–30d, up to 8).", "开启后：当前账户下任何程序（含命令行与 AI）均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                             : L("Off: asks for your admin password each time a wake is scheduled.", "关闭时：每次预约定时唤醒都会请你输入密码确认。"))
                             .font(.system(size: 10.5)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     Button(action: { passwordlessWakeChoice = !passwordlessWake }) {
@@ -8769,7 +8769,7 @@ struct OnboardingView: View {
                     }
                     .buttonStyle(PlainButtonStyle())
                     .disabled(mode2Disabled)
-                    .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "CLI 与 AI Agent 免密预约唤醒")))
+                    .accessibility(label: Text(L("Skip password for scheduled wakes", "预约定时唤醒时免输密码")))
                     .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
                 }
                 .padding(.horizontal, 12)
@@ -8858,7 +8858,7 @@ struct OnboardingView: View {
 
     private var step2Modes: some View {
         let items: [(symbol: String, key: String, title: String, sub: String, cap: String)] = [
-            ("infinity", "1–5", L("Keep Awake & Timers", "一直运行或定时"), L("30m to 8h, or custom (T)", "30m 到 8h，或自定义（T）"), L("One click to start; the countdown ring shows time left, +15m in one click.", "点一下开始；倒计时环显示剩余时间，可一键 +15m。")),
+            ("infinity", "1–5", L("Keep Awake & Timers", "一直运行或定时"), L("30m–8h or custom (T)", "30m–8h 或自定义"), L("One click to start; the countdown ring shows time left, +15m in one click.", "点一下开始；倒计时环显示剩余时间，可一键 +15m。")),
             ("laptopcomputer", "O", L("Until Lid Reopens", "单次合盖"), L("Stays on while closed, ends on open", "这次合盖保持，再开盖就关"), L("Ideal for one closed-lid run; never revives after a restart.", "适合单次合盖跑完任务；重启后不会自己复活。")),
             ("calendar", "", L("Daily Schedule", "每日日程"), L("Auto on/off by weekday, AC-only", "按星期自动开关，默认仅插电"), L("Turns on and off automatically on your weekday window; AC-only by default.", "按设定工作日时间段自动开关，默认仅插电生效。")),
             ("terminal", "", L("CLI, AI & Wake [Exp]", "CLI、AI 与定时唤醒 [实验性]"), L("run (60s linger), watch, lease, wake", "任务租约与插电定时唤醒"), L("Task leases auto-release on exit; plugged-in hardware wake stays [Experimental].", "任务结束自动释放（默认 60s 缓冲）；插电定时唤醒为 [实验性功能]。"))
@@ -9036,7 +9036,7 @@ struct OnboardingView: View {
                 }
             }
 
-            Text(L("Finer thresholds (5%–80%) live in Settings. Reopen this guide anytime in Settings → General; Uninstall removes your rule, and the helper once no other account uses it.", "5%–80% 细档可在设置中调整。随时可在 设置 → 通用 重看本向导；卸载会清除你的规则，并在没有其他账户使用时清除 Helper。"))
+            Text(L("Fine-tune 5%–80% anytime in Settings. Reopen this guide in Settings → General; uninstall removes your configuration, and the wake component once no other account uses it.", "5%–80% 细档可在设置中随时调。以后在「设置 → 通用」可重看本向导；卸载会清除你的配置，并在没有其他账户使用时一并移除唤醒组件。"))
                 .font(.system(size: 11.5))
                 .foregroundColor(Pal.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
