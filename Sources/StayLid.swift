@@ -239,19 +239,13 @@ enum Privileged {
         let middle = " \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) \(uid), sha256:"
         let suffix = " \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) \(uid)"
         guard line.hasPrefix(prefix), line.hasSuffix(suffix) else { return .unrecognized }
-        let innerStart = line.index(line.startIndex, offsetBy: prefix.count)
-        let innerEnd = line.index(line.endIndex, offsetBy: -suffix.count)
-        guard innerStart < innerEnd else { return .unrecognized }
-        let inner = line[innerStart..<innerEnd]
-        guard inner.utf8.count == 64 + middle.utf8.count + 64 else { return .unrecognized }
-        let d1End = inner.index(inner.startIndex, offsetBy: 64)
-        let d2Start = inner.index(inner.endIndex, offsetBy: -64)
-        guard d1End <= d2Start else { return .unrecognized }
-        let d1 = String(inner[inner.startIndex..<d1End])
-        let mid = inner[d1End..<d2Start]
-        let d2 = String(inner[d2Start..<inner.endIndex])
-        guard mid == middle, d1 == d2, isValidSHA256Hex(d1) else { return .unrecognized }
-        return .pmsetPlusWake(digest: d1)
+        let inner = line.utf8.dropFirst(prefix.utf8.count).dropLast(suffix.utf8.count)
+        guard inner.count == 64 + middle.utf8.count + 64 else { return .unrecognized }
+        let digest = String(decoding: inner.prefix(64), as: UTF8.self)
+        guard isValidSHA256Hex(digest),
+              inner.dropFirst(64).dropLast(64).elementsEqual(middle.utf8),
+              inner.suffix(64).elementsEqual(digest.utf8) else { return .unrecognized }
+        return .pmsetPlusWake(digest: digest)
     }
 
     static func shellSingleQuoteEscape(_ path: String) -> String? {
@@ -400,13 +394,13 @@ enum Privileged {
                 "/bin/chmod 0555 \"$HT\"",
                 "A=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$HT\") || exit 1",
                 "[ \"${A%% *}\" = \"$EXPECTED\" ] || exit 1",
-                "/bin/mv -f \"$HT\" \"$H\"",
                 "/bin/rm -f \"$T\"",
                 "/usr/bin/printf '%s\\n' '\(ruleLine)' > \"$T\"",
                 "/usr/sbin/chown root:wheel \"$T\"",
                 "/bin/chmod 0444 \"$T\"",
                 "/usr/sbin/visudo -cf \"$T\" >/dev/null 2>&1 || exit 1",
                 "if [ -e \"$R\" ] || [ -L \"$R\" ]; then [ ! -L \"$R\" ] || exit 1; [ -f \"$R\" ] || exit 1; fi",
+                "/bin/mv -f \"$HT\" \"$H\"",
                 "/bin/mv -f \"$T\" \"$R\"",
                 rmLegacy
             ]
@@ -3197,7 +3191,7 @@ enum CLIClient {
           staylid lease release --key|--id ID --incarnation|--token TOK [--linger DUR|0] [--quiet] [--json]
           staylid lease list    [--json]                           List active leases
           staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]
-                                                                   [Experimental] Schedule AC-scoped RTC wake (interactive admin auth;
+                                                                   [Experimental] Schedule AC-scoped RTC wake (admin prompt unless passwordless wake is on;
                                                                    explicit TZ required, horizon +2m..+30d, hold 1m..60m, max 8/UID)
           staylid wake --in <dur>     [--hold 5m] [--label NAME] [--json]
                                                                    [Experimental] Schedule AC-scoped RTC wake after <dur> (e.g. 4h30m, 2d)
@@ -3832,8 +3826,8 @@ enum WakeHelperVerifier {
                 return .unsafePermissions
             }
         }
-        // Open helper without following symlinks; fstat checks regular file, root:wheel, exact mode 0555.
-        let fd = Darwin.open(helperPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        // Open helper without following symlinks or blocking on a FIFO; fstat checks regular file, root:wheel, exact mode 0555.
+        let fd = Darwin.open(helperPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             return errno == ENOENT ? .missing : .unsafePermissions
         }
@@ -5185,9 +5179,13 @@ final class AppStore: NSObject, ObservableObject {
     @Published private(set) var cliBusy = false
     @Published private(set) var wakeHelperStatus: WakeHelperVerifyResult = .unavailableInBuild
     @Published private(set) var wakeHelperStatusChecked = false
+    @Published private var wakeUIHasRule = false
+    @Published private var wakeUIHasBundledHelper = false
     @Published private(set) var ruleState: Privileged.RuleState = .absent
     @Published private(set) var privilegedOpInProgress = false
+    @Published private(set) var onboardingChecklistInProgress = false
     @Published private(set) var dismissedUpgradeDigest: String? = UserDefaults.standard.string(forKey: "dismissedUpgradeDigest")
+    private var wakeUIRefreshGeneration: UInt64 = 0
     private var onboardingController: OnboardingWindowController?
     private let cliQueue = DispatchQueue(label: "staylid.cli.installer")
     @Published var showBadgeInMenuBar: Bool = UserDefaults.standard.object(forKey: "showMenuBarBadge") as? Bool ?? true { didSet { defaults.set(showBadgeInMenuBar, forKey: "showMenuBarBadge"); reconcileTimersAndWatchers(); refreshStatusBar() } }
@@ -5220,7 +5218,7 @@ final class AppStore: NSObject, ObservableObject {
     private var panelVisVer = 0, sleepSyncVer = 0, sleepSyncInFlight = false, observers: [NSObjectProtocol] = []
     private var appliedCliLeaseGeneration: UInt64 = 0
     private var canUpdateLoginItem: Bool { !uninstallInProgress && !privilegedOpInProgress && !state.terminating && !state.uninstalled }
-    var canRunPrivilegedOp: Bool { !privilegedOpInProgress && !uninstallInProgress && !manualEnable.isOpen && !state.terminating && !state.uninstalled }
+    var canRunPrivilegedOp: Bool { !privilegedOpInProgress && !onboardingChecklistInProgress && !uninstallInProgress && !manualEnable.isOpen && !state.terminating && !state.uninstalled }
     static let releasesURL = "https://github.com/H4Ha/StayLid/releases", verificationURL = "https://github.com/H4Ha/StayLid/blob/main/docs/VERIFICATION.md"
     private static let badgeAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)]
 
@@ -5459,6 +5457,12 @@ final class AppStore: NSObject, ObservableObject {
         if urlQueue.count >= 8 { urlQueue.removeFirst() }
         urlQueue.append((cmd, Date())); drainURLQueue()
     }
+    static func shouldIgnoreURLCommandWithoutRule(isOn: Bool, anyRuleAvailable: Bool, command: URLCommand) -> Bool {
+        guard !isOn, !anyRuleAvailable else { return false }
+        if case .off = command { return false }
+        return true
+    }
+
     private func drainURLQueue() {
         urlQueue.removeAll { Date().timeIntervalSince($0.at) > 10 }
         guard urlAutomationEnabled, canUpdateLoginItem else { urlQueue.removeAll(); return }
@@ -5469,6 +5473,12 @@ final class AppStore: NSObject, ObservableObject {
             return
         }
         urlQueue.removeFirst()
+        // Security spec B11.4: a staylid:// URL never opens an administrator prompt. With no usable rule, commands that would enable are dropped.
+        if Self.shouldIgnoreURLCommandWithoutRule(isOn: state.isOn, anyRuleAvailable: Privileged.anyRuleAvailable, command: next.cmd) {
+            Log.write("URL command ignored: StayLid is not authorized yet (open StayLid and authorize first)")
+            if !urlQueue.isEmpty { DispatchQueue.main.async { [weak self] in self?.drainURLQueue() } }
+            return
+        }
         switch next.cmd {
         case .on(let m): if let m = m { startTimer(duration: TimeInterval(m * 60)) } else if !state.isOn { enableWithChecks(timerDuration: nil) }
         case .off: if state.isOn { dispatch(.requestDisable) } else { dispatch(.cancelSafetyPause) }
@@ -6023,7 +6033,7 @@ final class AppStore: NSObject, ObservableObject {
             surface?.clearSuppressedToggle(); RunLoop.main.perform(inModes: [.default]) { [weak self] in if Alerts.modalDepth == 0 { self?.toggleFromUser() } }; return
         }; surface?.toggle()
     }
-    private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn && !privilegedOpInProgress && !uninstallInProgress }
+    private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn && !privilegedOpInProgress && !onboardingChecklistInProgress && !uninstallInProgress }
     private var notificationOffPending = false
     func toggleFromUser() { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil) } }
     func disableFromNotification() {
@@ -6444,9 +6454,9 @@ final class AppStore: NSObject, ObservableObject {
 
     var shouldShowHelperUpgradeCard: Bool {
         Self.shouldShowHelperUpgradeCard(
-            anyRuleAvailable: Privileged.anyRuleAvailable,
+            anyRuleAvailable: wakeUIHasRule,
             expectedDigest: WakeHelperBuild.expectedSHA256,
-            hasBundledHelper: Privileged.bundledHelperPath != nil,
+            hasBundledHelper: wakeUIHasBundledHelper,
             helperStatusChecked: wakeHelperStatusChecked,
             helperStatus: wakeHelperStatus,
             dismissedDigest: dismissedUpgradeDigest
@@ -6460,6 +6470,7 @@ final class AppStore: NSObject, ObservableObject {
     }
 
     func openOnboarding() {
+        guard !privilegedOpInProgress, !onboardingChecklistInProgress, !uninstallInProgress else { return }
         surface?.dismiss(animated: false)
         if let existing = onboardingController {
             existing.show()
@@ -6475,6 +6486,51 @@ final class AppStore: NSObject, ObservableObject {
         }
         onboardingController = ctrl
         ctrl.show()
+    }
+
+    func runOnboardingPreferences(
+        requestNotifications: Bool,
+        registerLogin: Bool,
+        installCLI: Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard let controller = onboardingController, canRunPrivilegedOp else {
+            completion(false)
+            return
+        }
+        onboardingChecklistInProgress = true
+        controller.checklistCompletion = completion
+
+        let finish: (Bool) -> Void = { [weak self, weak controller] succeeded in
+            self?.onboardingChecklistInProgress = false
+            controller?.finishChecklist(succeeded)
+        }
+        let runCLI: (Bool) -> Void = { [weak self, weak controller] loginOK in
+            guard let self = self, let controller = controller,
+                  self.onboardingController === controller else { finish(false); return }
+            if installCLI {
+                self.installCLIForOnboarding { finish(loginOK && $0.isInstalled) }
+            } else {
+                finish(loginOK)
+            }
+        }
+        let runLogin: () -> Void = { [weak self, weak controller] in
+            guard let self = self, let controller = controller,
+                  self.onboardingController === controller else { finish(false); return }
+            if registerLogin {
+                self.registerLoginItemForOnboarding { runCLI($0 == 1 || $0 == 2) }
+            } else {
+                runCLI(true)
+            }
+        }
+        if requestNotifications {
+            Notifications.requestIfNotDetermined { [weak self] _ in
+                self?.refreshNotificationAuthStatus()
+                runLogin()
+            }
+        } else {
+            runLogin()
+        }
     }
 
     func completeOnboarding(openPanel: Bool) {
@@ -6576,16 +6632,20 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
     func refreshWakeHelperAndRuleStatus() {
-        let latestRule = Privileged.ruleState
-        if ruleState != latestRule { ruleState = latestRule }
-        wakeAdminQueue.async { [weak self] in
+        wakeUIRefreshGeneration &+= 1
+        let generation = wakeUIRefreshGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let bundled = Privileged.bundledHelperPath != nil
             let helper = WakeHelperVerifier.verifyInstalled()
             let rule = Privileged.ruleState
+            let hasRule = Privileged.anyRuleAvailable
             DispatchQueue.main.async {
-                guard let s = self else { return }
-                if s.wakeHelperStatus != helper { s.wakeHelperStatus = helper }
-                if s.ruleState != rule { s.ruleState = rule }
-                if !s.wakeHelperStatusChecked { s.wakeHelperStatusChecked = true }
+                guard let self = self, self.wakeUIRefreshGeneration == generation else { return }
+                if self.ruleState != rule { self.ruleState = rule }
+                if self.wakeUIHasRule != hasRule { self.wakeUIHasRule = hasRule }
+                if self.wakeUIHasBundledHelper != bundled { self.wakeUIHasBundledHelper = bundled }
+                if self.wakeHelperStatus != helper { self.wakeHelperStatus = helper }
+                if !self.wakeHelperStatusChecked { self.wakeHelperStatusChecked = true }
             }
         }
     }
@@ -6593,8 +6653,8 @@ final class AppStore: NSObject, ObservableObject {
     static func firstEnableAdminPrompt(includesHelper: Bool) -> String {
         if includesHelper {
             return L(
-                "StayLid needs one-time administrator authorization to install your scoped sleep-toggle sudoers rule ('pmset -a disablesleep 0' and '1' only) and its read-only root Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Scheduled wakes still ask for administrator confirmation unless you turn on passwordless wake in Settings.",
-                "StayLid 需要一次管理员授权，以写入仅限你账户的防休眠规则（仅允许 'pmset -a disablesleep 0' 与 '1'）并安装位于 \(WakeHelperShared.helperInstallPath) 的只读 root 唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。除非你在设置中明确开启免密预约，否则每次预约唤醒仍会要求管理员确认。"
+                "StayLid needs one-time administrator authorization to install your scoped sleep-toggle sudoers rule ('pmset -a disablesleep 0' and '1' only) and its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Scheduled wakes still ask for administrator confirmation unless you turn on passwordless wake in Settings.",
+                "StayLid 需要一次管理员授权，以写入仅限你账户的防休眠规则（仅允许 'pmset -a disablesleep 0' 与 '1'）并安装位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。除非你在设置中明确开启免密预约，否则每次预约唤醒仍会要求管理员确认。"
             )
         }
         return L(
@@ -6606,13 +6666,13 @@ final class AppStore: NSObject, ObservableObject {
     static func helperInstallAdminPrompt(passwordlessWake: Bool) -> String {
         if passwordlessWake {
             return L(
-                "StayLid needs administrator authorization to install or update its root Wake Helper at \(WakeHelperShared.helperInstallPath) and enable passwordless scheduling for [Experimental] wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). With passwordless wake on, any program running under this account — not only StayLid — can schedule and cancel StayLid wakes without a password.",
-                "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的 root 唤醒 Helper，并开启 [实验性功能] 免密预约唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。开启后，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约和取消 StayLid 唤醒。"
+                "StayLid needs administrator authorization to write your scoped sudoers rule (passwordless 'pmset -a disablesleep 0' and '1'), install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath), and enable passwordless scheduling for [Experimental] wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). With passwordless wake on, any program running under this account — not only StayLid — can schedule and cancel StayLid wakes without a password.",
+                "StayLid 需要管理员授权，以写入仅限你账户的免密规则（免密执行 'pmset -a disablesleep 0' 与 '1'）、安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，并开启 [实验性功能] 免密预约唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。开启后，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约和取消 StayLid 唤醒。"
             )
         }
         return L(
-            "StayLid needs administrator authorization to install or update its read-only root Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). Your sudoers rule stays limited to 'pmset -a disablesleep 0' and '1', and each scheduled wake asks for administrator confirmation.",
-            "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的只读 root 唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。免密规则保持仅限 'pmset -a disablesleep 0' 与 '1'，每次预约唤醒都会请求管理员确认。"
+            "StayLid needs administrator authorization to install or update its root-owned Wake Helper at \(WakeHelperShared.helperInstallPath) for [Experimental] scheduled wake or power-on events (2 minutes to 30 days ahead, up to 8 active per account). After this, your sudoers rule allows only 'pmset -a disablesleep 0' and '1', and each scheduled wake asks for administrator confirmation.",
+            "StayLid 需要管理员授权，以安装或更新位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的唤醒 Helper，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。完成后，免密规则仅允许 'pmset -a disablesleep 0' 与 '1'，每次预约唤醒都会请求管理员确认。"
         )
     }
 
@@ -6624,12 +6684,14 @@ final class AppStore: NSObject, ObservableObject {
         prompt: String,
         allowInsideManualEnable: Bool = false
     ) -> String? {
-        guard !privilegedOpInProgress, !uninstallInProgress, !state.terminating, !state.uninstalled,
+        guard !privilegedOpInProgress, !onboardingChecklistInProgress, !uninstallInProgress, !state.terminating, !state.uninstalled,
               (allowInsideManualEnable || !manualEnable.isOpen) else {
             return L("Another authorization operation is already in progress.", "另一项授权操作正在进行中。")
         }
         privilegedOpInProgress = true
         defer {
+            let latestRule = Privileged.ruleState
+            if ruleState != latestRule { ruleState = latestRule }
             privilegedOpInProgress = false
             refreshWakeHelperAndRuleStatus()
         }
@@ -6665,10 +6727,19 @@ final class AppStore: NSObject, ObservableObject {
         }, submit: { self.dispatch(.requestEnable(safetyConsent: $0.battery, timerDuration: timerDuration, timerDeadline: timerDeadline, thermalConsent: $0.thermal, autoOffOnLidOpen: autoOffOnLidOpen, manualDim: manualDim)) })
     }
     private var allNeverNotice: String { L("\n\nYour display, system, and disk sleep timers are all set to 'Never', likely left over from a legacy tool (macOS defaults: 2 min on battery, 10 min on AC).", "\n\n检测到显示器、系统和硬盘睡眠时间都是「永不」，很可能是旧版留下的。（macOS 默认：用电池 2 分钟、接电源 10 分钟关显示器。）") }
+    static func needsUninstallHelperRecovery(verifyResult: WakeHelperVerifyResult, ruleState: Privileged.RuleState) -> Bool {
+        if case .verified(let installedDigest) = verifyResult {
+            // B10: a Mode 2 rule pinned to another digest fails closed (wake_rule_outdated); one reinstall re-pins it.
+            if case .pmsetPlusWake(let ruleDigest) = ruleState, ruleDigest != installedDigest { return true }
+            return false
+        }
+        return true
+    }
+
     func uninstallApp() {
-        guard canUpdateLoginItem, !loginItemBusy, !manualEnable.isOpen else { return }; uninstallInProgress = true
+        guard canUpdateLoginItem, !loginItemBusy, !manualEnable.isOpen, !onboardingChecklistInProgress else { return }; uninstallInProgress = true
         surface?.dismiss(animated: false); let allNever = Power.legacyTimers() == .allNever
-        var msg = L("This will:\n• Disable StayLid and restore normal sleep\n• Remove the sudoers rule and Wake Helper (requires admin password)\n• Delete StayLid logs and preferences\n• Move StayLid.app to Trash\n\nThis action cannot be undone.", "将执行以下操作：\n• 关闭 StayLid，恢复系统正常休眠\n• 删除免密配置与唤醒 Helper（需要输入一次管理员密码）\n• 删除本 App 的日志和偏好设置\n• 把 StayLid 移到废纸篓\n\n此操作不可撤销。")
+        var msg = L("This will:\n• Disable StayLid and restore normal sleep\n• Cancel your scheduled StayLid wakes (in the default mode, one administrator prompt per wake)\n• Remove your sudoers rule, and the Wake Helper if no other account on this Mac still uses it (requires admin password)\n• Delete StayLid logs and preferences\n• Move StayLid.app to Trash\n\nThis action cannot be undone.", "将执行以下操作：\n• 关闭 StayLid，恢复系统正常休眠\n• 取消你已预约的 StayLid 唤醒（默认模式下每条预约需要一次管理员确认）\n• 删除你的免密配置，并在本机没有其他账户使用时删除唤醒 Helper（需要管理员密码）\n• 删除本 App 的日志和偏好设置\n• 把 StayLid 移到废纸篓\n\n此操作不可撤销。")
         if allNever { msg += allNeverNotice }
         if Privileged.legacyRulePresent { msg += L("\n\nThe legacy nosleep-mac rule (/etc/sudoers.d/nosleep) will also be removed. If nosleep-mac v1.6 or older is still used on this Mac, it will need to be authorized again.", "\n\n同时会删除旧版 nosleep-mac 的免密配置（/etc/sudoers.d/nosleep）。如果这台 Mac 上还在使用 nosleep-mac v1.6 或更早版本，需要重新授权。") }
         let (resp, restoreTimers) = Alerts.ask(L("Uninstall StayLid?", "确认卸载 StayLid？"), msg, buttons: [L("Uninstall", "确认卸载"), L("Cancel", "取消")], style: .critical, checkbox: allNever ? (L("Also restore macOS default sleep timers", "同时恢复 macOS 默认睡眠时间"), Privileged.legacyRulePresent) : nil)
@@ -6684,9 +6755,7 @@ final class AppStore: NSObject, ObservableObject {
                self.wakeCoordinator.hasOwnedWakesToCancel(),
                WakeHelperBuild.expectedSHA256 != nil,
                Privileged.bundledHelperPath != nil {
-                if case .verified = WakeHelperVerifier.verifyInstalled() {
-                    // Verified helper present; proceed directly to cancelAllWakes.
-                } else {
+                if Self.needsUninstallHelperRecovery(verifyResult: WakeHelperVerifier.verifyInstalled(), ruleState: Privileged.ruleState) {
                     DispatchQueue.main.async {
                         self.offerUninstallHelperRecovery(restoreTimers: restoreTimers)
                     }
@@ -6706,7 +6775,7 @@ final class AppStore: NSObject, ObservableObject {
         guard !state.terminating, !state.uninstalled else { uninstallInProgress = false; return }
         let (resp, _) = Alerts.ask(
             L("Wake Helper Needed to Cancel Scheduled Wakes", "需要先恢复唤醒 Helper 以取消定时唤醒"),
-            L("StayLid found scheduled wake event(s) for your account, but the root Wake Helper at \(WakeHelperShared.helperInstallPath) is missing or outdated. Reinstall the helper once so StayLid can cancel those wakes before uninstalling.", "检测到当前账户仍有待触发的定时唤醒事件，但位于 \(WakeHelperShared.helperInstallPath) 的 root 唤醒 Helper 缺失或版本过旧。请先重新安装一次该 Helper，以便卸载前安全取消这些唤醒。"),
+            L("StayLid found scheduled wake event(s) for your account, but the root Wake Helper at \(WakeHelperShared.helperInstallPath) is missing, outdated, or no longer matches your passwordless rule. Reinstall the helper once so StayLid can cancel those wakes before uninstalling.", "检测到当前账户仍有待触发的定时唤醒事件，但位于 \(WakeHelperShared.helperInstallPath) 的 root 唤醒 Helper 缺失、版本过旧，或与你的免密规则不再匹配。请先重新安装一次该 Helper，以便卸载前安全取消这些唤醒。"),
             buttons: [L("Reinstall Helper & Continue", "重新安装并继续卸载"), L("Cancel", "取消")],
             style: .warning
         )
@@ -6759,7 +6828,7 @@ final class AppStore: NSObject, ObservableObject {
         if timers == .allNever { msg += allNeverNotice } else if timers == .v16Off { msg += L("\n\nYour battery display sleep timer is set to 10 minutes, possibly overridden by a legacy tool (macOS default: 2 min).", "\n\n检测到用电池时关显示器的时间是 10 分钟，可能是旧版关闭时统一设置的（macOS 默认 2 分钟）。") }
         let (resp, restore) = Alerts.ask(L("Tighten Legacy Sudoers Rule (Recommended)", "收紧旧版免密配置（建议）"), msg, buttons: [L("Upgrade", "升级"), L("Later", "以后再说")], checkbox: timers != .none ? (L("Also restore macOS default sleep timers", "同时恢复 macOS 默认睡眠时间"), timers == .allNever) : nil)
         guard resp == .alertFirstButtonReturn else { defaults.set(Date().timeIntervalSince1970, forKey: "upgradeDeclinedAt"); return }
-        if let err = runPrivilegedInstall(restoreTimers: timers != .none && restore, passwordlessWake: nil, installHelper: true, prompt: Self.firstEnableAdminPrompt(includesHelper: includesHelper)) { if err != "cancel" { Alerts.ask(L("Upgrade Failed", "升级失败"), err) } }
+        if let err = runPrivilegedInstall(restoreTimers: timers != .none && restore, passwordlessWake: nil, installHelper: true, prompt: (includesHelper && Privileged.passwordlessWakeDigest != nil) ? Self.helperInstallAdminPrompt(passwordlessWake: true) : Self.firstEnableAdminPrompt(includesHelper: includesHelper)) { if err != "cancel" { Alerts.ask(L("Upgrade Failed", "升级失败"), err) } }
         else { defaults.removeObject(forKey: "upgradeDeclinedAt") }
     }
     func refreshStatusBar() {
@@ -8087,7 +8156,7 @@ struct SettingsPage: View {
                                     Text(btnLabel).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
                                 }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.canRunPrivilegedOp)
                             }
-                        }.zIndex(1).help(L("Read-only root helper at \(WakeHelperShared.helperInstallPath) for [Experimental] hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的只读 root 助手，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
+                        }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for [Experimental] hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于 [实验性功能] 定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
                         if showMode2Row {
                             Toggle(L("Passwordless CLI / AI Wake", "允许 CLI 与 AI 免密预约唤醒"), isOn: Binding(
                                 get: { ruleMode2On },
@@ -8099,12 +8168,12 @@ struct SettingsPage: View {
                                     tone: Pal.awake,
                                     subtitle: ruleMode2On
                                         ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8)", "当前账户下任何程序均可免密预约或取消唤醒（+2m 至 30d，最多 8 条）")
-                                        : L("Off: sudoers stays pmset 0/1 only; each wake asks admin", "关：规则仅限 pmset 0/1，每次预约均需管理员确认"),
+                                        : L("Off: sudoers is limited to pmset 0/1; each wake asks admin", "关：规则仅限 pmset 0/1，每次预约均需管理员确认"),
                                     busy: store.privilegedOpInProgress,
                                     divider: true
                                 ))
                                 .disabled(!store.canRunPrivilegedOp || helperStatus == .unavailableInBuild)
-                                .help(L("When enabled, your sudoers file pins the Wake Helper by SHA-256 so any program running under this account can schedule and cancel StayLid wake-or-power-on events (+2m to +30d, max 8 active) without a password prompt. Off leaves sudoers unchanged.", "开启后，免密规则按 SHA-256 绑定唤醒 Helper，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约或取消 StayLid 唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。关闭则保持免密规则仅限 pmset disablesleep 0/1。"))
+                                .help(L("When enabled, your sudoers file pins the Wake Helper by SHA-256 so any program running under this account can schedule and cancel StayLid wake-or-power-on events (+2m to +30d, max 8 active) without a password prompt. Off keeps your sudoers rule limited to pmset disablesleep 0/1.", "开启后，免密规则按 SHA-256 绑定唤醒 Helper，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约或取消 StayLid 唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。关闭则保持免密规则仅限 pmset disablesleep 0/1。"))
                         }
                     }
                     VStack(spacing: 0) {
@@ -8197,17 +8266,17 @@ struct AboutPage: View {
 /// whose sleep rule is already installed but whose Wake Helper is missing or outdated. Never auto-prompts.
 struct HelperUpgradeCard: View {
     @ObservedObject var store: AppStore
-    @State private var passwordlessWake: Bool
+    @State private var passwordlessOverride: Bool?
     @State private var installedNow = false
 
     init(store: AppStore) {
         self.store = store
-        // Security spec B11.1/B11.2: initialize strictly from root-owned RuleState, never UserDefaults.
-        let initialMode2: Bool = {
-            if case .pmsetPlusWake = store.ruleState { return true }
-            return false
-        }()
-        _passwordlessWake = State(initialValue: initialMode2)
+    }
+
+    private var passwordlessWake: Bool {
+        if let override = passwordlessOverride { return override }
+        if case .pmsetPlusWake = store.ruleState { return true }
+        return false
     }
 
     var body: some View {
@@ -8254,11 +8323,11 @@ struct HelperUpgradeCard: View {
                             .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
                         Text(passwordlessWake
                              ? L("Any program under this account may schedule/cancel wake or power-on events (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
-                             : L("Off: sudoers stays pmset 0/1 only; each wake asks admin.", "关闭时：免密规则不变，每次预约唤醒均需管理员确认。"))
+                             : L("Off: sudoers is limited to pmset 0/1; each wake asks admin.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
                             .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
-                    Button(action: { passwordlessWake.toggle() }) {
+                    Button(action: { passwordlessOverride = !passwordlessWake }) {
                         SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: store.privilegedOpInProgress)
                     }.buttonStyle(PlainButtonStyle()).disabled(store.privilegedOpInProgress)
                         .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "允许 CLI 与 AI 免密预约唤醒")))
@@ -8270,12 +8339,12 @@ struct HelperUpgradeCard: View {
                         Text(L("Later", "稍后")).font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 10).frame(height: 24)
                     }.buttonStyle(Press(kind: .plain, radius: 7)).disabled(store.privilegedOpInProgress)
                     Button(action: {
-                        if store.installOrUpdateWakeHelper(passwordlessWake: passwordlessWake) {
+                        if store.installOrUpdateWakeHelper(passwordlessWake: passwordlessOverride) {
                             withAnimation(Motion.layoutAnim) { installedNow = true }
                         }
                     }) {
                         HStack(spacing: 4) {
-                            Image(systemName: "touchid").font(.system(size: 11, weight: .medium))
+                            Image(systemName: "lock.shield").font(.system(size: 11, weight: .medium))
                             Text(L("Authorize Install", "授权安装")).font(.system(size: 11.5, weight: .semibold))
                         }.padding(.horizontal, 10).frame(height: 24)
                     }.buttonStyle(Press(kind: .primary, radius: 7)).disabled(!store.canRunPrivilegedOp)
@@ -8292,11 +8361,14 @@ struct HelperUpgradeCard: View {
 /// 100% lazy native macOS 11+ window controller for the Plan B 3-step onboarding wizard (480x480pt).
 /// Never allocated unless explicitly opened; deallocated immediately on close (zero idle RAM/timers).
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
+    private weak var store: AppStore?
     private let window: NSWindow
     private let onClose: () -> Void
     private var didNotifyClose = false
+    var checklistCompletion: ((Bool) -> Void)?
 
     init(store: AppStore, onClose: @escaping () -> Void) {
+        self.store = store
         self.onClose = onClose
         let rect = NSRect(x: 0, y: 0, width: 480, height: 480)
         window = NSWindow(
@@ -8358,6 +8430,16 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         finishClose()
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        store?.privilegedOpInProgress != true
+    }
+
+    func finishChecklist(_ succeeded: Bool) {
+        let completion = checklistCompletion
+        checklistCompletion = nil
+        completion?(succeeded)
+    }
+
     func windowWillClose(_ notification: Notification) {
         finishClose()
     }
@@ -8365,6 +8447,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private func finishClose() {
         guard !didNotifyClose else { return }
         didNotifyClose = true
+        checklistCompletion = nil
+        window.contentView = nil
         onClose()
     }
 }
@@ -8380,8 +8464,9 @@ struct OnboardingView: View {
     @State private var pickNotif = true
     @State private var pickLogin = true
     @State private var pickCLI = true
-    // Security spec B11.3: MUST default OFF on every presentation and NEVER be persisted to UserDefaults.
-    @State private var passwordlessWake = false
+    // Security spec B11.1–B11.3: a NEW passwordless grant is never pre-selected and never persisted to UserDefaults.
+    // nil = the switch has not been operated in this presentation; the display and the install then follow the root-owned RuleState.
+    @State private var passwordlessWakeChoice: Bool? = nil
     @State private var authWorking = false
     @State private var authDone = false
     @State private var progressFraction: Double = 0
@@ -8408,13 +8493,51 @@ struct OnboardingView: View {
         store.cliInstallState.isInstalled
     }
 
+    private var ruleMode2On: Bool {
+        if case .pmsetPlusWake = store.ruleState { return true }
+        return false
+    }
+
+    private var supportsLoginRegistration: Bool {
+        if #available(macOS 13.0, *) { return true }
+        return false
+    }
+
+    private var shouldRegisterLogin: Bool {
+        supportsLoginRegistration && pickLogin && store.loginItemStatus == 0
+    }
+
+    private var shouldRequestNotifications: Bool {
+        Notifications.available && pickNotif
+            && (store.notificationAuthState == .unknown || store.notificationAuthState == .notDetermined)
+    }
+
+    private var pendingPasswordlessWake: Bool {
+        passwordlessWakeChoice ?? ruleMode2On
+    }
+
+    private var needsAdmin: Bool {
+        !ruleReady
+            || (helperAvailableInBuild && pickHelper && !helperReady)
+            || (helperAvailableInBuild && pickHelper && pendingPasswordlessWake != ruleMode2On)
+    }
+
     private var selectedActionCount: Int {
-        var n = ruleReady ? 0 : 1
-        if helperAvailableInBuild && pickHelper && !helperReady { n += 1 }
-        if pickNotif && store.notificationAuthState != .authorized { n += 1 }
-        if pickLogin && store.loginItemStatus != 1 { n += 1 }
-        if pickCLI && !cliAlreadyInstalled { n += 1 }
-        return max(1, n)
+        var count = ruleReady ? 0 : 1
+        if helperAvailableInBuild && pickHelper && !helperReady { count += 1 }
+        else if helperAvailableInBuild && pickHelper && ruleReady && helperReady && pendingPasswordlessWake != ruleMode2On { count += 1 }
+        if shouldRequestNotifications { count += 1 }
+        if shouldRegisterLogin { count += 1 }
+        if pickCLI && !cliAlreadyInstalled { count += 1 }
+        return count
+    }
+
+    private var step1Settled: Bool {
+        authDone || selectedActionCount == 0
+    }
+
+    private var passwordlessWake: Bool {
+        step1Settled ? ruleMode2On : pendingPasswordlessWake
     }
 
     var body: some View {
@@ -8439,9 +8562,10 @@ struct OnboardingView: View {
                 .padding(.horizontal, 20)
         }
         .frame(width: 480, height: 480)
+        .disabled(authWorking)
         .onAppear {
-            passwordlessWake = false // B11.3: always OFF on presentation
-            if ruleReady && (!helperAvailableInBuild || helperReady) {
+            passwordlessWakeChoice = nil // B11.3: no carried-over choice; the display follows RuleState
+            if step1Settled {
                 maxStep = max(maxStep, 1)
             }
         }
@@ -8534,7 +8658,7 @@ struct OnboardingView: View {
         let cliDisplay = store.cliInstallState.path.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
         let loginNeedsApproval = store.loginItemStatus == 2
         let notifDenied = store.notificationAuthState == .denied
-        let step1Ready = authDone || (ruleReady && (!helperAvailableInBuild || helperReady))
+        let step1Ready = step1Settled
 
         return VStack(alignment: .leading, spacing: 8) {
             Card(pad: 0) {
@@ -8552,11 +8676,11 @@ struct OnboardingView: View {
                     locked: !helperAvailableInBuild,
                     title: L("Wake Helper [Experimental]", "唤醒 Helper [实验性]"),
                     subtitle: helperAvailableInBuild
-                        ? L("Read-only root helper for wake-or-power-on events (+2m–30d, max 8)", "只读 root 组件，用于定时唤醒或开机事件（+2 分钟至 30 天，最多 8 条）")
+                        ? L("Root-owned helper for wake-or-power-on events (+2m–30d, max 8)", "归 root 所有的组件，用于定时唤醒或开机事件（+2 分钟至 30 天，最多 8 条）")
                         : L("Not bundled in development build", "开发构建未内置此组件"),
                     onToggle: {
                         pickHelper.toggle()
-                        if !pickHelper { passwordlessWake = false }
+                        if !pickHelper { passwordlessWakeChoice = false }
                     }
                 ) { EmptyView() }
 
@@ -8578,8 +8702,9 @@ struct OnboardingView: View {
                 }
 
                 checklistRow(
-                    checked: pickLogin,
+                    checked: supportsLoginRegistration && pickLogin,
                     done: store.loginItemStatus == 1,
+                    locked: !supportsLoginRegistration || loginNeedsApproval,
                     title: L("Launch at Login", "开机自动启动"),
                     subtitle: loginNeedsApproval
                         ? L("Approve once in System Settings → Login Items", "需要在「系统设置 → 登录项」中批准一次")
@@ -8587,7 +8712,7 @@ struct OnboardingView: View {
                     subtitleColor: loginNeedsApproval ? Pal.battery.ink : Pal.secondary,
                     onToggle: { pickLogin.toggle() }
                 ) {
-                    if loginNeedsApproval || ({ if #available(macOS 13.0, *) { return false }; return true }()) {
+                    if loginNeedsApproval || !supportsLoginRegistration {
                         Button(action: { store.openLoginItemsSettings() }) {
                             Text(L("Open Login Items", "打开登录项")).font(.system(size: 11, weight: .medium)).padding(.horizontal, 8).frame(height: 22)
                         }.buttonStyle(Press(kind: .control, radius: 6))
@@ -8603,7 +8728,7 @@ struct OnboardingView: View {
                         ? (store.cliInstallState.isExternal
                             ? L("Detected at \(cliDisplay ?? "/opt/homebrew/bin/staylid")", "已检测到安装：\(cliDisplay ?? "/opt/homebrew/bin/staylid")")
                             : L("Installed at \(cliDisplay ?? "/usr/local/bin/staylid")", "已安装到 \(cliDisplay ?? "/usr/local/bin/staylid")"))
-                        : L("Installs staylid for scripts & AI agents", "安装到 /usr/local/bin，供脚本与 AI Agent 使用"),
+                        : L("Installs staylid for scripts & AI agents", "安装 staylid 命令行，供脚本与 AI Agent 使用"),
                     onToggle: { pickCLI.toggle() }
                 ) {
                     if cliAlreadyInstalled {
@@ -8611,9 +8736,6 @@ struct OnboardingView: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(CLIInstaller.agentPrompt, forType: .string)
                             withAnimation(Motion.hintFade) { copiedPrompt = true }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                withAnimation(Motion.hintFade) { copiedPrompt = false }
-                            }
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: copiedPrompt ? "checkmark" : "doc.on.doc").font(.system(size: 10.5, weight: .medium))
@@ -8623,7 +8745,7 @@ struct OnboardingView: View {
                     }
                 }
 
-                // Row 6: Mode 2 opt-in switch (defaults OFF on every presentation per B11.3)
+                // Row 6: Mode 2 opt-in switch (shows the root-owned RuleState until operated; a new grant is never pre-selected, B11.1–B11.3)
                 let mode2Disabled = !helperAvailableInBuild || !pickHelper || authWorking || step1Ready
                 HStack(spacing: 10) {
                     Image(systemName: "cpu").font(.system(size: 12, weight: .medium)).foregroundColor(Pal.tertiary).frame(width: 18, height: 18)
@@ -8632,10 +8754,10 @@ struct OnboardingView: View {
                             .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
                         Text(passwordlessWake
                              ? L("Any program under this account can schedule/cancel wake-or-power-on events (+2m–30d, max 8) without password.", "开启后，当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
-                             : L("Off: sudoers stays pmset 0/1 only; each wake asks admin confirmation.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
+                             : L("Off: sudoers is limited to pmset 0/1; each wake asks admin confirmation.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
                             .font(.system(size: 10.5)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                    Button(action: { passwordlessWake.toggle() }) {
+                    Button(action: { passwordlessWakeChoice = !passwordlessWake }) {
                         SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: mode2Disabled)
                     }
                     .buttonStyle(PlainButtonStyle())
@@ -8678,11 +8800,16 @@ struct OnboardingView: View {
 
         let includeHelper = helperAvailableInBuild && pickHelper
         let wantMode2 = includeHelper && passwordlessWake
-        let prompt = includeHelper
-            ? (wantMode2 ? AppStore.helperInstallAdminPrompt(passwordlessWake: true) : AppStore.firstEnableAdminPrompt(includesHelper: true))
-            : AppStore.firstEnableAdminPrompt(includesHelper: false)
+        let prompt: String = {
+            if includeHelper {
+                if wantMode2 { return AppStore.helperInstallAdminPrompt(passwordlessWake: true) }
+                if ruleReady { return AppStore.helperInstallAdminPrompt(passwordlessWake: false) }
+                return AppStore.firstEnableAdminPrompt(includesHelper: true)
+            }
+            return AppStore.firstEnableAdminPrompt(includesHelper: false)
+        }()
 
-        if !ruleReady || (includeHelper && !helperReady) || wantMode2 {
+        if needsAdmin {
             if let err = store.runPrivilegedInstall(
                 restoreTimers: false,
                 passwordlessWake: wantMode2 ? true : false,
@@ -8695,45 +8822,27 @@ struct OnboardingView: View {
                 return
             }
         }
+        passwordlessWakeChoice = nil
         progressFraction = 0.45
 
-        let finishCLIAndDone: () -> Void = {
-            let complete = {
-                withAnimation(Motion.layoutAnim) {
-                    self.progressFraction = 1.0
-                    self.authWorking = false
-                    self.authDone = true
-                    self.maxStep = max(self.maxStep, 1)
-                }
+        store.runOnboardingPreferences(
+            requestNotifications: shouldRequestNotifications,
+            registerLogin: shouldRegisterLogin,
+            installCLI: pickCLI && !cliAlreadyInstalled
+        ) { succeeded in
+            withAnimation(Motion.layoutAnim) {
+                self.progressFraction = succeeded ? 1 : 0
+                self.authWorking = false
+                self.authDone = succeeded
+                if succeeded { self.maxStep = max(self.maxStep, 1) }
             }
-            if self.pickCLI && !self.cliAlreadyInstalled {
-                self.store.installCLIForOnboarding { _ in complete() }
-            } else {
-                complete()
+            if !succeeded {
+                Alerts.ask(
+                    L("Setup Incomplete", "设置未完成"),
+                    L("Launch at Login or the CLI could not be set up. Retry the remaining selections or choose Later.",
+                      "开机自动启动或命令行工具未能完成设置。请重试剩余选项或选择稍后。")
+                )
             }
-        }
-
-        let runLoginStep: () -> Void = {
-            self.progressFraction = 0.72
-            if self.pickLogin && self.store.loginItemStatus != 1 {
-                if #available(macOS 13.0, *) {
-                    self.store.registerLoginItemForOnboarding { _ in finishCLIAndDone() }
-                    return
-                }
-            }
-            finishCLIAndDone()
-        }
-
-        if pickNotif && store.notificationAuthState != .authorized {
-            Notifications.requestIfNotDetermined { status in
-                DispatchQueue.main.async {
-                    self.store.refreshNotificationAuthStatus()
-                    _ = status
-                    runLoginStep()
-                }
-            }
-        } else {
-            runLoginStep()
         }
     }
 
@@ -8742,7 +8851,7 @@ struct OnboardingView: View {
             ("infinity", "1–5", L("Keep Awake & Timers", "一直运行或定时"), L("30m to 8h, or custom (T)", "30m 到 8h，或自定义（T）"), L("One click to start; the countdown ring shows time left, +15m in one click.", "点一下开始；倒计时环显示剩余时间，可一键 +15m。")),
             ("laptopcomputer", "O", L("Until Lid Reopens", "单次合盖"), L("Stays on while closed, ends on open", "这次合盖保持，再开盖就关"), L("Ideal for one closed-lid run; never revives after a restart.", "适合单次合盖跑完任务；重启后不会自己复活。")),
             ("calendar", "", L("Daily Schedule", "每日日程"), L("Auto on/off by weekday, AC-only", "按星期自动开关，默认仅插电"), L("Turns on and off automatically on your weekday window; AC-only by default.", "按设定工作日时间段自动开关，默认仅插电生效。")),
-            ("terminal", "", L("CLI, AI & Wake [Exp]", "CLI、AI 与定时唤醒"), L("run (60s linger), watch, lease, wake", "任务租约与插电定时唤醒"), L("Task leases auto-release on exit; plugged-in hardware wake stays [Experimental].", "任务结束自动释放（默认 60s 缓冲）；插电定时唤醒为 [实验性功能]。"))
+            ("terminal", "", L("CLI, AI & Wake [Exp]", "CLI、AI 与定时唤醒 [实验性]"), L("run (60s linger), watch, lease, wake", "任务租约与插电定时唤醒"), L("Task leases auto-release on exit; plugged-in hardware wake stays [Experimental].", "任务结束自动释放（默认 60s 缓冲）；插电定时唤醒为 [实验性功能]。"))
         ]
         let cur = items[max(0, min(items.count - 1, selectedMode))]
         return VStack(alignment: .leading, spacing: 10) {
@@ -8917,7 +9026,7 @@ struct OnboardingView: View {
                 }
             }
 
-            Text(L("Finer thresholds (5%–80%) live in Settings. Reopen this guide anytime in Settings → General; Uninstall removes rules & helper cleanly.", "5%–80% 细档可在设置中调整。随时可在 设置 → 通用 重看本向导；卸载会一并清除规则与 Helper。"))
+            Text(L("Finer thresholds (5%–80%) live in Settings. Reopen this guide anytime in Settings → General; Uninstall removes your rule, and the helper once no other account uses it.", "5%–80% 细档可在设置中调整。随时可在 设置 → 通用 重看本向导；卸载会清除你的规则，并在没有其他账户使用时清除 Helper。"))
                 .font(.system(size: 11.5))
                 .foregroundColor(Pal.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -8926,12 +9035,12 @@ struct OnboardingView: View {
     }
 
     private var footerBar: some View {
-        let step1Ready = authDone || (ruleReady && (!helperAvailableInBuild || helperReady))
+        let step1Ready = step1Settled
         return HStack(spacing: 8) {
             if step == 0 {
                 Text(step1Ready
                      ? (store.loginItemStatus == 2 ? L("One Login Items approval left", "还差登录项批准一步") : L("All set", "全部就绪"))
-                     : L("One password or Touch ID", "一次密码或触控 ID"))
+                     : (needsAdmin ? L("One administrator authorization", "一次管理员授权") : L("Actions remaining", "还有待完成项目")))
                     .font(.system(size: 11.5)).foregroundColor(Pal.tertiary)
                 Spacer()
                 if !step1Ready {
@@ -8942,8 +9051,12 @@ struct OnboardingView: View {
                     }.buttonStyle(Press(kind: .plain)).disabled(authWorking)
                     Button(action: { runChecklistAuthorize() }) {
                         HStack(spacing: 5) {
-                            Image(systemName: "touchid").font(.system(size: 12, weight: .medium))
-                            Text(L("Authorize & Finish \(selectedActionCount) Items", "授权并完成 \(selectedActionCount) 项")).font(.system(size: 12.5, weight: .semibold))
+                            if needsAdmin {
+                                Image(systemName: "lock.shield").font(.system(size: 12, weight: .medium))
+                            }
+                            Text(needsAdmin
+                                 ? L("Authorize & Finish \(selectedActionCount) Items", "授权并完成 \(selectedActionCount) 项")
+                                 : L("Finish \(selectedActionCount) Items", "完成 \(selectedActionCount) 项")).font(.system(size: 12.5, weight: .semibold))
                         }.padding(.horizontal, 14).frame(height: 28)
                     }.buttonStyle(Press(kind: .primary)).disabled(authWorking || !store.canRunPrivilegedOp)
                 } else {

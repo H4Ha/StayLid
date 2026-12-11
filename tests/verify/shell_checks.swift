@@ -5852,8 +5852,13 @@ enum ShellChecks {
                 && Set(rawValues).count == allCodes.count
                 && Set(tokens).count == allCodes.count
                 && rawValues.allSatisfy { !reserved.contains($0) && $0 > 0 && $0 <= 127 }
-            sCheck("Check 55: Pure CFArray snapshot decoder fixtures (B2), cancel postcondition table (B8.8) & exit-code bijection (B8)",
-                   nilOK && emptyOK && nonArrOK && mixedOK && cancelPostOK && tableOK)
+            // 4. Length-based UTF-16 CFString conversion preserves embedded U+0000 without truncation
+            let nulChars: [UniChar] = [0x61, 0x62, 0x00, 0x63, 0x64]
+            let nulCFStr = CFStringCreateWithCharacters(kCFAllocatorDefault, nulChars, nulChars.count)!
+            let nulDecoded = WakeHelperShared.cfStringToSwiftString(nulCFStr)
+            let nulPreservedOK = nulDecoded == "ab\0cd" && nulDecoded?.utf16.count == 5
+            sCheck("Check 55: Pure CFArray snapshot decoder fixtures (B2), embedded-NUL CFString fidelity, cancel postcondition table (B8.8) & exit-code bijection (B8)",
+                   nilOK && emptyOK && nonArrOK && mixedOK && cancelPostOK && tableOK && nulPreservedOK)
         }
 
         // Check 56: Privileged.RuleState parser (B4, B7) — Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex
@@ -5881,8 +5886,15 @@ enum ShellChecks {
                 && Privileged.mode2Rule(uid: 0, digest: dA) == nil
                 && Privileged.mode2Rule(uid: 501, digest: dUpper) == nil
                 && Privileged.mode2Rule(uid: 501, digest: "short") == nil
-            sCheck("Check 56: Privileged.RuleState parser (Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex)",
-                   ruleParseOK)
+            // Malformed combining-Unicode inner payload (exact UTF-8 byte count, <64 Characters) returns .unrecognized without trapping
+            let combiningPrefix = "#501 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:"
+            let combiningMid = " \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) 501, sha256:"
+            let combiningSuffix = " \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) 501"
+            let combiningPayload = "a" + String(repeating: "\u{0301}", count: 31) + "x" // 64 UTF-8 bytes, 2 Characters
+            let malformedCombining = combiningPrefix + combiningPayload + combiningMid + combiningPayload + combiningSuffix
+            let combiningSafeOK = Privileged.parseRuleState(malformedCombining, uid: 501) == .unrecognized
+            sCheck("Check 56: Privileged.RuleState parser (Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex, malformed combining Unicode)",
+                   ruleParseOK && combiningSafeOK)
         }
 
         // Check 57: DualModeWakeSchedulerBackend routing (B4) & mapWakeHelperOutcome fixtures (B9)
@@ -6030,13 +6042,13 @@ enum ShellChecks {
             /bin/chmod 0555 "$HT"
             A=$(/usr/bin/env -i /usr/bin/shasum -a 256 "$HT") || exit 1
             [ "${A%% *}" = "$EXPECTED" ] || exit 1
-            /bin/mv -f "$HT" "$H"
             /bin/rm -f "$T"
             /usr/bin/printf '%s\\n' '\(m2Rule)' > "$T"
             /usr/sbin/chown root:wheel "$T"
             /bin/chmod 0444 "$T"
             /usr/sbin/visudo -cf "$T" >/dev/null 2>&1 || exit 1
             if [ -e "$R" ] || [ -L "$R" ]; then [ ! -L "$R" ] || exit 1; [ -f "$R" ] || exit 1; fi
+            /bin/mv -f "$HT" "$H"
             /bin/mv -f "$T" "$R"
             if [ "$(/bin/cat /etc/sudoers.d/nosleep 2>/dev/null)" = 'ALL ALL=NOPASSWD: /usr/bin/pmset' ]; then /bin/rm -f /etc/sudoers.d/nosleep; fi
             """
@@ -6160,8 +6172,24 @@ enum ShellChecks {
                 && pMode2.contains("any program running under this account")
                 && pMode2.contains("wake or power-on")
                 && pMode1.contains("'pmset -a disablesleep 0' and '1'")
-            sCheck("Check 60: Onboarding auto-show gate, existing-user upgrade card eligibility & B11.6 admin prompt facts",
-                   onboardOK && upgradeOK && promptsOK)
+            // URL no-admin-prompt guard (B11.4): enabling URL commands dropped when off and no rule installed; off always allowed
+            let urlGuardOK = AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .on(minutes: nil))
+                && AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .toggle)
+                && AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .timer(minutes: 30))
+                && AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .dim)
+                && AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .untilOpen)
+                && !AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: false, command: .off)
+                && !AppStore.shouldIgnoreURLCommandWithoutRule(isOn: false, anyRuleAvailable: true, command: .on(minutes: nil))
+                && !AppStore.shouldIgnoreURLCommandWithoutRule(isOn: true, anyRuleAvailable: false, command: .toggle)
+            // Uninstall helper recovery (B10): triggers when helper not verified OR Mode 2 rule pins a different digest
+            let recoveryOK = AppStore.needsUninstallHelperRecovery(verifyResult: .verified(digest: d1), ruleState: .pmsetPlusWake(digest: d2))
+                && !AppStore.needsUninstallHelperRecovery(verifyResult: .verified(digest: d1), ruleState: .pmsetPlusWake(digest: d1))
+                && !AppStore.needsUninstallHelperRecovery(verifyResult: .verified(digest: d1), ruleState: .pmsetOnly)
+                && AppStore.needsUninstallHelperRecovery(verifyResult: .missing, ruleState: .pmsetOnly)
+                && AppStore.needsUninstallHelperRecovery(verifyResult: .outdated, ruleState: .pmsetPlusWake(digest: d1))
+                && AppStore.needsUninstallHelperRecovery(verifyResult: .unsafePermissions, ruleState: .pmsetOnly)
+            sCheck("Check 60: Onboarding auto-show, upgrade card eligibility, B11.6 prompts, URL B11.4 no-prompt guard & B10 uninstall digest-mismatch recovery",
+                   onboardOK && upgradeOK && promptsOK && urlGuardOK && recoveryOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

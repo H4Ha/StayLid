@@ -82,14 +82,15 @@ swiftc -O -swift-version 5 -warnings-as-errors -target "$(uname -m)-apple-macos1
     "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
     "$PROJECT_DIR/Sources/StayLidWakeHelper.swift" \
     -framework CoreFoundation -framework IOKit
-if otool -L "$WORK/staylid-wake-helper" | grep -Eq '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation'; then
-    echo "Wake helper links forbidden framework (Foundation/AppKit/Cocoa/SwiftUI)" >&2
-    otool -L "$WORK/staylid-wake-helper" >&2
+HELPER_LINKS="$(otool -L "$WORK/staylid-wake-helper")"
+if grep -E '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation' <<< "$HELPER_LINKS" >&2; then
+    echo "Wake helper links a forbidden framework" >&2
     exit 1
 fi
-if nm -u "$WORK/staylid-wake-helper" | grep -Eq '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)'; then
-    echo "Wake helper imports forbidden process-spawning/dlopen symbol" >&2
-    nm -u "$WORK/staylid-wake-helper" >&2
+
+HELPER_IMPORTS="$(nm -u "$WORK/staylid-wake-helper")"
+if grep -E '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)' <<< "$HELPER_IMPORTS" >&2; then
+    echo "Wake helper imports a forbidden process-spawning or dlopen symbol" >&2
     exit 1
 fi
 if [ "$(id -u)" -ne 0 ]; then

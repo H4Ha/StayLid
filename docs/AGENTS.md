@@ -132,10 +132,10 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
 | `staylid lease list [--json]` | List active socket & keyed leases | `0` ok, `1` error, `2` usage |
-| `staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake at an explicit-timezone ISO-8601 instant (interactive admin auth; horizon `+2m`..`+30d`, hold `1m`..`60m`, max `8` active/UID) | `0` scheduled, `1` error/cancelled, `2` usage |
+| `staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake at an explicit-timezone ISO-8601 instant (admin prompt per call in Mode 1, none in opt-in Mode 2; horizon `+2m`..`+30d`, hold `1m`..`60m`, max `8` active/UID) | `0` scheduled, `1` error/cancelled, `2` usage |
 | `staylid wake --in <dur> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake after `<dur>` (e.g. `4h30m`, `2d`; horizon `+2m`..`+30d`, hold `1m`..`60m`) | `0` scheduled, `1` error/cancelled, `2` usage |
 | `staylid wake list [--json]` | `[Experimental]` List scheduled wakes reconciled with read-only `IOPMCopyScheduledPowerEvents()` (does not auto-launch) | `0` ok, `1` error, `2` usage |
-| `staylid wake cancel <id \| --all> [--json]` | `[Experimental]` Cancel one or all scheduled wakes for the current UID (interactive admin auth; does not auto-launch) | `0` cancelled, `1` error, `2` usage |
+| `staylid wake cancel <id \| --all> [--json]` | `[Experimental]` Cancel one or all scheduled wakes for the current UID (admin prompt per wake in Mode 1, none in opt-in Mode 2; does not auto-launch) | `0` cancelled, `1` error, `2` usage |
 | `staylid version` | Print `StayLid <version>` | `0` |
 
 ### Parsing `staylid status --json` (Schema v1)
@@ -316,6 +316,8 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1` 
 | `ERR superseded` | `lease acquire` | A concurrent `acquire` with the same `--key` superseded this pending handshake | Use the newer incarnation token |
 | `ERR invalid_timestamp` / `ERR horizon_too_short` / `ERR horizon_too_long` / `ERR invalid_hold` | `wake` | Ambiguous/invalid ISO-8601 timestamp (missing explicit TZ), horizon outside `+2m`..`+30d`, or `--hold` outside `1m`..`60m` | Pass an explicit-TZ ISO-8601 timestamp or valid `--in` duration within bounds |
 | `ERR wake_quota_exceeded` / `ERR os_wake_quota` | `wake` | Per-UID active wake quota (`8`) or machine-wide headroom (`900`) reached | Inspect `staylid wake list --json` and cancel unneeded entries |
+| `ERR backend_failed wake_rule_outdated` / `wake_auth_required` / `privileged_helper_outdated` / `privileged_helper_untrusted` / `privileged_helper_unavailable` | `wake` / `wake cancel` | The passwordless rule or the root Wake Helper is missing, outdated or failed verification. StayLid fails closed and never falls back to a password prompt in Mode 2 | Do not retry. Ask the user to open **StayLid → Settings → Automation** and click **Install** or **Update** on Wake Helper (one administrator prompt) |
+| `ERR cancelled` | `wake` / `wake cancel` (Mode 1) | The user dismissed the administrator prompt | Do not retry automatically; ask the user |
 | `StayLid is not running.` | `status` / `off` / `lease list\|renew\|release` / `wake list\|cancel` stderr | No reply received (app not running or socket connect/write/read failure) | Treat state as unavailable; `run`/`watch`/`lease acquire`/`wake --at\|--in` auto-launch when needed |
 
 ---
@@ -323,6 +325,8 @@ Direct control commands print `ERR <code>` replies to stdout before exiting `1` 
 ## 7. Opt-In URL Automation (`staylid://`)
 
 URL automation is **disabled by default** for security. If the user enables **URL Automation** in **Settings → Automation**, scripts, Apple Shortcuts (**Open URLs**), Raycast Script Commands, or Alfred workflows can call:
+
+A URL never opens an administrator prompt: until the user has authorized StayLid once in the app, URL commands that would turn awake mode on are ignored.
 
 ```bash
 open "staylid://on"

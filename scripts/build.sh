@@ -138,14 +138,15 @@ if ! LC_ALL=C grep -a -q "$DIGEST" "$APP_DIR/Contents/MacOS/$APP_NAME"; then
     echo "❌ Main app binary does not contain pinned wake helper digest $DIGEST" >&2
     exit 1
 fi
-if otool -L "$BUNDLED_HELPER" | grep -Eq '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation'; then
-    echo "❌ Wake helper links forbidden framework (Foundation/AppKit/Cocoa/SwiftUI):" >&2
-    otool -L "$BUNDLED_HELPER" >&2
+HELPER_LINKS="$(otool -L "$BUNDLED_HELPER")"
+if grep -E '/Foundation\.framework|/AppKit\.framework|/Cocoa\.framework|/SwiftUI\.framework|libswiftFoundation' <<< "$HELPER_LINKS" >&2; then
+    echo "Wake helper links a forbidden framework" >&2
     exit 1
 fi
-if nm -u "$BUNDLED_HELPER" | grep -Eq '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)'; then
-    echo "❌ Wake helper imports forbidden process-spawning/dlopen symbol:" >&2
-    nm -u "$BUNDLED_HELPER" | grep -E '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)' >&2
+
+HELPER_IMPORTS="$(nm -u "$BUNDLED_HELPER")"
+if grep -E '(^|[^A-Za-z0-9_])_?(exec[a-z]*|posix_spawn[a-z]*|fork|vfork|system|popen|dlopen)([^A-Za-z0-9_]|$)' <<< "$HELPER_IMPORTS" >&2; then
+    echo "Wake helper imports a forbidden process-spawning or dlopen symbol" >&2
     exit 1
 fi
 echo "🔐 Wake Helper verified: sha256:${DIGEST:0:16}… ($(lipo -archs "$BUNDLED_HELPER"), $(du -sh "$BUNDLED_HELPER" | cut -f1))"

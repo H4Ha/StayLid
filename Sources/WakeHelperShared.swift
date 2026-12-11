@@ -211,15 +211,11 @@ enum WakeHelperShared {
     }
 
     static func cfStringToSwiftString(_ cfStr: CFString) -> String? {
-        if let ptr = CFStringGetCStringPtr(cfStr, CFStringBuiltInEncodings.UTF8.rawValue) {
-            return String(cString: ptr)
-        }
         let length = CFStringGetLength(cfStr)
-        let maxSize = CFStringGetMaximumSizeForEncoding(length, CFStringBuiltInEncodings.UTF8.rawValue) + 1
-        guard maxSize > 0 else { return nil }
-        var buf = [CChar](repeating: 0, count: maxSize)
-        guard CFStringGetCString(cfStr, &buf, maxSize, CFStringBuiltInEncodings.UTF8.rawValue) else { return nil }
-        return String(cString: buf)
+        guard length > 0 else { return "" }
+        var characters = [UniChar](repeating: 0, count: length)
+        CFStringGetCharacters(cfStr, CFRange(location: 0, length: length), &characters)
+        return String(decoding: characters, as: UTF16.self)
     }
 
     /// Pure CoreFoundation decoder for IOPMCopyScheduledPowerEvents() output (no Foundation bridging).
