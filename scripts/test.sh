@@ -77,6 +77,10 @@ app_src = (root / "Sources/StayLid.swift").read_text(encoding="utf-8")
 bat_wake_dispatches = re.findall(r"\.setAllowScheduledWakeOnBattery\s*\(", app_src)
 if len(bat_wake_dispatches) != 1:
     sys.exit(f"Sources/StayLid.swift must dispatch .setAllowScheduledWakeOnBattery(...) in exactly 1 place; found {len(bat_wake_dispatches)}")
+setter_refs = re.findall(r"\bsetScheduledWakeOnlyWhilePluggedIn\s*\(", app_src)
+setter_ui_calls = re.findall(r"set:\s*\{\s*store\.setScheduledWakeOnlyWhilePluggedIn\(\$0\)\s*\}", app_src)
+if len(setter_refs) != 3 or len(setter_ui_calls) != 2:
+    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeOnlyWhilePluggedIn exactly 3 times (1 definition + 2 switch bindings); found {len(setter_refs)} refs / {len(setter_ui_calls)} switch bindings")
 
 print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core & helper imports, nil digest default, single battery-wake dispatch): PASS")
 EOF

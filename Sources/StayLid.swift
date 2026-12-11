@@ -3204,7 +3204,7 @@ enum CLIClient {
           - Logged-out session (LoginWindow): hardware wake occurs, but no user-session StayLid.app runs.
           - Locked logged-in session: user processes run, but Touch ID / unlocked-only Keychain & GUI prompts are
             unavailable; Wi-Fi/VPN reconnect typically adds 3-15s delay.
-          - Plugged-in by default: declines on battery or unknown power unless "Only while plugged in" is off in Settings (then: above 20% or your battery limit, and normal/fair thermal pressure; battery holds capped at 30m).
+          - Plugged-in by default: declines on battery unless "Only while plugged in" is off in Settings (then: above 20% or your battery limit, normal/fair thermal pressure, holds capped at 30m). Always declines on unknown power.
         """
     }
 
@@ -4676,7 +4676,14 @@ final class ScheduledWakeCoordinator {
     func cancelWake(id: String) -> Result<ScheduledWakeRecord, WakeScheduleError> {
         lock.lock()
         let isActiveHold = (activeHoldRecordID == id), isReserving = (reservingRecordID == id)
-        if isActiveHold { holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil }
+        if isActiveHold {
+            holdTimer?.cancel()
+            holdTimer = nil
+            activeHoldRecordID = nil
+            activeHoldRecord = nil
+            activeHoldStartedMono = nil
+            activeHoldOnBattery = false
+        }
         if isReserving { reservingRecordID = nil }
         lock.unlock()
         if isActiveHold {
@@ -5300,8 +5307,8 @@ final class AppStore: NSObject, ObservableObject {
     @Published private(set) var cliBusy = false
     @Published private(set) var wakeHelperStatus: WakeHelperVerifyResult = .unavailableInBuild
     @Published private(set) var wakeHelperStatusChecked = false
-    @Published private var wakeUIHasRule = false
-    @Published private var wakeUIHasBundledHelper = false
+    @Published private(set) var wakeUIHasRule = false
+    @Published private(set) var wakeUIHasBundledHelper = false
     @Published private(set) var ruleState: Privileged.RuleState = .absent
     @Published private(set) var privilegedOpInProgress = false
     @Published private(set) var onboardingChecklistInProgress = false
@@ -5680,7 +5687,9 @@ final class AppStore: NSObject, ObservableObject {
     }
 
     static func loadAllowScheduledWakeOnBattery(from defaults: UserDefaults) -> Bool {
-        (defaults.object(forKey: "allowScheduledWakeOnBattery") as? Bool) == true
+        guard let value = defaults.object(forKey: "allowScheduledWakeOnBattery") as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
     }
 
     func setScheduledWakeOnlyWhilePluggedIn(_ onlyPluggedIn: Bool) {
@@ -8506,24 +8515,24 @@ struct AboutPage: View {
 private enum WakePowerCopy {
     static func subtitle(for state: StayLidState) -> String {
         if state.isAcOnly {
-            return L("Your battery limit is Plugged-in Only, so wakes stay plugged-in only", "电量保护已设为「仅插电」，定时唤醒仍仅在插电时执行")
+            return L("Your battery limit is AC Only, so wake holds stay plugged-in only", "电量保护已设为「仅插电」，唤醒后仍仅在插电时保活")
         }
         if !state.allowScheduledWakeOnBattery {
-            return L("On: scheduled wakes run only while plugged in", "开启时：仅在插电时执行定时唤醒")
+            return L("On: keeps the Mac awake after a scheduled wake only while plugged in", "开启时：定时唤醒后仅在插电时保活")
         }
         let floor = max(state.batteryThreshold, StayLidState.minWakeBatteryPercent)
-        return L("Off: also on battery above \(floor)%; ends at \(floor)% or when macOS reports heat", "关闭时：电量高于 \(floor)% 时也会执行；降到 \(floor)% 或系统报告过热即结束")
+        return L("Off: also keeps the Mac awake on battery above \(floor)%, up to 30 min; ends early at \(floor)% or when macOS reports heat", "关闭时：电量高于 \(floor)% 时也可在电池供电下保活，最长 30 分钟；降到 \(floor)% 或系统报告过热会提前结束")
     }
 
     static func helpText(passwordlessWakeOn: Bool) -> String {
         let base = L(
-            "On by default, so a scheduled wake cannot keep a closed Mac awake in a bag. When off, a scheduled wake may keep your Mac awake on battery only while the charge is above 20% (or your Low Battery limit, if higher) and macOS reports normal or fair thermal pressure (capped at 30 minutes on battery). StayLid stops keeping it awake within about 20 seconds of either limit being crossed. StayLid cannot tell whether your Mac is in a bag, and macOS reports heat late: a Mac in a closed bag can get hot before this stops it.",
-            "默认开启，避免定时唤醒让合盖放在包里的 Mac 保持运行。关闭后，仅当电量高于 20%（若你的低电量保护阈值更高，则以它为准）且系统温度压力为「正常」或「偏热」时，定时唤醒才会在电池供电下保持运行（单次电池保活上限 30 分钟）；任一条件不再满足后约 20 秒内，StayLid 会停止保持唤醒。StayLid 无法判断 Mac 是否在包里，且系统对温度的报告有滞后：合盖放在包里的 Mac 可能在停止前就已经变热。"
+            "On by default, so a scheduled wake does not keep your Mac awake on battery, for example closed in a bag. When off, a scheduled wake may keep your Mac awake on battery only while the charge is above 20% (or your Low Battery limit, if higher) and macOS reports normal or fair thermal pressure (capped at 30 minutes on battery). StayLid stops keeping it awake within about 20 seconds of either limit being crossed. StayLid cannot tell whether your Mac is in a bag, and macOS reports heat late: a Mac in a closed bag can get hot before this stops it.",
+            "默认开启，定时唤醒不会在电池供电时让 Mac 保持运行（例如合盖放在包里时）。关闭后，仅当电量高于 20%（若你的低电量保护阈值更高，则以它为准）且系统温度压力为「正常」或「偏热」时，定时唤醒才会在电池供电下保持运行（单次电池保活上限 30 分钟）；任一条件不再满足后约 20 秒内，StayLid 会停止保持唤醒。StayLid 无法判断 Mac 是否在包里，且系统对温度的报告有滞后：合盖放在包里的 Mac 可能在停止前就已经变热。"
         )
         guard passwordlessWakeOn else { return base }
         return base + " " + L(
-            "With Skip Password for Wakes on, any program under this account can schedule wakes that will then also run on battery.",
-            "已开启「预约定时唤醒免输密码」时，当前账户下的任何程序都可以预约唤醒，这些唤醒同样会在电池供电下执行。"
+            "If you also turn off Only While Plugged In, any program under this account can schedule wakes that may keep the Mac awake on battery within these limits.",
+            "如果同时关闭「仅插电时生效」，当前账户下任何程序预约的唤醒都可能在上述条件满足时让 Mac 在电池供电下保持运行。"
         )
     }
 }
@@ -8556,7 +8565,7 @@ struct HelperUpgradeCard: View {
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(L("Scheduled wake is on", "到点叫醒已开启"))
                             .font(.system(size: 13, weight: .semibold)).foregroundColor(Pal.primary)
-                        Text(L("Plugged in by default · Change in Settings › Automation", "默认仅插电时 · 在「设置 › 自动化」可改"))
+                        Text(L("Keeps awake on AC by default · Change in Settings › Automation", "默认仅插电时唤醒后保活 · 在「设置 › 自动化」可改"))
                             .font(.system(size: 11.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
@@ -8576,7 +8585,7 @@ struct HelperUpgradeCard: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L("New: wake your Mac on schedule", "新：到点叫醒 Mac"))
                                 .font(.system(size: 13, weight: .semibold)).foregroundColor(Pal.primary)
-                            Text(L("Your Mac can wake or power on at a time you set, plugged in by default. One authorization.", "Mac 可在你定的时间自动醒来或开机，默认只在插电时。授权一次即可。"))
+                            Text(L("Schedule wake or power-on. StayLid keeps your Mac awake afterward only while plugged in by default. Turning it on takes one authorization.", "可预约定时唤醒或开机；默认仅在插电时于唤醒后保持运行。开启时需授权一次。"))
                                 .font(.system(size: 12)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         Button(action: { store.dismissHelperUpgradeCard() }) {
@@ -8597,7 +8606,7 @@ struct HelperUpgradeCard: View {
                                     Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold)).foregroundColor(.white)
                                 }
                             }.padding(.top, 1.5)
-                            Text(L("Also let other apps book without a password", "也允许其他程序免密预约"))
+                            Text(L("Skip the password when booking wakes", "预约唤醒时免输密码"))
                                 .font(.system(size: 12)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                         }.contentShape(Rectangle())
@@ -8605,7 +8614,7 @@ struct HelperUpgradeCard: View {
                     .buttonStyle(PlainButtonStyle())
                     .disabled(store.privilegedOpInProgress)
                     .padding(.leading, 38).padding(.top, 9)
-                    .accessibility(label: Text(L("Also let other apps book without a password", "也允许其他程序免密预约")))
+                    .accessibility(label: Text(L("Skip the password when booking wakes", "预约唤醒时免输密码")))
                     .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
 
                     if passwordlessWake {
@@ -8616,10 +8625,15 @@ struct HelperUpgradeCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Pal.control))
                             .padding(.leading, 38).padding(.top, 6)
+                    } else {
+                        Text(L("Off: each scheduled wake asks for your admin password.", "未勾选：每次预约唤醒都要输入管理员密码。"))
+                            .font(.system(size: 11.5)).foregroundColor(Pal.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 38).padding(.top, 4)
                     }
 
                     HStack(spacing: 8) {
-                        Text(L("Change anytime in Settings", "随时可在设置里关闭"))
+                        Text(L("Change anytime in Settings", "随时可在设置里调整"))
                             .font(.system(size: 11.5)).foregroundColor(Pal.tertiary)
                         Spacer(minLength: 4)
                         Button(action: {
@@ -8754,7 +8768,7 @@ struct OnboardingView: View {
 
     @State private var step = 0
     @State private var maxStep = 0
-    @State private var pickHelper = WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
+    @State private var pickHelper = true
     @State private var pickNotif = true
     @State private var pickLogin = true
     @State private var pickCLI = true
@@ -8768,14 +8782,11 @@ struct OnboardingView: View {
     @State private var previewPresetIdx = 1 // 1h default
 
     private var helperAvailableInBuild: Bool {
-        WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
+        store.wakeUIHasBundledHelper
     }
 
     private var ruleReady: Bool {
-        switch store.ruleState {
-        case .pmsetOnly, .pmsetPlusWake: return true
-        case .absent, .unrecognized: return Privileged.anyRuleAvailable
-        }
+        store.wakeUIHasRule
     }
 
     private var helperReady: Bool {
@@ -9157,7 +9168,7 @@ struct OnboardingView: View {
             Text(L("Close the lid. Keep working.", "合上盖子，Mac 照样干活"))
                 .font(.system(size: 22, weight: .bold))
                 .foregroundColor(Pal.primary)
-            Text(L("Say OK once. No more password prompts when toggling StayLid.", "只需要你点头一次。之后开关 StayLid，再也不用输密码。"))
+            Text(L("Authorize once. No more password prompts when toggling StayLid.", "只需授权一次。之后开关 StayLid，再也不用输密码。"))
                 .font(.system(size: 12.5))
                 .foregroundColor(Pal.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -9171,7 +9182,7 @@ struct OnboardingView: View {
                         HStack(spacing: 5) {
                             Text(L("Stay awake with the lid closed", "合盖不休眠"))
                                 .font(.system(size: 13, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
-                            infoTipIcon(L("Details: adds one system rule for your account that only allows pmset disablesleep 0/1, nothing else.", "技术细节：为当前账户写入一条只允许切换 pmset disablesleep 0/1 的系统规则，不能执行其他任何命令。"))
+                            infoTipIcon(L("Details: writes a system rule for your account that allows switching pmset disablesleep 0/1 without a password. If you turn on passwordless wake booking below, the same rule also allows the wake helper.", "技术细节：为当前账户写入一条系统规则，允许免密切换 pmset disablesleep 0/1。如果打开下方的免密预约唤醒，这条规则还会允许运行唤醒组件。"))
                         }
                         Text(L("Toggle StayLid without password prompts", "开关 StayLid 时不再反复要密码"))
                             .font(.system(size: 11.5)).foregroundColor(Pal.secondary).lineLimit(1)
@@ -9191,12 +9202,13 @@ struct OnboardingView: View {
                         HStack(spacing: 5) {
                             Text(L("Wake your Mac on schedule", "到点叫醒 Mac"))
                                 .font(.system(size: 13, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
-                            infoTipIcon(L("Details: installs a root-owned wake helper at \(WakeHelperShared.helperInstallPath). It accepts only wakes from your account, 2 minutes to 30 days ahead, up to 8 active. Plugged in by default; you can allow battery wakes in preferences. With FileVault on, a power-on from full shutdown stops at the unlock screen.", "技术细节：在 \(WakeHelperShared.helperInstallPath) 安装归 root 所有的唤醒组件。它只接受当前账户、2 分钟到 30 天内、最多 8 条活跃预约。默认只在插电时叫醒，可在偏好中允许未插电唤醒。开启文件保险箱时，完全关机后的自动开机会停在登录解锁界面。"))
+                            infoTipIcon(L("Details: installs a root-owned wake helper at \(WakeHelperShared.helperInstallPath). It only books wake-or-power-on events 2 minutes to 30 days ahead, up to 8 active per account. By default, StayLid keeps the Mac awake after a wake only while plugged in; you can allow battery holds in Preferences. With FileVault on, a power-on from full shutdown stops at the unlock screen.", "技术细节：在 \(WakeHelperShared.helperInstallPath) 安装归 root 所有的唤醒组件。它只接受 2 分钟到 30 天内的唤醒或开机预约，每个账户最多 8 条活跃预约。默认情况下，StayLid 仅在插电时于唤醒后保持运行；你可在偏好中允许电池供电时保活。开启文件保险箱时，完全关机后的自动开机会停在登录解锁界面。"))
                         }
                         Text(helperAvailableInBuild
-                             ? L("Wakes or powers on at a set time, plugged in by default", "到点自动醒来或开机，默认只在插电时")
+                             ? L("Schedules wake or power-on. Keeps awake on AC by default.", "可预约唤醒或开机；默认仅在插电时于唤醒后保持运行")
                              : L("Not included in this dev build", "开发构建未内置此组件"))
-                            .font(.system(size: 11.5)).foregroundColor(Pal.secondary).lineLimit(1)
+                            .font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     if helperReady {
                         Image(systemName: "checkmark.circle.fill").font(.system(size: 15, weight: .semibold)).foregroundColor(Pal.awake.fill)
@@ -9369,7 +9381,7 @@ struct OnboardingView: View {
         guard !authWorking, store.canRunPrivilegedOp else { return }
         authWorking = true
 
-        let includeHelper = helperAvailableInBuild && pickHelper
+        let includeHelper = pickHelper && Privileged.bundledHelperPath != nil
         let liveRuleExists = Privileged.anyRuleAvailable
         let liveMode2 = Privileged.passwordlessWakeDigest != nil
         let choice: Bool? = includeHelper ? passwordlessWakeChoice : nil
@@ -9523,7 +9535,7 @@ struct OnboardingView: View {
 
             Spacer(minLength: 8)
 
-            Text(L("Only system sleep is blocked: macOS still sleeps the display on schedule. Press D to turn it off now, ⌃⌥⌘L to toggle.", "默认只阻止整机休眠，屏幕仍按 macOS 设置熄灭，后台任务照跑。按 D 立即熄屏，任意位置按 ⌃⌥⌘L 一键开关。"))
+            Text(L("By default only system sleep is blocked: macOS still sleeps the display on schedule. Press D to turn it off now, ⌃⌥⌘L to toggle.", "默认只阻止整机休眠，屏幕仍按 macOS 设置熄灭，后台任务照跑。按 D 立即熄屏，任意位置按 ⌃⌥⌘L 一键开关。"))
                 .font(.system(size: 11))
                 .foregroundColor(Pal.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -9552,7 +9564,7 @@ struct OnboardingView: View {
                 VStack(spacing: 0) {
                     Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Pause on low battery", "电量低时暂停"), subtitle: battSub, divider: false) {
                         Segmented(
-                            items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("Plugged in", "仅插电"))],
+                            items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
                             selection: battSelection,
                             height: 24
                         ) { store.dispatch(.setBatteryThreshold($0)) }

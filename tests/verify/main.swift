@@ -5078,6 +5078,7 @@ func runV140WakeHoldFormalVerifier(maxStates: Int = 4_000_000) -> WakeHoldFormal
                     let isAcScopedOnly = !s0.terminating && s0.hasAcScopedWakeOwnership
                         && !s0.userHeld && s0.scheduleHeldWindowID == nil
                         && s0.cliLeaseCount == s0.acScopedCliLeaseCount && !s0.shouldRestoreOnLaunch
+                    // MARKED EDIT 2026-12-10: L1/L3 bodies moved unchanged into checkReachesOff (shared with L2); flag-off behaviour identical
                     // L1: powerConfirmationChanged(false) on every wake-scoped-only state, split by allowScheduledWakeOnBattery
                     if isAcScopedOnly {
                         let tr = origin + 1

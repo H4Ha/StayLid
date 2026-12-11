@@ -6283,6 +6283,58 @@ enum ShellChecks {
             }
             bwCoord.stop()
 
+            // 3b. D-B1 mid-hold clamp: a hold armed on AC is cut to 30 minutes in total once power moves to battery
+            var clNow: TimeInterval = 1_800_100_000
+            let clBridge = DarkWakeBridgeAssertion(isConfirmedOnAC: { true }, createAssertion: { _ in (kIOReturnSuccess, 92) }, releaseAssertion: { _ in kIOReturnSuccess })
+            func makeClampCoord(_ file: String) -> ScheduledWakeCoordinator {
+                let c = ScheduledWakeCoordinator(
+                    store: ScheduledWakeStore(fileURL: URL(fileURLWithPath: batDir).appendingPathComponent(file)),
+                    backend: MockWakeSchedulerBackend(nowEpochSec: { Int64(clNow) }),
+                    bridge: clBridge,
+                    nowWallSec: { clNow },
+                    isConfirmedOnAC: { true },
+                    providingPowerSource: { provAC },
+                    batteryReading: { batAC },
+                    batteryThreshold: { 20 },
+                    allowWakeOnBattery: { true },
+                    thermalLevel: { .nominal },
+                    ruleAvailable: { true },
+                    armWatchdog: { true },
+                    isAppBusyOrPaused: { false },
+                    dispatchMain: { $0() }
+                )
+                c.onWakeHoldAdmitted = { _, done in done(.accepted) }
+                return c
+            }
+            var clampLongOK = false
+            let clLong = makeClampCoord("clamp-long.json")
+            if case .success(let rec) = clLong.scheduleWake(targetEpochSec: Int64(clNow) + 600, holdSec: 3600, label: "clamp-long") {
+                clNow = Double(rec.targetEpochSec)
+                let outcomes = clLong.evaluateDueWakes()
+                if case .fired(let fired)? = outcomes.first, fired.id == rec.id, clLong.lastArmedHoldSeconds == 3600 {
+                    clLong.clampActiveHoldForBatteryIfNeeded()
+                    let cappedOnce = clLong.lastArmedHoldSeconds == 1800 && clLong.currentActiveHoldRecordID == rec.id
+                    clLong.clampActiveHoldForBatteryIfNeeded()
+                    clampLongOK = cappedOnce && clLong.lastArmedHoldSeconds == 1800 && clLong.currentActiveHoldRecordID == rec.id
+                }
+            }
+            clLong.stop()
+            var clampShortOK = false
+            clNow += 10_000
+            let clShort = makeClampCoord("clamp-short.json")
+            if case .success(let rec) = clShort.scheduleWake(targetEpochSec: Int64(clNow) + 600, holdSec: 600, label: "clamp-short") {
+                clNow = Double(rec.targetEpochSec)
+                _ = clShort.evaluateDueWakes()
+                clShort.clampActiveHoldForBatteryIfNeeded()
+                clampShortOK = clShort.lastArmedHoldSeconds == 600 && clShort.currentActiveHoldRecordID == rec.id
+            }
+            clShort.stop()
+            let clampWiringOK: Bool = {
+                guard let p = ProcessInfo.processInfo.environment["STAYLID_SRC"], let src = try? String(contentsOfFile: p, encoding: .utf8) else { return false }
+                return src.contains("} else if state.wakeHoldActive && !state.confirmedAC {\n            wakeCoordinator.clampActiveHoldForBatteryIfNeeded()")
+                    && src.contains("resolvedBridge.isConfirmedOnAC = { [weak self] in self?.isPowerPermittedForWake() ?? false }")
+            }()
+
             // 4. StatusJSONBuilder scheduled_wake_allow_battery field (default false, true when enabled, alphabetical between safety_pause and scheduled_wakes)
             var stOff = StayLidState()
             let jsonOff = StatusJSONBuilder.encode(state: stOff, leases: [], admissionGeneration: 1, confirmedAC: true, now: 1000)
@@ -6305,18 +6357,20 @@ enum ShellChecks {
             let loadAbsent = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
             ud.set("true", forKey: "allowScheduledWakeOnBattery")
             let loadString = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
+            ud.set(1, forKey: "allowScheduledWakeOnBattery")
+            let loadNumber = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
             ud.set(false, forKey: "allowScheduledWakeOnBattery")
             let loadFalse = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
             ud.set(true, forKey: "allowScheduledWakeOnBattery")
             let loadTrue = AppStore.loadAllowScheduledWakeOnBattery(from: ud)
             ud.removePersistentDomain(forName: suiteName)
-            let defaultsOK = loadAbsent && loadString && loadFalse && loadTrue
+            let defaultsOK = loadAbsent && loadString && loadNumber && loadFalse && loadTrue
 
             // 6. StayLidState memory layout unchanged (227 bytes size, 232 bytes stride)
             let layoutOK = MemoryLayout<StayLidState>.size == 227 && MemoryLayout<StayLidState>.stride == 232
 
             sCheck("Check 61: Battery-allowed wake verdict tokens, work-queue pre/post checks, D-B1 30m hold cap, StatusJSON field, strict defaults load & StayLidState size unchanged",
-                   tokensOK && workQueueOK && capMathOK && coordCapOK && statusJSONOK && defaultsOK && layoutOK)
+                   tokensOK && workQueueOK && capMathOK && coordCapOK && clampLongOK && clampShortOK && clampWiringOK && statusJSONOK && defaultsOK && layoutOK)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
