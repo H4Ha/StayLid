@@ -15,9 +15,12 @@ All notable changes to StayLid are documented in this file.
 - **3-Step First-Run Setup Guide & Existing-User Upgrade Card**:
   - Added a 100% lazy native macOS 11+ 3-step onboarding window (`480×480pt`, deallocated on close, Light/Dark adaptive, Reduce Motion respectful, bilingual EN/ZH): Step 1 one-click checklist (sleep rule, Wake Helper, Notifications, Launch at Login, `staylid` CLI with Homebrew detection & AI prompt copy, and opt-in Mode 2 switch defaulting OFF), Step 2 interactive 2×2 modes & shortcuts preview, and Step 3 low-battery/display/lock preferences.
   - Added a compact, dismissible 1-step Wake Helper upgrade card in the `336pt` menu bar panel for existing users, plus Wake Helper status/Install/Update and rule-backed Mode 2 controls in **Settings → Automation** and a **Setup Guide** entry in **Settings → General** and **About**.
+- **Opt-In Battery-Allowed Scheduled Wake (`[Experimental]`)**:
+  - Kept scheduled wakes plugged-in by default (**Only while plugged in** on, matching Daily Schedule), while allowing opt-in battery wakes when turned off in **Settings → Automation** (strictly above `max(batteryThreshold, 20%)` with Low-Battery Pause not set to Plugged-in Only, normal/fair thermal pressure, unknown power sources still fail-closed, and battery holds capped at 30 minutes).
+  - Exposed read-only `scheduled_wake_allow_battery` in `staylid status --json` (`schema_version: 1`; cannot be mutated via CLI, socket, or `staylid://` URL).
 - **Expanded Verification & Graduation Matrix**:
-  - Added Layer 0b host-arch helper stakes and Shell Checks 54–60 (60 total offline shell/security checks) covering strict parsers, `SUDO_UID` binding, `CFArray?` snapshot decoding, cancel postconditions, `RuleState`, dual-mode routing and localized `(-128)` outcome mapping, byte-exact install/uninstall scripts (`/bin/sh -n` + `visudo -cf`), parameterized temp-dir `WakeHelperVerifier`, and onboarding/upgrade-card gates.
-  - Added the 9 live root wake-helper verification checks alongside the 9 Apple Silicon RTC hardware cases in `docs/VERIFICATION.md` §4 (`staylid wake` remains `[Experimental]` until live hardware evidence is recorded).
+  - Added Layer 0 single-dispatch guard for `setAllowScheduledWakeOnBattery`, Layer 0b host-arch helper stakes, deterministic regressions `S135`–`S145` (146 total), invariants `I80`–`I85` (85 total), 55-bit Layer 3D BFS (`581,080` states / `18,461,144` transitions with non-vacuous battery hold/lease/linger counts and L1/L2/L3 liveness; `2,940,936` states / `174,123,816` transitions across 3A–3D), and Shell Checks 54–61 (61 total offline shell/security checks).
+  - Added the 4 battery RTC hardware cases (`10`–`13`) and 9 live root wake-helper checks alongside the original 9 Apple Silicon RTC hardware cases in `docs/VERIFICATION.md` §4 (`staylid wake` remains `[Experimental]` until live hardware evidence is recorded).
 
 ## [1.4.0] - 2026-12-10
 

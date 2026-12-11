@@ -3191,10 +3191,10 @@ enum CLIClient {
           staylid lease release --key|--id ID --incarnation|--token TOK [--linger DUR|0] [--quiet] [--json]
           staylid lease list    [--json]                           List active leases
           staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]
-                                                                   [Experimental] Schedule AC-scoped RTC wake (admin prompt unless passwordless wake is on;
+                                                                   [Experimental] Schedule RTC wake (plugged-in by default; admin prompt unless passwordless wake is on;
                                                                    explicit TZ required, horizon +2m..+30d, hold 1m..60m, max 8/UID)
           staylid wake --in <dur>     [--hold 5m] [--label NAME] [--json]
-                                                                   [Experimental] Schedule AC-scoped RTC wake after <dur> (e.g. 4h30m, 2d)
+                                                                   [Experimental] Schedule RTC wake after <dur> (e.g. 4h30m, 2d; plugged-in by default)
           staylid wake list           [--json]                     [Experimental] List scheduled wakes (reconciled with OS events)
           staylid wake cancel <id | --all> [--json]                [Experimental] Cancel one or all scheduled wakes for this user
           staylid version                                          Print StayLid version
@@ -3204,7 +3204,7 @@ enum CLIClient {
           - Logged-out session (LoginWindow): hardware wake occurs, but no user-session StayLid.app runs.
           - Locked logged-in session: user processes run, but Touch ID / unlocked-only Keychain & GUI prompts are
             unavailable; Wi-Fi/VPN reconnect typically adds 3-15s delay.
-          - AC-scoped fail-closed: requires positive AC confirmation (declines on battery or unknown power source).
+          - Plugged-in by default: declines on battery or unknown power unless "Only while plugged in" is off in Settings (then: above 20% or your battery limit, and normal/fair thermal pressure; battery holds capped at 30m).
         """
     }
 
@@ -3648,7 +3648,8 @@ final class DarkWakeBridgeAssertion {
 
     private let lock = NSLock()
     private var assertionID: IOPMAssertionID = 0, ownerWakeID: String? = nil, _lastReleaseFailure: (code: IOReturn, wakeID: String?)? = nil
-    private let isConfirmedOnAC: () -> Bool, createAssertion: CreateFn, releaseAssertion: ReleaseFn
+    var isConfirmedOnAC: () -> Bool
+    private let createAssertion: CreateFn, releaseAssertion: ReleaseFn
 
     var isHeld: Bool { lock.lock(); defer { lock.unlock() }; return assertionID != 0 }
     var currentOwnerWakeID: String? { lock.lock(); defer { lock.unlock() }; return ownerWakeID }
@@ -4500,11 +4501,38 @@ final class ScheduledWakeCoordinator {
         case missed(ScheduledWakeRecord), persistenceFailed(String)
     }
 
+    static let maxBatteryHoldSeconds = 1800
+
+    static func effectiveHoldSeconds(holdSec: Int, onBattery: Bool) -> Int {
+        onBattery ? min(holdSec, maxBatteryHoldSeconds) : holdSec
+    }
+
+    static func declineToken(
+        for verdict: StayLidState.WakePowerVerdict,
+        providing: String?,
+        battery: BatteryReading?,
+        lostPhase: String? = nil
+    ) -> String? {
+        switch verdict {
+        case .ac, .battery: return nil
+        case .notAllowedOnBattery:
+            if let lostPhase = lostPhase { return lostPhase }
+            if providing == (kIOPSBatteryPowerValue as String) || battery?.onBattery == true { return "on_battery" }
+            return "unknown_power_source"
+        case .unknownPowerSource: return "unknown_power_source"
+        case .batteryUnavailable: return "battery_unavailable"
+        case .acOnlyLimit: return "on_battery_ac_only"
+        case .lowBattery: return "low_battery"
+        }
+    }
+
     let store: ScheduledWakeStore, backend: WakeSchedulerBackend, bridge: DarkWakeBridgeAssertion, owner: String
     var nowWallSec: () -> TimeInterval
     var nowEpochSec: () -> Int64 { { Int64(floor(self.nowWallSec())) } }
     var isConfirmedOnAC: () -> Bool, providingPowerSource: () -> String?, batteryReading: () -> BatteryReading?
-    var batteryThreshold: () -> Int, thermalLevel: () -> ThermalLevel, ruleAvailable: () -> Bool
+    var batteryThreshold: () -> Int, allowWakeOnBattery: () -> Bool
+    var powerSnapshotProvider: (() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?))?
+    var thermalLevel: () -> ThermalLevel, ruleAvailable: () -> Bool
     var armWatchdog: () -> Bool, isAppBusyOrPaused: () -> Bool, dispatchMain: (@escaping () -> Void) -> Void
     var onWakeHoldAdmitted: ((ScheduledWakeRecord, @escaping (WakeAdmissionResult) -> Void) -> Void)?
     var onWakeHoldExpired: ((ScheduledWakeRecord) -> Void)?, onWakeHoldRevoked: ((String, String) -> Void)?
@@ -4513,12 +4541,14 @@ final class ScheduledWakeCoordinator {
     private var inFlightIDs: Set<String> = [], trustedRecordIDs: Set<String> = []
     private var wakeWallTimer: DispatchSourceTimer?, holdTimer: DispatchSourceTimer?
     private var reservingRecordID: String?, activeHoldRecordID: String?, evaluationGeneration: UInt64 = 0
+    private var activeHoldRecord: ScheduledWakeRecord?, activeHoldStartedMono: TimeInterval?, activeHoldOnBattery = false
+    private var _lastArmedHoldSeconds: Int?
     private var cancelAllInProgress = false, evaluationPermitted: Bool, isStopped = false
 
     init(
         store: ScheduledWakeStore = ScheduledWakeStore(),
         backend: WakeSchedulerBackend = DualModeWakeSchedulerBackend(),
-        bridge: DarkWakeBridgeAssertion = DarkWakeBridgeAssertion(),
+        bridge: DarkWakeBridgeAssertion? = nil,
         owner: String = ScheduledWakeStore.ownerForUID(),
         evaluationPermitted: Bool = true,
         nowWallSec: (() -> TimeInterval)? = nil, nowEpochSec: (() -> Int64)? = nil,
@@ -4526,17 +4556,45 @@ final class ScheduledWakeCoordinator {
         providingPowerSource: @escaping () -> String? = { Power.providingPowerSource },
         batteryReading: @escaping () -> BatteryReading? = { Power.battery() },
         batteryThreshold: @escaping () -> Int = { 20 },
+        allowWakeOnBattery: @escaping () -> Bool = { false },
+        powerSnapshotProvider: (() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?))? = nil,
         thermalLevel: @escaping () -> ThermalLevel = { Power.wakeThermalLevel },
         ruleAvailable: @escaping () -> Bool = { Privileged.anyRuleAvailable },
         armWatchdog: @escaping () -> Bool = { false },
         isAppBusyOrPaused: @escaping () -> Bool = { false },
         dispatchMain: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) }
     ) {
-        self.store = store; self.backend = backend; self.bridge = bridge; self.owner = owner; self.evaluationPermitted = evaluationPermitted
+        let resolvedBridge = bridge ?? DarkWakeBridgeAssertion()
+        self.store = store; self.backend = backend; self.bridge = resolvedBridge; self.owner = owner; self.evaluationPermitted = evaluationPermitted
         self.nowWallSec = nowWallSec ?? (nowEpochSec.map { fn in { TimeInterval(fn()) } } ?? { Date().timeIntervalSince1970 })
         self.isConfirmedOnAC = isConfirmedOnAC; self.providingPowerSource = providingPowerSource
-        self.batteryReading = batteryReading; self.batteryThreshold = batteryThreshold; self.thermalLevel = thermalLevel
+        self.batteryReading = batteryReading; self.batteryThreshold = batteryThreshold
+        self.allowWakeOnBattery = allowWakeOnBattery; self.powerSnapshotProvider = powerSnapshotProvider
+        self.thermalLevel = thermalLevel
         self.ruleAvailable = ruleAvailable; self.armWatchdog = armWatchdog; self.isAppBusyOrPaused = isAppBusyOrPaused; self.dispatchMain = dispatchMain
+        if bridge == nil {
+            resolvedBridge.isConfirmedOnAC = { [weak self] in self?.isPowerPermittedForWake() ?? false }
+        }
+    }
+
+    var lastArmedHoldSeconds: Int? { lock.lock(); defer { lock.unlock() }; return _lastArmedHoldSeconds }
+
+    private func takePowerSnapshot() -> (battery: BatteryReading?, confirmedAC: Bool, providing: String?) {
+        if let provider = powerSnapshotProvider { return provider() }
+        let ac = isConfirmedOnAC()
+        let bat = batteryReading()
+        let prov = providingPowerSource()
+        return (bat, ac, prov)
+    }
+
+    func isPowerPermittedForWake() -> Bool {
+        let snap = takePowerSnapshot()
+        return StayLidState.wakePowerVerdict(
+            confirmedAC: snap.confirmedAC,
+            allowOnBattery: allowWakeOnBattery(),
+            batteryThreshold: batteryThreshold(),
+            battery: snap.battery
+        ).permitted
     }
 
     var currentActiveHoldRecordID: String? { lock.lock(); defer { lock.unlock() }; return activeHoldRecordID }
@@ -4673,7 +4731,7 @@ final class ScheduledWakeCoordinator {
         cancelAllInProgress = true
         defer { lock.lock(); cancelAllInProgress = false; lock.unlock(); rearmWallTimer() }
         let activeID = activeHoldRecordID, reservingID = reservingRecordID
-        if activeID != nil { holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil }
+        if activeID != nil { holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false }
         reservingRecordID = nil
         lock.unlock()
         if let aid = activeID { bridge.release(forWakeID: aid); dispatchMain { [weak self] in self?.onWakeHoldRevoked?(aid, "user_cancelled") } }
@@ -4771,11 +4829,6 @@ final class ScheduledWakeCoordinator {
         return outcomes
     }
 
-    private func declineReasonForACLoss() -> String {
-        if providingPowerSource() == (kIOPSBatteryPowerValue as String) || batteryReading()?.onBattery == true { return "on_battery" }
-        return "unknown_power_source"
-    }
-
     private func isRecordTrusted(_ rec: ScheduledWakeRecord) -> Bool {
         lock.lock(); let known = trustedRecordIDs.contains(rec.id); lock.unlock()
         if known { return true }
@@ -4786,15 +4839,30 @@ final class ScheduledWakeCoordinator {
     }
 
     private func checkPreEnableGates(_ rec: ScheduledWakeRecord) -> String? {
-        guard isConfirmedOnAC() else { return declineReasonForACLoss() }
-        if batteryThreshold() > 0 && batteryReading() == nil { return "battery_unavailable" }
+        let snap = takePowerSnapshot()
+        let threshold = batteryThreshold()
+        let verdict = StayLidState.wakePowerVerdict(
+            confirmedAC: snap.confirmedAC,
+            allowOnBattery: allowWakeOnBattery(),
+            batteryThreshold: threshold,
+            battery: snap.battery
+        )
+        if let token = Self.declineToken(for: verdict, providing: snap.providing, battery: snap.battery) { return token }
+        if threshold > 0 && snap.battery == nil { return "battery_unavailable" }
         let therm = thermalLevel()
-        if therm.rawValue > ThermalLevel.fair.rawValue { return "thermal_\(therm)" }
+        if StayLidState.wakeThermalBlocks(therm, onBatteryPower: verdict == .battery, holding: false) { return "thermal_\(therm)" }
         guard ruleAvailable() else { return "missing_rule" }
         guard !isAppBusyOrPaused() else { return "app_busy_or_paused" }
         guard armWatchdog() else { return "watchdog_unavailable" }
         guard bridge.acquire(forWakeID: rec.id, timeoutSeconds: DarkWakeBridgeAssertion.defaultTimeoutSeconds) else {
-            return isConfirmedOnAC() ? "bridge_assertion_failed" : declineReasonForACLoss()
+            let postSnap = takePowerSnapshot()
+            let postVerdict = StayLidState.wakePowerVerdict(
+                confirmedAC: postSnap.confirmedAC,
+                allowOnBattery: allowWakeOnBattery(),
+                batteryThreshold: batteryThreshold(),
+                battery: postSnap.battery
+            )
+            return Self.declineToken(for: postVerdict, providing: postSnap.providing, battery: postSnap.battery) ?? "bridge_assertion_failed"
         }
         return nil
     }
@@ -4853,8 +4921,15 @@ final class ScheduledWakeCoordinator {
             bridge.release(forWakeID: rec.id)
             return finalizeOutcome(status: .declined, reason: "before_window")
         }
-        guard isConfirmedOnAC() else {
-            bridge.release(forWakeID: rec.id); let r = declineReasonForACLoss()
+        let preSnap = takePowerSnapshot()
+        let preVerdict = StayLidState.wakePowerVerdict(
+            confirmedAC: preSnap.confirmedAC,
+            allowOnBattery: allowWakeOnBattery(),
+            batteryThreshold: batteryThreshold(),
+            battery: preSnap.battery
+        )
+        if let r = Self.declineToken(for: preVerdict, providing: preSnap.providing, battery: preSnap.battery) {
+            bridge.release(forWakeID: rec.id)
             Log.write("🔌 Declined scheduled wake \(rec.id) (\(rec.label)) before enable: \(r)"); return finalizeOutcome(status: .declined, reason: r)
         }
         guard let admit = onWakeHoldAdmitted else { bridge.release(forWakeID: rec.id); return finalizeOutcome(status: .declined, reason: "no_admission_handler") }
@@ -4882,17 +4957,34 @@ final class ScheduledWakeCoordinator {
                     _ = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "cancelled_during_enable", nowEpochSec: resolutionEpoch(self.nowWallSec()))
                     syncOutcome = .declined(reserved, reason: "cancelled_during_enable"); return
                 }
-                guard self.isConfirmedOnAC() else {
+                let postSnap = self.takePowerSnapshot()
+                let postThreshold = self.batteryThreshold()
+                let postVerdict = StayLidState.wakePowerVerdict(
+                    confirmedAC: postSnap.confirmedAC,
+                    allowOnBattery: self.allowWakeOnBattery(),
+                    batteryThreshold: postThreshold,
+                    battery: postSnap.battery
+                )
+                let postDecline: String? = {
+                    if let token = Self.declineToken(for: postVerdict, providing: postSnap.providing, battery: postSnap.battery, lostPhase: "ac_lost_during_enable") { return token }
+                    if postThreshold > 0 && postSnap.battery == nil { return "battery_unavailable" }
+                    let therm = self.thermalLevel()
+                    if StayLidState.wakeThermalBlocks(therm, onBatteryPower: postVerdict == .battery, holding: true) { return "thermal_\(therm)" }
+                    return nil
+                }()
+                if let declineReason = postDecline {
                     self.invalidateActiveHold(forID: rec.id)
-                    if case .success(let d) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: "ac_lost_during_enable", nowEpochSec: resolutionEpoch(self.nowWallSec())) {
-                        syncOutcome = .declined(d, reason: "ac_lost_during_enable")
+                    if case .success(let d) = self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .declined, reason: declineReason, nowEpochSec: resolutionEpoch(self.nowWallSec())) {
+                        syncOutcome = .declined(d, reason: declineReason)
                     }
-                    self.dispatchMain { [weak self] in self?.onWakeHoldRevoked?(rec.id, "ac_lost_during_enable") }; return
+                    self.dispatchMain { [weak self] in self?.onWakeHoldRevoked?(rec.id, declineReason) }; return
                 }
                 switch self.store.finalizeRecord(id: rec.id, owner: self.owner, fromReservedOnly: true, status: .fired, reason: nil, nowEpochSec: resolutionEpoch(self.nowWallSec())) {
                 case .success(let fired):
-                    Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(fired.holdSec)s)")
-                    self.armHoldTimer(for: fired); syncOutcome = .fired(fired)
+                    let onBattery = (postVerdict == .battery)
+                    let effectiveHold = Self.effectiveHoldSeconds(holdSec: fired.holdSec, onBattery: onBattery)
+                    Log.write("⏰ Fired scheduled wake \(fired.id) (\(fired.label), hold=\(effectiveHold)s\(onBattery ? " [battery]" : ""))")
+                    self.armHoldTimer(for: fired, onBattery: onBattery); syncOutcome = .fired(fired)
                 case .failure:
                     Log.write("⚠️ Failed to persist .fired outcome for \(rec.id); retaining durable .reserved claim and revoking hold")
                     self.invalidateActiveHold(forID: rec.id)
@@ -4910,20 +5002,48 @@ final class ScheduledWakeCoordinator {
         return syncOutcome
     }
 
-    private func armHoldTimer(for record: ScheduledWakeRecord) {
+    private func armHoldTimer(for record: ScheduledWakeRecord, onBattery: Bool) {
+        let effectiveHold = Self.effectiveHoldSeconds(holdSec: record.holdSec, onBattery: onBattery)
         lock.lock()
         guard !isStopped, activeHoldRecordID == record.id else { lock.unlock(); return }
         holdTimer?.cancel(); holdTimer = nil
+        activeHoldRecord = record
+        activeHoldStartedMono = MonotonicClock.continuousNowSeconds()
+        activeHoldOnBattery = onBattery
+        _lastArmedHoldSeconds = effectiveHold
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
-        t.schedule(deadline: .now() + .seconds(record.holdSec), leeway: .milliseconds(250))
+        t.schedule(deadline: .now() + .seconds(effectiveHold), leeway: .milliseconds(250))
         t.setEventHandler { [weak self] in self?.dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: record) } }
+        holdTimer = t; lock.unlock(); t.resume()
+    }
+
+    func clampActiveHoldForBatteryIfNeeded() {
+        lock.lock()
+        guard !isStopped, !activeHoldOnBattery,
+              let rec = activeHoldRecord, activeHoldRecordID == rec.id,
+              let started = activeHoldStartedMono else { lock.unlock(); return }
+        activeHoldOnBattery = true
+        let cappedTotal = Self.effectiveHoldSeconds(holdSec: rec.holdSec, onBattery: true)
+        guard cappedTotal < rec.holdSec else { lock.unlock(); return }
+        let elapsed = max(0, MonotonicClock.continuousNowSeconds() - started)
+        let remaining = Double(cappedTotal) - elapsed
+        holdTimer?.cancel(); holdTimer = nil
+        _lastArmedHoldSeconds = cappedTotal
+        if remaining <= 0 {
+            lock.unlock()
+            dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: rec) }
+            return
+        }
+        let t = DispatchSource.makeTimerSource(queue: timerQueue)
+        t.schedule(deadline: .now() + remaining, leeway: .milliseconds(250))
+        t.setEventHandler { [weak self] in self?.dispatchMain { [weak self] in self?.handleHoldTimerExpiredOnMain(record: rec) } }
         holdTimer = t; lock.unlock(); t.resume()
     }
 
     func handleHoldTimerExpiredOnMain(record: ScheduledWakeRecord) {
         lock.lock()
         guard !isStopped, activeHoldRecordID == record.id else { lock.unlock(); return }
-        holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil
+        holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
         lock.unlock()
         onWakeHoldExpired?(record)
     }
@@ -4931,7 +5051,7 @@ final class ScheduledWakeCoordinator {
     func invalidateActiveHold(forID id: String? = nil) {
         lock.lock()
         if let id = id, activeHoldRecordID != id { lock.unlock(); return }
-        let prev = activeHoldRecordID; holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil
+        let prev = activeHoldRecordID; holdTimer?.cancel(); holdTimer = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
         lock.unlock()
         if let prev = prev { bridge.release(forWakeID: prev) }
     }
@@ -4962,7 +5082,7 @@ final class ScheduledWakeCoordinator {
         isStopped = true; evaluationPermitted = false; evaluationGeneration &+= 1
         wakeWallTimer?.cancel(); wakeWallTimer = nil
         holdTimer?.cancel(); holdTimer = nil
-        reservingRecordID = nil; activeHoldRecordID = nil
+        reservingRecordID = nil; activeHoldRecordID = nil; activeHoldRecord = nil; activeHoldStartedMono = nil; activeHoldOnBattery = false
         lock.unlock()
         bridge.release()
     }
@@ -5143,6 +5263,7 @@ enum StatusJSONBuilder {
             w.endObject()
             w.field("rule_available", state.ruleAvailable)
             w.field("safety_pause", state.pauseReason?.rawValue)
+            w.field("scheduled_wake_allow_battery", state.allowScheduledWakeOnBattery)
             w.key("scheduled_wakes")
             if let legacyWakes = legacyWakes {
                 w.writeSerializedJSON(legacyWakes)
@@ -5228,6 +5349,7 @@ final class AppStore: NSObject, ObservableObject {
         state.pauseReason = state.shouldRestoreOnLaunch ? (defaults.string(forKey: "pauseReason").flatMap(PauseReason.init) ?? ((defaults.object(forKey: "pausedForLowBattery") as? Bool) == true ? .battery : nil)) : nil
         let dl = defaults.double(forKey: "autoOffDeadline"); state.deadline = (dl.isFinite && dl > 0 && dl < 1e11) ? dl : nil; state.timerTotalDuration = defaults.double(forKey: "autoOffTotalDuration")
         state.batteryThreshold = StayLidCore.clampBatteryThreshold(defaults.object(forKey: "batteryThreshold") as? Int ?? 20)
+        state.allowScheduledWakeOnBattery = Self.loadAllowScheduledWakeOnBattery(from: defaults)
         state.thermalGuardEnabled = defaults.object(forKey: "thermalGuardEnabled") as? Bool ?? true
         state.unplugReminderEnabled = defaults.object(forKey: "unplugReminderEnabled") as? Bool ?? true
         state.lockOnLidClose = defaults.object(forKey: "lockOnLidClose") as? Bool ?? false
@@ -5269,7 +5391,9 @@ final class AppStore: NSObject, ObservableObject {
         let launchPower = Power.powerSnapshot()
         dispatch(.launch(sleepDisabled: Power.sleepDisabled, backlightDimmed: backlight.isDimmed, lidClosed: Power.lidClosed, clamshellCausesSleep: Power.clamshellCausesSleep, battery: launchPower.battery, thermal: Power.thermalLevel, ruleAvailable: Privileged.anyRuleAvailable, confirmedAC: launchPower.confirmedAC))
         evaluateScheduleNow()
+        wakeCoordinator.powerSnapshotProvider = { Power.powerSnapshot() }
         wakeCoordinator.batteryThreshold = { [weak self] in self?.state.batteryThreshold ?? 20 }
+        wakeCoordinator.allowWakeOnBattery = { [weak self] in self?.state.allowScheduledWakeOnBattery ?? false }
         wakeCoordinator.armWatchdog = { [weak self] in
             guard let s = self else { return false }
             _ = s.setWatchdogDisarmGate(allowed: false, bumpGen: true)
@@ -5555,6 +5679,68 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
 
+    static func loadAllowScheduledWakeOnBattery(from defaults: UserDefaults) -> Bool {
+        (defaults.object(forKey: "allowScheduledWakeOnBattery") as? Bool) == true
+    }
+
+    func setScheduledWakeOnlyWhilePluggedIn(_ onlyPluggedIn: Bool) {
+        dispatch(.setAllowScheduledWakeOnBattery(!onlyPluggedIn))
+    }
+
+    static func evaluateWakePreEnableCheck(
+        snap: (battery: BatteryReading?, confirmedAC: Bool, providing: String?),
+        allowOnBattery: Bool,
+        batteryThreshold: Int,
+        thermal: ThermalLevel
+    ) -> ScheduledWakeCoordinator.WakeAdmissionResult? {
+        let verdict = StayLidState.wakePowerVerdict(
+            confirmedAC: snap.confirmedAC,
+            allowOnBattery: allowOnBattery,
+            batteryThreshold: batteryThreshold,
+            battery: snap.battery
+        )
+        if let token = ScheduledWakeCoordinator.declineToken(
+            for: verdict,
+            providing: snap.providing,
+            battery: snap.battery,
+            lostPhase: "ac_lost_before_enable"
+        ) {
+            return .declined(token)
+        }
+        if batteryThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
+        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: false) {
+            return .declined("thermal_\(thermal)")
+        }
+        return nil
+    }
+
+    static func evaluateWakePostEnableDecline(
+        snap: (battery: BatteryReading?, confirmedAC: Bool, providing: String?),
+        allowOnBattery: Bool,
+        batteryThreshold: Int,
+        thermal: ThermalLevel
+    ) -> String? {
+        let verdict = StayLidState.wakePowerVerdict(
+            confirmedAC: snap.confirmedAC,
+            allowOnBattery: allowOnBattery,
+            batteryThreshold: batteryThreshold,
+            battery: snap.battery
+        )
+        if let token = ScheduledWakeCoordinator.declineToken(
+            for: verdict,
+            providing: snap.providing,
+            battery: snap.battery,
+            lostPhase: "ac_lost_during_enable"
+        ) {
+            return token
+        }
+        if batteryThreshold > 0 && snap.battery == nil { return "battery_unavailable" }
+        if StayLidState.wakeThermalBlocks(thermal, onBatteryPower: verdict == .battery, holding: true) {
+            return "thermal_\(thermal)"
+        }
+        return nil
+    }
+
     static func executeSetSleepDisabledEffect(
         on: Bool,
         disableReason: OffReason?,
@@ -5572,7 +5758,8 @@ final class AppStore: NSObject, ObservableObject {
         ruleAvailable: @escaping () -> Bool,
         onCommittedAutomaticDisable: @escaping (_ post: (activeCount: Int, labels: [String], leaseGeneration: UInt64, ownershipGeneration: UInt64, acScopedCount: Int), _ ok: Bool, _ confirmed: Bool, _ ruleAvailable: Bool) -> Void,
         onSkippedAutomaticDisable: @escaping (_ latest: (labels: [String], generation: UInt64, acScopedCount: Int), _ ruleAvailable: Bool) -> Void,
-        onDirectCompleted: @escaping (_ on: Bool, _ ok: Bool, _ confirmed: Bool) -> Void
+        onDirectCompleted: @escaping (_ on: Bool, _ ok: Bool, _ confirmed: Bool) -> Void,
+        postEnableDeclineReason: (() -> String?)? = nil
     ) {
         let isAutomaticNonSafetyDisable = !on && (disableReason == .cli || disableReason == .timer || disableReason == .schedule || disableReason == .lidOpened || disableReason == .wakeHold)
         let expectedOwnershipGen = cliServer.currentOwnershipGeneration()
@@ -5588,18 +5775,19 @@ final class AppStore: NSObject, ObservableObject {
             }
             if on {
                 if let abortRes = wakeAdmissionCheck?() {
-                    abortWake(abortRes, log: "🔌 Refused AC-scoped SleepDisabled enable before watchdog arming: \(abortRes)"); return
+                    abortWake(abortRes, log: "🔌 Refused wake-scoped SleepDisabled enable before watchdog arming: \(abortRes)"); return
                 }
                 let armed = armWatchdog()
                 if requireWatchdog && !armed {
                     abortWake(.declined("watchdog_unavailable"), log: "🛡️ Refused unattended SleepDisabled enable: watchdog arming failed"); return
                 }
                 if requireConfirmedAC && !isConfirmedOnAC() {
-                    abortWake(.declined("ac_lost_before_enable"), log: "🔌 Refused AC-scoped SleepDisabled enable: AC power not confirmed before enable"); return
+                    let abortRes = wakeAdmissionCheck?() ?? .declined("ac_lost_before_enable")
+                    abortWake(abortRes, log: "🔌 Refused wake-scoped SleepDisabled enable: power gate failed before enable (\(abortRes))"); return
                 }
-                // Recheck both window bounds, current admission ID, AC, battery, and thermal AFTER watchdog arming and AC check, immediately before mutator.
+                // Recheck both window bounds, current admission ID, power verdict, battery, and thermal AFTER watchdog arming and AC check, immediately before mutator.
                 if let abortRes = wakeAdmissionCheck?() {
-                    abortWake(abortRes, log: "🔌 Refused AC-scoped SleepDisabled enable after watchdog arming: \(abortRes)"); return
+                    abortWake(abortRes, log: "🔌 Refused wake-scoped SleepDisabled enable after watchdog arming: \(abortRes)"); return
                 }
             }
             if isAutomaticNonSafetyDisable {
@@ -5615,10 +5803,13 @@ final class AppStore: NSObject, ObservableObject {
             }
             let res = performSetSleepDisabled(on)
             if on && requireConfirmedAC {
-                let scopeOK = isConfirmedOnAC() && (postEnableScopeCheck?() ?? true)
-                if res.ok && !scopeOK {
+                let postDecline: String? = {
+                    if let reasonFn = postEnableDeclineReason { return reasonFn() }
+                    return (isConfirmedOnAC() && (postEnableScopeCheck?() ?? true)) ? nil : "ac_lost_during_enable"
+                }()
+                if res.ok, let declineReason = postDecline {
                     let rb = performSetSleepDisabled(false)
-                    abortWake(.declined("ac_lost_during_enable"), confirmed: rb.ok || rb.confirmedEnabled, log: "🔌 AC power or admission lost during AC-scoped SleepDisabled enable; rolling back immediately")
+                    abortWake(.declined(declineReason), confirmed: rb.ok || rb.confirmedEnabled, log: "🔌 Wake scope lost during SleepDisabled enable (\(declineReason)); rolling back immediately")
                     return
                 }
                 if !res.ok {
@@ -5692,7 +5883,7 @@ final class AppStore: NSObject, ObservableObject {
                 fx.append(contentsOf: StayLidCore.reduce(&next, event: .hardwareSampled(battery: battery, thermal: thermal, confirmedAC: confirmedAC, lidClosed: lid, clamshellCausesSleep: causes, ruleAvailable: rule), now: nowEpoch, lingerNow: monoNow))
             }
             switch event {
-            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed:
+            case .enableCompleted, .disableCompleted, .disableSkippedDueToAdmission, .setBatteryThreshold, .setThermalGuard, .setAllowScheduledWakeOnBattery, .restoreRetryFired, .disableRetryFired, .powerOffGraceElapsed:
                 let snap = Power.powerSnapshot()
                 applySample(battery: snap.battery, thermal: sampledThermal, confirmedAC: snap.confirmedAC, lid: Power.lidClosed, causes: Power.clamshellCausesSleep, rule: Privileged.anyRuleAvailable)
             case .cliLeaseChanged(let count, _, _, _, _) where count > 0 && !next.isOn && !next.isBusy:
@@ -5740,6 +5931,8 @@ final class AppStore: NSObject, ObservableObject {
             admittedWakeRecordID = nil
             if isRequestDisable { wakeCoordinator.cancelActiveHoldTimer() }
             else if let prevID = prevID { wakeCoordinator.invalidateActiveHold(forID: prevID) }
+        } else if state.wakeHoldActive && !state.confirmedAC {
+            wakeCoordinator.clampActiveHoldForBatteryIfNeeded()
         }
         switch event {
         case .enableCompleted(let ok, _):
@@ -5816,6 +6009,7 @@ final class AppStore: NSObject, ObservableObject {
         if let dl = state.deadline { defaults.set(dl, forKey: "autoOffDeadline"); defaults.set(state.timerTotalDuration, forKey: "autoOffTotalDuration") }
         else { defaults.removeObject(forKey: "autoOffDeadline"); defaults.removeObject(forKey: "autoOffTotalDuration") }
         defaults.set(state.batteryThreshold, forKey: "batteryThreshold"); defaults.set(state.thermalGuardEnabled, forKey: "thermalGuardEnabled")
+        sb(state.allowScheduledWakeOnBattery, "allowScheduledWakeOnBattery")
         defaults.set(state.unplugReminderEnabled, forKey: "unplugReminderEnabled"); defaults.set(state.lockOnLidClose, forKey: "lockOnLidClose")
         defaults.set(state.keepDisplayAwakeWhileOpen, forKey: "keepDisplayAwakeWhileOpen")
         defaults.set(state.schedule.enabled, forKey: "scheduleEnabled"); defaults.set(state.schedule.startMinute, forKey: "scheduleStartMinute")
@@ -5928,22 +6122,39 @@ final class AppStore: NSObject, ObservableObject {
             }()
             let capturedWakeRecord = isWakeHoldEnable ? pendingWakeEnable?.record : nil
             let capturedThreshold = state.batteryThreshold
+            let capturedAllowBattery = state.allowScheduledWakeOnBattery
             let wakePreCheck: (() -> ScheduledWakeCoordinator.WakeAdmissionResult?)? = isWakeHoldEnable ? { [weak self] in
                 guard let self = self, let rec = capturedWakeRecord else { return .declined("cancelled_before_enable") }
                 let snap = Power.powerSnapshot()
-                guard snap.confirmedAC else { return .declined("ac_lost_before_enable") }
-                if capturedThreshold > 0 && snap.battery == nil { return .declined("battery_unavailable") }
-                let therm = Power.wakeThermalLevel
-                if therm.rawValue > ThermalLevel.fair.rawValue { return .declined("thermal_\(therm)") }
+                if let declined = Self.evaluateWakePreEnableCheck(
+                    snap: snap,
+                    allowOnBattery: capturedAllowBattery,
+                    batteryThreshold: capturedThreshold,
+                    thermal: Power.wakeThermalLevel
+                ) {
+                    return declined
+                }
                 return self.checkWakeAdmissionWindow(rec, cancelledReason: "cancelled_before_enable")
             } : nil
             let postScopeCheck: (() -> Bool)? = isWakeHoldEnable ? { [weak self] in
                 guard let self = self, let rec = capturedWakeRecord else { return false }
                 guard self.wakeCoordinator.isCurrentActiveWake(rec.id) else { return false }
-                let snap = Power.powerSnapshot()
-                guard snap.confirmedAC else { return false }
-                if capturedThreshold > 0 && snap.battery == nil { return false }
-                return Power.wakeThermalLevel != .critical
+                return Self.evaluateWakePostEnableDecline(
+                    snap: Power.powerSnapshot(),
+                    allowOnBattery: capturedAllowBattery,
+                    batteryThreshold: capturedThreshold,
+                    thermal: Power.wakeThermalLevel
+                ) == nil
+            } : nil
+            let postDeclineCheck: (() -> String?)? = isWakeHoldEnable ? { [weak self] in
+                guard let self = self, let rec = capturedWakeRecord else { return "cancelled_during_enable" }
+                guard self.wakeCoordinator.isCurrentActiveWake(rec.id) else { return "cancelled_during_enable" }
+                return Self.evaluateWakePostEnableDecline(
+                    snap: Power.powerSnapshot(),
+                    allowOnBattery: capturedAllowBattery,
+                    batteryThreshold: capturedThreshold,
+                    thermal: Power.wakeThermalLevel
+                )
             } : nil
             Self.executeSetSleepDisabledEffect(
                 on: on,
@@ -5959,6 +6170,15 @@ final class AppStore: NSObject, ObservableObject {
                 workQueue: workQueue,
                 acquireEffectOwner: { [weak self] in self },
                 armWatchdog: { [weak self] in self?.watchdog.arm() ?? false },
+                isConfirmedOnAC: {
+                    let snap = Power.powerSnapshot()
+                    return StayLidState.wakePowerVerdict(
+                        confirmedAC: snap.confirmedAC,
+                        allowOnBattery: capturedAllowBattery,
+                        batteryThreshold: capturedThreshold,
+                        battery: snap.battery
+                    ).permitted
+                },
                 performSetSleepDisabled: { flag in
                     let r = Privileged.setSleepDisabledWithOutcome(flag)
                     return (r.ok, r.sleepConfirmedEnabled)
@@ -5987,7 +6207,8 @@ final class AppStore: NSObject, ObservableObject {
                     if flag && ok && self.state.unplugReminderEnabled {
                         self.requestNotificationAuthIfNeeded()
                     }
-                }
+                },
+                postEnableDeclineReason: postDeclineCheck
             )
         case .syncDisableSleepOnExit(let interactive):
             persistState()

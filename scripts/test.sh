@@ -73,7 +73,12 @@ digest_default_src = (root / "Sources/WakeHelperDigestDefault.swift").read_text(
 if not re.search(r"static\s+let\s+expectedSHA256\s*:\s*String\?\s*=\s*nil\b", digest_default_src):
     sys.exit("Sources/WakeHelperDigestDefault.swift must declare `static let expectedSHA256: String? = nil`")
 
-print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core & helper imports, nil digest default): PASS")
+app_src = (root / "Sources/StayLid.swift").read_text(encoding="utf-8")
+bat_wake_dispatches = re.findall(r"\.setAllowScheduledWakeOnBattery\s*\(", app_src)
+if len(bat_wake_dispatches) != 1:
+    sys.exit(f"Sources/StayLid.swift must dispatch .setAllowScheduledWakeOnBattery(...) in exactly 1 place; found {len(bat_wake_dispatches)}")
+
+print(f"0. Static Guards (Info.plist v{version}, en/zh parity, README sync, pure-core & helper imports, nil digest default, single battery-wake dispatch): PASS")
 EOF
 
 # Layer 0b: Compile host-arch wake helper, enforce otool/nm stakes & unprivileged exit 77 check (v1.5.0 spec B12.5-B12.6)

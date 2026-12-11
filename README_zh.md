@@ -173,7 +173,7 @@ staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
 staylid lease release --key "agent-turn" --incarnation "<token>"
 staylid lease list --json
 
-# [实验性功能] 预约硬件 RTC 唤醒，插电时才启动保活（模式 1 每次操作需要管理员授权；可选模式 2 免密）
+# [实验性功能] 预约硬件 RTC 唤醒，默认仅插电时启动保活（模式 1 每次操作需要管理员授权；可选模式 2 免密）
 staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
 staylid wake --in 4h30m --hold 5m --label "nightly-build"
 staylid wake list --json
@@ -284,12 +284,12 @@ staylid version
 
 休眠、定时、电量/仅插电、过热保护、主动息屏、拔电提醒、合盖锁屏、一次性开盖关、每日日程、CLI 租约所有权、会话摘要、URL 解析、快捷键校验与背光决策全部收口在零 IO 的纯函数核心（`Sources/StayLidCore.swift`）中，并在每次构建前自动校验：
 
-- **135** 项确定性回归检查（`S1`–`S134`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4 实验性仅插电定时唤醒保活/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
-- **25,000** 组固定种子随机轨迹覆盖 **79** 条步进不变量（I1–I79），另有纯函数与历史缺陷属性测试（B1–B63）。B63 含 5,000 组多时区日程及指定时刻差分测试，前 1,000 组另做时长与标签校验。
-- 四层多核 BFS 模型检验（3A–3D，共 **2,647,204 个抽象状态 / 164,500,672 次状态转移**）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i79)。
-- **60** 项离线壳层与安全集成校验（涵盖原有 53 项校验，以及 v1.5.0 新增的独立 root 唤醒 Helper 构建与链接校验、严格 UTF-8 参数与 `SUDO_UID` 校验、纯 CoreFoundation `CFArray?` 解码与取消后置条件、`RuleState` 与双模式后端路由/退出码映射、逐字节一致安装/卸载脚本 `/bin/sh -n` + `visudo -cf`、离线参数化 `WakeHelperVerifier` 及使用向导/升级卡判定 Check 54–60）
+- **146** 项确定性回归检查（`S1`–`S145`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4/v1.5 实验性插电与可选电池定时唤醒保活/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
+- **25,000** 组固定种子随机轨迹覆盖 **85** 条步进不变量（I1–I85），另有纯函数与历史缺陷属性测试（B1–B63）。B63 含 5,000 组多时区日程及指定时刻差分测试，前 1,000 组另做时长与标签校验。
+- 四层多核 BFS 模型检验（3A–3D，共 **2,940,936 个抽象状态 / 174,123,816 次状态转移**）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i85)。
+- **61** 项离线壳层与安全集成校验（涵盖原有 53 项校验，以及 v1.5.0 新增的独立 root 唤醒 Helper 构建与链接校验、严格 UTF-8 参数与 `SUDO_UID` 校验、纯 CoreFoundation `CFArray?` 解码与取消后置条件、`RuleState` 与双模式后端路由/退出码映射、逐字节一致安装/卸载脚本 `/bin/sh -n` + `visudo -cf`、离线参数化 `WakeHelperVerifier`、使用向导/升级卡判定，以及可选电池唤醒的令牌/工作队列/30 分钟电池保活上限/`STATUS JSON`/严格默认值加载/`StayLidState` 布局校验 Check 54–61）
 
-以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。79 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)** 与 **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)**。
+以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。85 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)** 与 **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)**。
 
 ### 已知限制与安全提示
 
@@ -297,7 +297,7 @@ staylid version
 - **看门狗适用范围**：按需拉起的 `--watchdog` 子进程会在主进程崩溃或遭遇 `kill -9` 时执行 `/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0` 恢复正常休眠，并尝试恢复被调暗的屏幕亮度（前提是免密规则仍然有效）。但若辅助进程同时被结束（例如 `killall -9 StayLid` 会因同名一并杀掉两者），或遇到内核崩溃、强制断电，看门狗无法生效；此时重新打开 StayLid 或执行 `sudo pmset -a disablesleep 0` 即可恢复。已保存的可恢复手动开启选择会保留，下次启动会自动继续运行（定时已过期或触发电量/温控保护时除外）。
 - **低电量强制开启行为**：低电量保护仅在 StayLid 运行期间生效；若在电量不高于阈值时手动点击「仍然开启」，本次将暂时跳过自动暂停，直到接通电源或电量回到阈值以上。
 - **私有系统框架说明**：合盖与开盖息屏依赖苹果私有框架 `DisplayServices`，可选的「合盖立即锁屏」依赖 `login.framework` 中的 `SACLockScreenImmediate`。若未来 macOS 版本变更接口，StayLid 仍会保持电脑不休眠，并在亮度接口不可用时给出提示、在锁屏接口不可用时自动隐藏该开关。
-- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过独立、非 setuid、零 Foundation 依赖的 root 助手 `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` 写入绝对 UTC `kIOPMAutoWakeOrPowerOn`（唤醒或开机）事件（绝不使用 `pmset relative wake`，也绝不以 root 身份运行 `StayLid.app`）。**模式 1（默认）** 保持免密规则仅限 `pmset -a disablesleep 0/1`（零 sudoers 扩展），每次预约或取消均请求管理员确认；**模式 2（显式可选）** 在 `/etc/sudoers.d/staylid-<uid>` 中使用 `NOSETENV:` 与 `sha256:` 绑定该助手，开启后当前账户下运行的任何程序均可免密预约或取消 StayLid 唤醒或开机事件（若助手或规则摘要过旧则直接失败关闭，绝不退回弹窗）。强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），开启 `SleepDisabled` 前必须同时满足明确接通交流电源（`kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源）、温度为 `nominal`/`fair`、看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言。普通系统唤醒或 Mac 已经醒着时，也可能在预约窗口内启动保活。StayLid 无法判定唤醒是否由 RTC 触发。硬件可能在电池供电时唤醒，此时 StayLid 会拒绝保活。整个 `--hold` 与继承的命令行租约期间会持续校验插电状态，并在拔电、电源未知、温控触发、保活到期、取消或撤销时立即收回继承的仅插电租约。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在完成 `docs/VERIFICATION.md` §4 中 9 项真机 Apple Silicon RTC 实测与 9 项 root 助手真机检查并记录证据前始终标注为 `[实验性功能]`。
+- **实验性硬件 RTC 定时唤醒（`staylid wake`，`[实验性功能]`）**：通过独立、非 setuid、零 Foundation 依赖的 root 助手 `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` 写入绝对 UTC `kIOPMAutoWakeOrPowerOn`（唤醒或开机）事件（绝不使用 `pmset relative wake`，也绝不以 root 身份运行 `StayLid.app`）。**模式 1（默认）** 保持免密规则仅限 `pmset -a disablesleep 0/1`（零 sudoers 扩展），每次预约或取消均请求管理员确认；**模式 2（显式可选）** 在 `/etc/sudoers.d/staylid-<uid>` 中使用 `NOSETENV:` 与 `sha256:` 绑定该助手，开启后当前账户下运行的任何程序均可免密预约或取消 StayLid 唤醒或开机事件（若助手或规则摘要过旧则直接失败关闭，绝不退回弹窗）。强制校验预约范围（`+2m`..`+30d`）、保活时长（`1m`..`60m`，默认 `5m`；电池供电时单次保活上限 `30m`）、单用户配额（最多 `8` 个活跃唤醒）与整机事件余量（`< 900`）；仅在目标时刻 `[-5s, +90s]` 窄窗口内单次消费（超时标记为 `missed`），**默认仅在插电时生效**（要求明确接通交流电源 `kIOPSACPowerValue`，拒绝电池或未知 `nil` 电源），除非你在「设置 → 自动化」关闭**仅插电时生效**（关闭后仅在电量保护未设为仅插电、电量高于 `max(低电量阈值, 20%)` 且温度为 `nominal`/`fair` 时允许电池唤醒，未知电源仍失败关闭）；开启 `SleepDisabled` 前还必须满足看门狗已拉起，以及 10 秒操作系统限时 `kIOPMAssertNetworkClientActive` 桥接断言。普通系统唤醒或 Mac 已经醒着时，也可能在预约窗口内启动保活。StayLid 无法判定唤醒是否由 RTC 触发。硬件可能在电池供电时唤醒，此时 StayLid 默认会拒绝保活（除非你已在设置中关闭「仅插电时生效」）。整个 `--hold` 与继承的命令行租约期间会持续校验供电与温控条件，并在条件不满足、保活到期、取消或撤销时立即收回继承的唤醒作用域租约。**系统边界说明**：开启文件保险箱（FileVault）完全关机后（`poweron`）会停在启动前解锁界面，用户会话与 `StayLid.app` 无法运行；已注销（LoginWindow）状态下硬件会唤醒但用户态 `StayLid.app` 不会运行；已登录锁屏状态下后台进程可运行，但触控 ID、需解锁的钥匙串项与图形弹窗不可用，且 Wi-Fi/VPN 重连通常需要 3–15 秒。该功能在完成 `docs/VERIFICATION.md` §4 中 13 项真机 Apple Silicon RTC 实测与 9 项 root 助手真机检查并记录证据前始终标注为 `[实验性功能]`。
 - **外接显示器合盖模式**：合盖并外接显示器时，若 macOS 已自行关闭内建屏幕，StayLid 不会干预背光亮度。
 
 ---
@@ -340,12 +340,12 @@ StayLid/
 │   └── bench.sh                       # 只读真机 CPU、内存与空闲唤醒采集脚本
 ├── tests/
 │   └── verify/
-│       ├── main.swift                 # 135 项回归检查、25k 随机序列、B1–B63 属性、I1–I79 与 3A–3D 多核 BFS 检验
-│       └── shell_checks.swift         # 60 项壳层、唤醒 Helper/校验器/脚本、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
+│       ├── main.swift                 # 146 项回归检查、25k 随机序列、B1–B63 属性、I1–I85 与 3A–3D 多核 BFS 检验
+│       └── shell_checks.swift         # 61 项壳层、唤醒 Helper/校验器/脚本/电池唤醒、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、实验性定时唤醒、JSON 状态、Hook 与 URL 自动化指南
 │   ├── QUALITY_CHALLENGE.md           # 热路径性能基准、结构化精简、历史缺陷属性化与隐式不变量验证报告
-│   ├── VERIFICATION.md                # 79 条不变量、3A–3D 边界、真机毕业矩阵与历史缺陷记录
+│   ├── VERIFICATION.md                # 85 条不变量、3A–3D 边界、真机毕业矩阵与历史缺陷记录
 │   ├── benchmarks-v1.4.0-{light,dark}.svg
 │   ├── wordmark-{light,dark}.svg      # StayLid 官方浅/深色矢量字标
 │   ├── showcase-{en,zh}-{light,dark}.png

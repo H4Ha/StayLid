@@ -132,8 +132,8 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
 | `staylid lease renew --key K --incarnation TOK [--ttl DUR] [--json]` | Extend sliding TTL within hard cap (`--id`/`--token` aliases) | `0` renewed, `1` error, `2` usage |
 | `staylid lease release --key K --incarnation TOK` | Release matching incarnation (`--id`/`--token` aliases) | `0` released/noop, `1` error, `2` usage |
 | `staylid lease list [--json]` | List active socket & keyed leases | `0` ok, `1` error, `2` usage |
-| `staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake at an explicit-timezone ISO-8601 instant (admin prompt per call in Mode 1, none in opt-in Mode 2; horizon `+2m`..`+30d`, hold `1m`..`60m`, max `8` active/UID) | `0` scheduled, `1` error/cancelled, `2` usage |
-| `staylid wake --in <dur> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule AC-scoped RTC wake after `<dur>` (e.g. `4h30m`, `2d`; horizon `+2m`..`+30d`, hold `1m`..`60m`) | `0` scheduled, `1` error/cancelled, `2` usage |
+| `staylid wake --at <ISO8601> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule RTC wake at an explicit-timezone ISO-8601 instant (plugged-in by default; admin prompt per call in Mode 1, none in opt-in Mode 2; horizon `+2m`..`+30d`, hold `1m`..`60m` [capped at `30m` on battery], max `8` active/UID) | `0` scheduled, `1` error/cancelled, `2` usage |
+| `staylid wake --in <dur> [--hold 5m] [--label NAME] [--json]` | `[Experimental]` Schedule RTC wake after `<dur>` (e.g. `4h30m`, `2d`; plugged-in by default; horizon `+2m`..`+30d`, hold `1m`..`60m` [capped at `30m` on battery]) | `0` scheduled, `1` error/cancelled, `2` usage |
 | `staylid wake list [--json]` | `[Experimental]` List scheduled wakes reconciled with read-only `IOPMCopyScheduledPowerEvents()` (does not auto-launch) | `0` ok, `1` error, `2` usage |
 | `staylid wake cancel <id \| --all> [--json]` | `[Experimental]` Cancel one or all scheduled wakes for the current UID (admin prompt per wake in Mode 1, none in opt-in Mode 2; does not auto-launch) | `0` cancelled, `1` error, `2` usage |
 | `staylid version` | Print `StayLid <version>` | `0` |
@@ -161,6 +161,7 @@ Use direct control only when the user explicitly asks to toggle StayLid, set a t
   "disable_recovery": null,
   "coverage_incomplete": false,
   "safety_pause": null,
+  "scheduled_wake_allow_battery": false,
   "lid_closed": true,
   "clamshell_causes_sleep": true,
   "rule_available": true,
@@ -197,17 +198,18 @@ Optional keys when active:
 - `timer_remaining_sec`: integer seconds remaining on a manual timer (or `null`).
 - `disable_recovery`: `{ "reason": "cli", "attempt": 1, "retry_in_sec": 2 }` when an automatic disable failed after all owners left and StayLid is executing bounded backoff retries (never silently promoted to `user_held: true`).
 - `coverage_incomplete`: active-lease snapshot boolean (`true` if any active watch lease found an eligible process beyond 256, encountered a `libproc` enumeration error, or lost process-watch coverage to a `kqueue` error); the affected active lease entry in `leases` (and `staylid lease list --json`) also includes `"coverage_incomplete": true`.
-- `owners.wake_hold`: `true` while an AC-scoped scheduled wake hold is active. Any CLI lease acquired while only a wake hold owns awake state inherits `"ac_scoped": true` and is revoked immediately if AC power is lost or becomes unknown, or when the wake hold expires, is cancelled, or is revoked.
+- `owners.wake_hold`: `true` while a scheduled wake hold is active. Any CLI lease acquired while only a wake hold owns awake state inherits `"ac_scoped": true` (tied to the scheduled-wake hold; key name kept for compatibility) and is revoked when power/thermal rules fail or when the wake hold expires, is cancelled, or is revoked.
+- `scheduled_wake_allow_battery`: read-only boolean (`false` by default) reflecting whether the user turned off **Only while plugged in** for Scheduled Wakes in **Settings → Automation** (cannot be changed via CLI, socket, or `staylid://` URL).
 - `scheduled_wakes`: array of `[Experimental]` scheduled wake records for the current UID (`id`, `target_epoch_sec`, `target_iso8601`, `hold_sec`, `label`, `owner`, `status`: `pending_add|scheduled|pending_cancel|reserved|fired|missed|declined|cancelled`, `reason`, `created_at`, `resolved_at`, `os_present`).
 
 ### [Experimental] Hardware RTC Scheduled Wake (`staylid wake`)
 
-> **Experimental Status:** `staylid wake` remains explicitly marked **`[Experimental]`** in v1.5.0 until recorded real-hardware Apple Silicon evidence covers all 9 hardware RTC cases and 9 live root helper checks in `docs/VERIFICATION.md` §4. It runs through a standalone, non-setuid, Foundation-free root helper installed at `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` (never `pmset relative wake`, never running `StayLid.app` as root):
+> **Experimental Status:** `staylid wake` remains explicitly marked **`[Experimental]`** in v1.5.0 until recorded real-hardware Apple Silicon evidence covers all 13 hardware RTC cases and 9 live root helper checks in `docs/VERIFICATION.md` §4. It runs through a standalone, non-setuid, Foundation-free root helper installed at `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` (never `pmset relative wake`, never running `StayLid.app` as root):
 > - **Mode 1 (default):** Leaves `/etc/sudoers.d/staylid-<uid>` completely unchanged (`pmset -a disablesleep 0/1` only — zero sudoers expansion) and asks for administrator confirmation on each schedule or cancel.
 > - **Mode 2 (explicit opt-in in Setup Guide or Settings → Automation):** Pins `/Library/PrivilegedHelperTools/io.github.h4ha.staylid.wake-helper` by exact path, SHA-256 digest, `NOSETENV:`, 10-digit epoch glob, and literal UID in `/etc/sudoers.d/staylid-<uid>`, allowing unattended `sudo -n` scheduling/cancellation (fail-closed without modal fallback if the digest or rule is outdated). When Mode 2 is on, **any program running under this account** — not only StayLid — can schedule and cancel StayLid wake-or-power-on events (`+2m`..`+30d`, up to `8` active per account) without a password.
 
 ```bash
-# Schedule an AC-scoped wake at an explicit-timezone ISO-8601 instant or relative duration
+# Schedule a hardware RTC wake (plugged-in by default) at an explicit-timezone ISO-8601 instant or relative duration
 staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
 staylid wake --in 4h30m --hold 5m --label "nightly-build"
 
@@ -219,9 +221,9 @@ staylid wake cancel wake-1a2b3c4d5e6f
 staylid wake cancel --all
 ```
 
-- **Bounds & quotas:** Horizon `+2m` (`120s`) to `+30d` (`2,592,000s`); `--hold` `1m` (`60s`) to `60m` (`3600s`, default `5m`); max `8` active `.scheduled` wakes per UID (`owner` is always derived from peer UID `io.github.h4ha.staylid.uid.<uid>`, never client-supplied); machine-wide headroom guard `< 900` total OS power events.
-- **Single-consume narrow window (`[-5s, +90s]`):** Evaluated from either a `wallDeadline` timer or `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`). Each `.scheduled` record is consumed at most once via atomic disk persistence before acting; events past `+90s` are marked `missed` rather than firing hours late. A hold can start during an ordinary system wake or while the Mac is already awake. StayLid cannot attribute the wake to the RTC event. The hardware may wake on battery, where StayLid declines the hold.
-- **Fail-closed AC-scoped hold:** Declines (recording `status: "declined"` and leaving `SleepDisabled` untouched) if positive AC power (`kIOPSACPowerValue`) is not confirmed (rejecting battery AND unknown `providing == nil`), battery is unreadable when threshold > 0, thermal state is `serious` or `critical`, sudoers rule is missing, crash-recovery watchdog fails to arm, or the OS-bounded 10s `kIOPMAssertNetworkClientActive` DarkWake bridge fails. Continuous AC checks revoke both the wake hold and any inherited `ac_scoped` CLI leases immediately on unplug, unknown power source, thermal trip, hold expiry, manual Off, or exit.
+- **Bounds & quotas:** Horizon `+2m` (`120s`) to `+30d` (`2,592,000s`); `--hold` `1m` (`60s`) to `60m` (`3600s`, default `5m`; capped at `30m` when running on battery); max `8` active `.scheduled` wakes per UID (`owner` is always derived from peer UID `io.github.h4ha.staylid.uid.<uid>`, never client-supplied); machine-wide headroom guard `< 900` total OS power events.
+- **Single-consume narrow window (`[-5s, +90s]`):** Evaluated from either a `wallDeadline` timer or `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`). Each `.scheduled` record is consumed at most once via atomic disk persistence before acting; events past `+90s` are marked `missed` rather than firing hours late. A hold can start during an ordinary system wake or while the Mac is already awake. StayLid cannot attribute the wake to the RTC event. The hardware may wake on battery, where StayLid declines the hold unless the user turned off **Only while plugged in** in **Settings → Automation**.
+- **Plugged-in by default & fail-closed guards:** By default (**Only while plugged in** on), declines (recording `status: "declined"` and leaving `SleepDisabled` untouched) unless positive AC power (`kIOPSACPowerValue`) is confirmed (rejecting battery AND unknown `providing == nil`). If the user explicitly turns off **Only while plugged in** in **Settings → Automation**, battery wakes are permitted only when internal battery is active (`onBattery == true`), Low-Battery Pause is not Plugged-in Only (`on_battery_ac_only`), charge is strictly above `max(batteryThreshold, 20%)` (`low_battery`), battery is readable (`battery_unavailable`), thermal pressure is `nominal` or `fair`, sudoers rule is present, crash-recovery watchdog arms, and the OS-bounded 10s `kIOPMAssertNetworkClientActive` DarkWake bridge succeeds (unknown power sources still fail closed with `unknown_power_source`). Continuous power and thermal checks revoke both the wake hold and any inherited `ac_scoped` CLI leases when limits are crossed (`.serious` or `.critical` on battery; `.critical` on AC), or on hold expiry, manual Off, or exit.
 - **Documented macOS readiness boundaries:**
   - **FileVault full shutdown (`poweron`):** Hard OS limit — macOS stops at pre-boot unlock; no user session or `StayLid.app` runs (hardware power-on still occurs).
   - **Logged-out session (LoginWindow):** Hard OS limit — hardware wake occurs, but no user-session `StayLid.app` runs.

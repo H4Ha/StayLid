@@ -6195,6 +6195,130 @@ enum ShellChecks {
                    onboardOK && upgradeOK && promptsOK && urlGuardOK && recoveryOK)
         }
 
+        // Check 61: Opt-in battery-allowed scheduled wake (verdict-to-token mapping, work-queue pre/post checks, D-B1 30m battery hold cap, StatusJSON field, strict defaults load & StayLidState size unchanged)
+        do {
+            let bat60 = BatteryReading(onBattery: true, percent: 60)
+            let bat20 = BatteryReading(onBattery: true, percent: 20)
+            let batAC = BatteryReading(onBattery: false, percent: 100)
+            let provBat = kIOPSBatteryPowerValue as String
+            let provAC = kIOPSACPowerValue as String
+
+            // 1. Verdict-to-token mapping (flag-off byte-identical + flag-on new tokens)
+            let vFlagOffBat = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: false, batteryThreshold: 20, battery: bat60)
+            let vFlagOffUnk = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: false, batteryThreshold: 20, battery: nil)
+            let vFlagOnBatOK = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: true, batteryThreshold: 20, battery: bat60)
+            let vFlagOnLow = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: true, batteryThreshold: 20, battery: bat20)
+            let vFlagOnACOnly = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: true, batteryThreshold: 100, battery: bat60)
+            let vFlagOnNil = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: true, batteryThreshold: 0, battery: nil)
+            let vFlagOnUnk = StayLidState.wakePowerVerdict(confirmedAC: false, allowOnBattery: true, batteryThreshold: 0, battery: batAC)
+            let vAC = StayLidState.wakePowerVerdict(confirmedAC: true, allowOnBattery: false, batteryThreshold: 20, battery: batAC)
+            let tokensOK = vAC == .ac && vFlagOffBat == .notAllowedOnBattery && vFlagOffUnk == .notAllowedOnBattery
+                && vFlagOnBatOK == .battery && vFlagOnLow == .lowBattery && vFlagOnACOnly == .acOnlyLimit
+                && vFlagOnNil == .batteryUnavailable && vFlagOnUnk == .unknownPowerSource
+                && ScheduledWakeCoordinator.declineToken(for: vAC, providing: provAC, battery: batAC) == nil
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOnBatOK, providing: provBat, battery: bat60) == nil
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOffBat, providing: provBat, battery: bat60) == "on_battery"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOffUnk, providing: nil, battery: nil) == "unknown_power_source"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOffBat, providing: provBat, battery: bat60, lostPhase: "ac_lost_before_enable") == "ac_lost_before_enable"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOffBat, providing: provBat, battery: bat60, lostPhase: "ac_lost_during_enable") == "ac_lost_during_enable"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOnLow, providing: provBat, battery: bat20, lostPhase: "ac_lost_during_enable") == "low_battery"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOnACOnly, providing: provBat, battery: bat60, lostPhase: "ac_lost_during_enable") == "on_battery_ac_only"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOnNil, providing: nil, battery: nil, lostPhase: "ac_lost_during_enable") == "battery_unavailable"
+                && ScheduledWakeCoordinator.declineToken(for: vFlagOnUnk, providing: nil, battery: batAC, lostPhase: "ac_lost_during_enable") == "unknown_power_source"
+
+            // 2. Work-queue pre & post checks with battery snapshots
+            let snapBat60 = (battery: bat60 as BatteryReading?, confirmedAC: false, providing: provBat as String?)
+            let snapBat20 = (battery: bat20 as BatteryReading?, confirmedAC: false, providing: provBat as String?)
+            let snapNil = (battery: nil as BatteryReading?, confirmedAC: false, providing: nil as String?)
+            let snapUnk = (battery: batAC as BatteryReading?, confirmedAC: false, providing: nil as String?)
+            let snapAC = (battery: batAC as BatteryReading?, confirmedAC: true, providing: provAC as String?)
+            let workQueueOK = AppStore.evaluateWakePreEnableCheck(snap: snapBat60, allowOnBattery: false, batteryThreshold: 20, thermal: .nominal) == .declined("ac_lost_before_enable")
+                && AppStore.evaluateWakePreEnableCheck(snap: snapBat60, allowOnBattery: true, batteryThreshold: 20, thermal: .nominal) == nil
+                && AppStore.evaluateWakePreEnableCheck(snap: snapBat60, allowOnBattery: true, batteryThreshold: 20, thermal: .serious) == .declined("thermal_serious")
+                && AppStore.evaluateWakePreEnableCheck(snap: snapBat20, allowOnBattery: true, batteryThreshold: 20, thermal: .nominal) == .declined("low_battery")
+                && AppStore.evaluateWakePreEnableCheck(snap: snapBat60, allowOnBattery: true, batteryThreshold: 100, thermal: .nominal) == .declined("on_battery_ac_only")
+                && AppStore.evaluateWakePreEnableCheck(snap: snapNil, allowOnBattery: true, batteryThreshold: 0, thermal: .nominal) == .declined("battery_unavailable")
+                && AppStore.evaluateWakePreEnableCheck(snap: snapUnk, allowOnBattery: true, batteryThreshold: 0, thermal: .nominal) == .declined("unknown_power_source")
+                && AppStore.evaluateWakePostEnableDecline(snap: snapBat60, allowOnBattery: false, batteryThreshold: 20, thermal: .nominal) == "ac_lost_during_enable"
+                && AppStore.evaluateWakePostEnableDecline(snap: snapBat60, allowOnBattery: true, batteryThreshold: 20, thermal: .fair) == nil
+                && AppStore.evaluateWakePostEnableDecline(snap: snapBat60, allowOnBattery: true, batteryThreshold: 20, thermal: .serious) == "thermal_serious"
+                && AppStore.evaluateWakePostEnableDecline(snap: snapAC, allowOnBattery: true, batteryThreshold: 20, thermal: .serious) == nil
+                && AppStore.evaluateWakePostEnableDecline(snap: snapAC, allowOnBattery: true, batteryThreshold: 20, thermal: .critical) == "thermal_critical"
+                && AppStore.evaluateWakePostEnableDecline(snap: snapBat20, allowOnBattery: true, batteryThreshold: 20, thermal: .nominal) == "low_battery"
+
+            // 3. Coordinator battery wake admission & D-B1 30-min battery hold cap
+            let capMathOK = ScheduledWakeCoordinator.effectiveHoldSeconds(holdSec: 3600, onBattery: true) == 1800
+                && ScheduledWakeCoordinator.effectiveHoldSeconds(holdSec: 3600, onBattery: false) == 3600
+                && ScheduledWakeCoordinator.effectiveHoldSeconds(holdSec: 600, onBattery: true) == 600
+            let batDir = NSTemporaryDirectory() + "sl-batwake-\(getpid())-\(UUID().uuidString.prefix(6))"
+            try? FileManager.default.createDirectory(atPath: batDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: batDir) }
+            var bwNow: TimeInterval = 1_800_000_000
+            let bwBackend = MockWakeSchedulerBackend(nowEpochSec: { Int64(bwNow) })
+            let bwBridge = DarkWakeBridgeAssertion(isConfirmedOnAC: { true }, createAssertion: { _ in (kIOReturnSuccess, 91) }, releaseAssertion: { _ in kIOReturnSuccess })
+            let bwCoord = ScheduledWakeCoordinator(
+                store: ScheduledWakeStore(fileURL: URL(fileURLWithPath: batDir).appendingPathComponent("w.json")),
+                backend: bwBackend,
+                bridge: bwBridge,
+                nowWallSec: { bwNow },
+                isConfirmedOnAC: { false },
+                providingPowerSource: { provBat },
+                batteryReading: { bat60 },
+                batteryThreshold: { 20 },
+                allowWakeOnBattery: { true },
+                thermalLevel: { .nominal },
+                ruleAvailable: { true },
+                armWatchdog: { true },
+                isAppBusyOrPaused: { false },
+                dispatchMain: { $0() }
+            )
+            bwCoord.onWakeHoldAdmitted = { _, done in done(.accepted) }
+            var coordCapOK = false
+            if case .success(let rec) = bwCoord.scheduleWake(targetEpochSec: Int64(bwNow) + 600, holdSec: 3600, label: "bat-cap") {
+                bwNow = Double(rec.targetEpochSec)
+                let outcomes = bwCoord.evaluateDueWakes()
+                if case .fired(let fired)? = outcomes.first, fired.id == rec.id, bwCoord.lastArmedHoldSeconds == 1800 {
+                    coordCapOK = true
+                }
+            }
+            bwCoord.stop()
+
+            // 4. StatusJSONBuilder scheduled_wake_allow_battery field (default false, true when enabled, alphabetical between safety_pause and scheduled_wakes)
+            var stOff = StayLidState()
+            let jsonOff = StatusJSONBuilder.encode(state: stOff, leases: [], admissionGeneration: 1, confirmedAC: true, now: 1000)
+            stOff.allowScheduledWakeOnBattery = true
+            let jsonOn = StatusJSONBuilder.encode(state: stOff, leases: [], admissionGeneration: 1, confirmedAC: true, now: 1000)
+            let orderOK: Bool = {
+                guard let rPause = jsonOff.range(of: "\"safety_pause\":"),
+                      let rBat = jsonOff.range(of: "\"scheduled_wake_allow_battery\":false"),
+                      let rWakes = jsonOff.range(of: "\"scheduled_wakes\":") else { return false }
+                return rPause.lowerBound < rBat.lowerBound && rBat.lowerBound < rWakes.lowerBound
+            }()
+            let statusJSONOK = orderOK
+                && jsonOn.contains("\"scheduled_wake_allow_battery\":true")
+                && jsonOn.contains("\"schema_version\":1")
+
+            // 5. Strict UserDefaults load (absent, false, non-Bool string -> false; true -> true)
+            let suiteName = "staylid.test.batwake.\(getpid()).\(UUID().uuidString.prefix(6))"
+            let ud = UserDefaults(suiteName: suiteName)!
+            ud.removePersistentDomain(forName: suiteName)
+            let loadAbsent = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
+            ud.set("true", forKey: "allowScheduledWakeOnBattery")
+            let loadString = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
+            ud.set(false, forKey: "allowScheduledWakeOnBattery")
+            let loadFalse = !AppStore.loadAllowScheduledWakeOnBattery(from: ud)
+            ud.set(true, forKey: "allowScheduledWakeOnBattery")
+            let loadTrue = AppStore.loadAllowScheduledWakeOnBattery(from: ud)
+            ud.removePersistentDomain(forName: suiteName)
+            let defaultsOK = loadAbsent && loadString && loadFalse && loadTrue
+
+            // 6. StayLidState memory layout unchanged (227 bytes size, 232 bytes stride)
+            let layoutOK = MemoryLayout<StayLidState>.size == 227 && MemoryLayout<StayLidState>.stride == 232
+
+            sCheck("Check 61: Battery-allowed wake verdict tokens, work-queue pre/post checks, D-B1 30m hold cap, StatusJSON field, strict defaults load & StayLidState size unchanged",
+                   tokensOK && workQueueOK && capMathOK && coordCapOK && statusJSONOK && defaultsOK && layoutOK)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }
