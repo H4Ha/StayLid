@@ -8169,8 +8169,8 @@ struct SettingsPage: View {
                                     title: L("Skip Password for Wakes", "预约定时唤醒免输密码"),
                                     tone: Pal.awake,
                                     subtitle: ruleMode2On
-                                        ? L("Any app under this account can schedule wake or power-on (2m–30d, up to 8)", "当前账户下任何程序均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）")
-                                        : L("Off: asks for your password each time a wake is scheduled", "关闭时：每次预约定时唤醒都会请你输入密码确认"),
+                                        ? L("Any app under this account can schedule or cancel wake or power-on (2m–30d, up to 8)", "当前账户下任何程序均可免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）")
+                                        : L("Off: asks for your admin password each time a wake is scheduled", "关闭时：每次预约定时唤醒都会请你输入密码确认"),
                                     busy: store.privilegedOpInProgress,
                                     divider: true
                                 ))
@@ -8292,7 +8292,7 @@ struct HelperUpgradeCard: View {
                         Text(L("Scheduled Wake Ready", "定时唤醒已就绪"))
                             .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
                         Text(passwordlessWake
-                             ? L("Any app under this account (including CLI & AI tools) can schedule wake or power-on events without a password (2m–30d, up to 8).", "当前账户下的命令行、AI 助手或任何程序均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                             ? L("Any app under this account (including CLI & AI tools) can schedule or cancel wake or power-on events without a password (2m–30d, up to 8).", "当前账户下的命令行、AI 助手或任何程序均可免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）。")
                              : L("Enabled. Each scheduled wake will ask for your admin password.", "已启用。之后每次预约定时唤醒都会请你输入密码确认。"))
                             .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -8330,7 +8330,7 @@ struct HelperUpgradeCard: View {
                             Text(L("Skip password when scheduling wakes", "预约唤醒时不再反复输密码"))
                                 .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
                             Text(passwordlessWake
-                                 ? L("On: CLI, AI tools, or any app under this account can schedule wake or power-on events without a password (2m–30d, up to 8).", "开启后：命令行、AI 助手或当前账户下的任何程序都能免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                                 ? L("On: CLI, AI tools, or any app under this account can schedule or cancel wake or power-on events without a password (2m–30d, up to 8).", "开启后：命令行、AI 助手或当前账户下的任何程序都能免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）。")
                                  : L("Off: asks for your admin password each time a wake is scheduled.", "关闭时：每次预约定时唤醒都会请你输入密码确认。"))
                                 .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                         }
@@ -8760,7 +8760,7 @@ struct OnboardingView: View {
                         Text(L("Skip password for scheduled wakes [Experimental]", "预约定时唤醒时免输密码 [实验性]"))
                             .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary).lineLimit(1)
                         Text(passwordlessWake
-                             ? L("On: any app under this account (including CLI & AI) can schedule wake or power-on without a password (2m–30d, up to 8).", "开启后：当前账户下任何程序（含命令行与 AI）均可免密预约唤醒或开机（2 分钟至 30 天，最多 8 条）。")
+                             ? L("On: any app under this account (incl. CLI & AI) can schedule/cancel wake or power-on without a password (2m–30d, up to 8).", "开启后：当前账户下任何程序（含命令行与 AI）均可免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）。")
                              : L("Off: asks for your admin password each time a wake is scheduled.", "关闭时：每次预约定时唤醒都会请你输入密码确认。"))
                             .font(.system(size: 10.5)).foregroundColor(Pal.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
