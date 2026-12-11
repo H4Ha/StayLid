@@ -5389,13 +5389,13 @@ final class AppStore: NSObject, ObservableObject {
         wakeCoordinator.isAppBusyOrPaused = { [weak self] in
             guard let s = self else { return true }
             return s.state.isPaused || s.state.terminating || s.state.uninstalled || s.state.isBusy
-                || s.state.pendingRestore != nil || s.state.hasAcScopedWakeOwnership
+                || s.state.pendingRestore != nil || s.state.wakeHoldActive || s.state.acScopedCliLeaseCount > 0
         }
         wakeCoordinator.onWakeHoldAdmitted = { [weak self] rec, onComplete in
             let run = { [weak self] in
                 guard let s = self else { onComplete(.declined("app_gone")); return }
                 if let err = s.checkWakeAdmissionWindow(rec, cancelledReason: "cancelled_before_admission") { onComplete(err); return }
-                guard !s.state.isBusy, s.state.pendingRestore == nil, !s.state.hasAcScopedWakeOwnership,
+                guard !s.state.isBusy, s.state.pendingRestore == nil, !s.state.wakeHoldActive, s.state.acScopedCliLeaseCount == 0,
                       !s.state.isPaused, !s.state.terminating, !s.state.uninstalled,
                       s.cliServer.leaseOwnershipSnapshot().acScopedCount == 0 else {
                     onComplete(.declined("app_busy_or_paused")); return

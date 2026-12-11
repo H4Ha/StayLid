@@ -6315,12 +6315,12 @@ enum ShellChecks {
                 thermalLevel: { .nominal },
                 ruleAvailable: { true },
                 armWatchdog: { true },
-                isAppBusyOrPaused: { overlapState.isPaused || overlapState.terminating || overlapState.uninstalled || overlapState.isBusy || overlapState.pendingRestore != nil || overlapState.hasAcScopedWakeOwnership },
+                isAppBusyOrPaused: { overlapState.isPaused || overlapState.terminating || overlapState.uninstalled || overlapState.isBusy || overlapState.pendingRestore != nil || overlapState.wakeHoldActive || overlapState.acScopedCliLeaseCount > 0 },
                 dispatchMain: { $0() }
             )
             var overlapAdmittedID: String? = nil
             overlapCoord.onWakeHoldAdmitted = { rec, done in
-                guard !overlapState.hasAcScopedWakeOwnership else { done(.declined("app_busy_or_paused")); return }
+                guard !overlapState.wakeHoldActive, overlapState.acScopedCliLeaseCount == 0 else { done(.declined("app_busy_or_paused")); return }
                 overlapAdmittedID = rec.id
                 _ = StayLidCore.reduce(&overlapState, event: .wakeHoldStarted(ruleAvailable: true, watchdogArmed: true), now: overlapNow)
                 _ = StayLidCore.reduce(&overlapState, event: .enableCompleted(ok: true), now: overlapNow + 1)
@@ -6361,7 +6361,8 @@ enum ShellChecks {
             let wiringOK: Bool = {
                 guard let p = ProcessInfo.processInfo.environment["STAYLID_SRC"], let src = try? String(contentsOfFile: p, encoding: .utf8) else { return false }
                 return src.contains("resolvedBridge.isConfirmedOnAC = { [weak self] in self?.isPowerPermittedForWake() ?? false }")
-                    && src.contains("|| s.state.pendingRestore != nil || s.state.hasAcScopedWakeOwnership")
+                    && src.contains("|| s.state.pendingRestore != nil || s.state.wakeHoldActive || s.state.acScopedCliLeaseCount > 0")
+                    && src.contains("!s.state.wakeHoldActive, s.state.acScopedCliLeaseCount == 0,")
                     && src.contains("s.cliServer.leaseOwnershipSnapshot().acScopedCount == 0")
                     && !src.contains("maxBatteryHoldSeconds")
                     && !src.contains("effectiveHoldSeconds")
