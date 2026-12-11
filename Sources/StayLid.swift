@@ -8282,81 +8282,84 @@ struct HelperUpgradeCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Pal.tileRadius, style: .continuous)
-        VStack(alignment: .leading, spacing: 9) {
+        Card {
             if installedNow {
-                HStack(alignment: .top, spacing: 9) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.14))
-                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundColor(Pal.awake.ink)
-                    }.frame(width: 24, height: 24)
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(Pal.awake.fill)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(L("Wake Helper Installed", "唤醒 Helper 已安装")).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
+                        Text(L("Wake Helper Installed", "唤醒 Helper 已安装"))
+                            .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
                         Text(passwordlessWake
                              ? L("Any program under this account may schedule/cancel wakes (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒（+2 分钟至 30 天，最多 8 条）。")
                              : L("Each scheduled wake asks for administrator confirmation.", "每次预约唤醒都会请求管理员确认。"))
                             .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 0)
-                }
-                HStack {
-                    Spacer()
-                    Button(action: { store.dismissHelperUpgradeCard() }) {
-                        Text(L("OK", "好")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 12).frame(height: 24)
-                    }.buttonStyle(Press(kind: .control, radius: 7))
-                }
-            } else {
-                HStack(alignment: .top, spacing: 9) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Pal.awake.fill.opacity(0.14))
-                        Image(systemName: "sparkles").font(.system(size: 11.5, weight: .semibold)).foregroundColor(Pal.awake.ink)
-                    }.frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("New in 1.5: Scheduled Wake [Experimental]", "1.5 新增：插电合盖定时唤醒 [实验性]"))
-                            .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
-                        Text(L("Your sleep rule stays intact. Authorize once to add the root Wake Helper.", "已有的防休眠规则保留不变，授权一次即可安装或更新唤醒 Helper。"))
-                            .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(L("Passwordless wakes for CLI & AI", "允许 CLI 与 AI Agent 免密预约唤醒"))
-                            .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
-                        Text(passwordlessWake
-                             ? L("Any program under this account may schedule/cancel wake or power-on events (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
-                             : L("Off: sudoers is limited to pmset 0/1; each wake asks admin.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
-                            .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
                     Spacer(minLength: 4)
-                    Button(action: { passwordlessOverride = !passwordlessWake }) {
-                        SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: store.privilegedOpInProgress)
-                    }.buttonStyle(PlainButtonStyle()).disabled(store.privilegedOpInProgress)
-                        .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "允许 CLI 与 AI 免密预约唤醒")))
-                        .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
-                }
-                HStack(spacing: 6) {
-                    Spacer()
                     Button(action: { store.dismissHelperUpgradeCard() }) {
-                        Text(L("Later", "稍后")).font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.secondary).padding(.horizontal, 10).frame(height: 24)
-                    }.buttonStyle(Press(kind: .plain, radius: 7)).disabled(store.privilegedOpInProgress)
-                    Button(action: {
-                        if store.installOrUpdateWakeHelper(passwordlessWake: passwordlessOverride) {
-                            withAnimation(Motion.layoutAnim) { installedNow = true }
+                        Text(L("OK", "好")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 24)
+                    }.buttonStyle(Press(kind: .control, radius: 7))
+                }.padding(12)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Circle().fill(Pal.awake.fill).frame(width: 6, height: 6).accessibility(hidden: true)
+                            Text(L("Scheduled Wake", "插电定时唤醒"))
+                                .font(.system(size: 12.5, weight: .semibold)).foregroundColor(Pal.primary)
+                            Text(L("1.5 · Exp", "1.5 · 实验性"))
+                                .font(.system(size: 9.5, weight: .medium)).foregroundColor(Pal.secondary)
+                                .padding(.horizontal, 6).frame(height: 17)
+                                .background(Capsule().fill(Pal.control))
+                            Spacer(minLength: 4)
+                            Button(action: { store.dismissHelperUpgradeCard() }) {
+                                Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundColor(Pal.tertiary)
+                                    .frame(width: 20, height: 20)
+                            }.buttonStyle(Press(kind: .plain, radius: 5)).disabled(store.privilegedOpInProgress)
+                                .help(L("Later", "稍后")).accessibility(label: Text(L("Later", "稍后")))
                         }
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "lock.shield").font(.system(size: 11, weight: .medium))
-                            Text(L("Authorize Install", "授权安装")).font(.system(size: 11.5, weight: .semibold))
-                        }.padding(.horizontal, 10).frame(height: 24)
-                    }.buttonStyle(Press(kind: .primary, radius: 7)).disabled(!store.canRunPrivilegedOp)
+                        Text(L("Keeps your sleep rule intact. Authorize once to add the root Wake Helper.", "保留现有防休眠规则，授权一次即可装好唤醒 Helper。"))
+                            .font(.system(size: 11)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.horizontal, 12).padding(.top, 11).padding(.bottom, 10)
+
+                    Pal.hairline.frame(height: 0.5).padding(.horizontal, 12)
+
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("Passwordless CLI & AI wakes", "CLI / AI 免密预约唤醒"))
+                                .font(.system(size: 11.5, weight: .medium)).foregroundColor(Pal.primary)
+                            Text(passwordlessWake
+                                 ? L("Any program under this account may schedule/cancel wake or power-on events (+2m–30d, max 8).", "当前账户下任何程序均可免密预约或取消唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。")
+                                 : L("Off: sudoers is limited to pmset 0/1; each wake asks admin.", "关闭时：免密规则仅限 pmset 0/1，每次预约唤醒均需管理员确认。"))
+                                .font(.system(size: 10.5)).foregroundColor(Pal.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Button(action: { passwordlessOverride = !passwordlessWake }) {
+                            SwitchPill(isOn: passwordlessWake, pressed: false, activeColor: Pal.awake.fill, trackW: 32, trackH: 18, knobW: 14, knobPressedW: 16, busy: store.privilegedOpInProgress)
+                        }.buttonStyle(PlainButtonStyle()).disabled(store.privilegedOpInProgress)
+                            .accessibility(label: Text(L("Passwordless wakes for CLI and AI", "允许 CLI 与 AI 免密预约唤醒")))
+                            .accessibility(value: Text(passwordlessWake ? L("On", "开") : L("Off", "关")))
+                    }.padding(.horizontal, 12).padding(.vertical, 9)
+
+                    HStack(spacing: 8) {
+                        Text(L("One administrator authorization", "一次管理员授权"))
+                            .font(.system(size: 10.5)).foregroundColor(Pal.tertiary)
+                        Spacer(minLength: 4)
+                        Button(action: {
+                            if store.installOrUpdateWakeHelper(passwordlessWake: passwordlessOverride) {
+                                withAnimation(Motion.layoutAnim) { installedNow = true }
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.shield").font(.system(size: 10.5, weight: .medium))
+                                Text(L("Authorize Install", "授权安装")).font(.system(size: 11.5, weight: .semibold))
+                            }.padding(.horizontal, 11).frame(height: 25)
+                        }.buttonStyle(Press(kind: .primary, radius: 7)).disabled(!store.canRunPrivilegedOp)
+                    }.padding(.horizontal, 12).padding(.bottom, 11)
                 }
             }
         }
-        .padding(11)
-        .background(shape.fill(Pal.tile))
-        .overlay(shape.strokeBorder(installedNow ? Pal.tileRim : Pal.awake.fill.opacity(0.85), lineWidth: 1))
-        .clipShape(shape)
     }
 }
 
