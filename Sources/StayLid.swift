@@ -6710,6 +6710,7 @@ final class AppStore: NSObject, ObservableObject {
         refreshLoginStatusAsync()
         refreshCLIInstallState()
         refreshNotificationAuthStatus()
+        wakeUIHasBundledHelper = Privileged.bundledHelperPath != nil
         refreshWakeHelperAndRuleStatus()
         let ctrl = OnboardingWindowController(store: self) { [weak self] in
             self?.defaults.set(true, forKey: "onboardingCompleted")
@@ -9381,7 +9382,7 @@ struct OnboardingView: View {
         guard !authWorking, store.canRunPrivilegedOp else { return }
         authWorking = true
 
-        let includeHelper = pickHelper && Privileged.bundledHelperPath != nil
+        let includeHelper = pickHelper && helperAvailableInBuild && Privileged.bundledHelperPath != nil
         let liveRuleExists = Privileged.anyRuleAvailable
         let liveMode2 = Privileged.passwordlessWakeDigest != nil
         let choice: Bool? = includeHelper ? passwordlessWakeChoice : nil
