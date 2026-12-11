@@ -5480,12 +5480,12 @@ final class AppStore: NSObject, ObservableObject {
             return
         }
         switch next.cmd {
-        case .on(let m): if let m = m { startTimer(duration: TimeInterval(m * 60)) } else if !state.isOn { enableWithChecks(timerDuration: nil) }
+        case .on(let m): if let m = m { startTimer(duration: TimeInterval(m * 60), allowRuleInstall: false) } else if !state.isOn { enableWithChecks(timerDuration: nil, allowRuleInstall: false) }
         case .off: if state.isOn { dispatch(.requestDisable) } else { dispatch(.cancelSafetyPause) }
-        case .toggle: toggleFromUser()
-        case .timer(let m): startTimer(duration: TimeInterval(m * 60))
-        case .dim: dimScreenNow(confirmFirstTime: false)
-        case .untilOpen: enableUntilLidOpens()
+        case .toggle: toggleFromUser(allowRuleInstall: false)
+        case .timer(let m): startTimer(duration: TimeInterval(m * 60), allowRuleInstall: false)
+        case .dim: dimScreenNow(confirmFirstTime: false, allowRuleInstall: false)
+        case .untilOpen: enableUntilLidOpens(allowRuleInstall: false)
         }
         if !urlQueue.isEmpty { DispatchQueue.main.async { [weak self] in self?.drainURLQueue() } }
     }
@@ -6035,7 +6035,7 @@ final class AppStore: NSObject, ObservableObject {
     }
     private var canEnableManually: Bool { !state.isBusy && !state.terminating && !state.isOn && !privilegedOpInProgress && !onboardingChecklistInProgress && !uninstallInProgress }
     private var notificationOffPending = false
-    func toggleFromUser() { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil) } }
+    func toggleFromUser(allowRuleInstall: Bool = true) { guard !manualEnable.isOpen, !state.terminating else { return }; if state.isOn { dispatch(.requestDisable) } else { enableWithChecks(timerDuration: nil, allowRuleInstall: allowRuleInstall) } }
     func disableFromNotification() {
         guard canUpdateLoginItem else { return }
         notificationOffPending = true
@@ -6047,15 +6047,15 @@ final class AppStore: NSObject, ObservableObject {
         if state.isOn { dispatch(.requestDisable) }
         else { dispatch(.cancelSafetyPause) }
     }
-    func startTimer(duration: TimeInterval, deadline: Date? = nil) {
+    func startTimer(duration: TimeInterval, deadline: Date? = nil, allowRuleInstall: Bool = true) {
         guard !manualEnable.isOpen, !state.terminating else { return }; let end = deadline?.timeIntervalSince1970
-        if state.isOn { dispatch(.setTimer(duration: duration, deadline: end)) } else { enableWithChecks(timerDuration: deadline == nil ? duration : nil, timerDeadline: end) }
+        if state.isOn { dispatch(.setTimer(duration: duration, deadline: end)) } else { enableWithChecks(timerDuration: deadline == nil ? duration : nil, timerDeadline: end, allowRuleInstall: allowRuleInstall) }
     }
-    func enableUntilLidOpens() {
+    func enableUntilLidOpens(allowRuleInstall: Bool = true) {
         guard !manualEnable.isOpen, !state.terminating else { return }
-        if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { enableWithChecks(timerDuration: nil, autoOffOnLidOpen: true) }
+        if state.isOn { dispatch(.setAutoOffOnLidOpen(true)) } else { enableWithChecks(timerDuration: nil, autoOffOnLidOpen: true, allowRuleInstall: allowRuleInstall) }
     }
-    func dimScreenNow(confirmFirstTime: Bool = true) {
+    func dimScreenNow(confirmFirstTime: Bool = true, allowRuleInstall: Bool = true) {
         guard !manualEnable.isOpen, !state.terminating, !state.isBusy, Alerts.modalDepth == 0, backlight.available else { return }
         if confirmFirstTime && !defaults.bool(forKey: "manualDimConfirmed") {
             let (resp, dontAsk) = Alerts.ask(
@@ -6073,7 +6073,7 @@ final class AppStore: NSObject, ObservableObject {
             if dontAsk { defaults.set(true, forKey: "manualDimConfirmed") }
         }
         surface?.dismiss(animated: false)
-        if state.isOn { dispatch(.requestManualDim) } else { enableWithChecks(timerDuration: nil, manualDim: true) }
+        if state.isOn { dispatch(.requestManualDim) } else { enableWithChecks(timerDuration: nil, manualDim: true, allowRuleInstall: allowRuleInstall) }
     }
     func updateSchedule(_ sched: DailySchedule) {
         scheduleTimer?.cancel(); scheduleTimer = nil
@@ -6149,6 +6149,7 @@ final class AppStore: NSObject, ObservableObject {
         }
     }
     private func cliEnableError() -> String? {
+        if !state.isOn && onboardingChecklistInProgress { return "ERR busy" }
         guard Privileged.anyRuleAvailable else { return "ERR missing_rule" }
         var sampled = state
         sampled.battery = Power.battery()
@@ -6703,9 +6704,10 @@ final class AppStore: NSObject, ObservableObject {
         )
     }
 
-    private func enableWithChecks(timerDuration: TimeInterval?, timerDeadline: TimeInterval? = nil, autoOffOnLidOpen: Bool = false, manualDim: Bool = false) {
+    private func enableWithChecks(timerDuration: TimeInterval?, timerDeadline: TimeInterval? = nil, autoOffOnLidOpen: Bool = false, manualDim: Bool = false, allowRuleInstall: Bool = true) {
         manualEnable.run(canEnable: { self.canEnableManually }, prepare: { () -> (battery: Bool, thermal: Bool)? in
             if !Privileged.anyRuleAvailable {
+                guard allowRuleInstall else { return nil }
                 self.surface?.dismiss(animated: false)
                 let includesHelper = WakeHelperBuild.expectedSHA256 != nil && Privileged.bundledHelperPath != nil
                 if let err = self.runPrivilegedInstall(restoreTimers: false, passwordlessWake: nil, installHelper: true, prompt: Self.firstEnableAdminPrompt(includesHelper: includesHelper), allowInsideManualEnable: true) {
@@ -8513,7 +8515,9 @@ struct OnboardingView: View {
     }
 
     private var pendingPasswordlessWake: Bool {
-        passwordlessWakeChoice ?? ruleMode2On
+        // B11.2: with the Wake Helper row unchecked no Mode 2 change is applied, so show the root-owned RuleState.
+        guard helperAvailableInBuild && pickHelper else { return ruleMode2On }
+        return passwordlessWakeChoice ?? ruleMode2On
     }
 
     private var needsAdmin: Bool {
@@ -8680,7 +8684,7 @@ struct OnboardingView: View {
                         : L("Not bundled in development build", "开发构建未内置此组件"),
                     onToggle: {
                         pickHelper.toggle()
-                        if !pickHelper { passwordlessWakeChoice = false }
+                        if !pickHelper { passwordlessWakeChoice = nil }
                     }
                 ) { EmptyView() }
 
@@ -8799,11 +8803,14 @@ struct OnboardingView: View {
         progressFraction = 0.15
 
         let includeHelper = helperAvailableInBuild && pickHelper
-        let wantMode2 = includeHelper && passwordlessWake
+        let liveRuleExists = Privileged.anyRuleAvailable
+        let liveMode2 = Privileged.passwordlessWakeDigest != nil
+        let choice: Bool? = includeHelper ? passwordlessWakeChoice : nil
+        let effectiveMode2 = includeHelper && (choice ?? liveMode2)
         let prompt: String = {
             if includeHelper {
-                if wantMode2 { return AppStore.helperInstallAdminPrompt(passwordlessWake: true) }
-                if ruleReady { return AppStore.helperInstallAdminPrompt(passwordlessWake: false) }
+                if effectiveMode2 { return AppStore.helperInstallAdminPrompt(passwordlessWake: true) }
+                if liveRuleExists { return AppStore.helperInstallAdminPrompt(passwordlessWake: false) }
                 return AppStore.firstEnableAdminPrompt(includesHelper: true)
             }
             return AppStore.firstEnableAdminPrompt(includesHelper: false)
@@ -8812,7 +8819,7 @@ struct OnboardingView: View {
         if needsAdmin {
             if let err = store.runPrivilegedInstall(
                 restoreTimers: false,
-                passwordlessWake: wantMode2 ? true : false,
+                passwordlessWake: choice,
                 installHelper: includeHelper,
                 prompt: prompt
             ) {

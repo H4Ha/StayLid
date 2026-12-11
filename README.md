@@ -173,7 +173,7 @@ staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
 staylid lease release --key "agent-turn" --incarnation "<token>"
 staylid lease list --json
 
-# [Experimental] Schedule an AC-scoped hardware RTC wake (strictly interactive admin auth; zero sudoers expansion)
+# [Experimental] Schedule an AC-scoped hardware RTC wake (admin prompt per call in Mode 1, none in opt-in Mode 2)
 staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
 staylid wake --in 4h30m --hold 5m --label "nightly-build"
 staylid wake list --json

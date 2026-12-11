@@ -173,7 +173,7 @@ staylid lease renew --key "agent-turn" --incarnation "<token>" --ttl 10m
 staylid lease release --key "agent-turn" --incarnation "<token>"
 staylid lease list --json
 
-# [实验性功能] 预约硬件 RTC 唤醒，插电时才启动保活（每次操作需要管理员授权，无需扩展 sudoers）
+# [实验性功能] 预约硬件 RTC 唤醒，插电时才启动保活（模式 1 每次操作需要管理员授权；可选模式 2 免密）
 staylid wake --at "2026-12-10T03:00:00-08:00" --hold 5m --label "nightly-build"
 staylid wake --in 4h30m --hold 5m --label "nightly-build"
 staylid wake list --json

@@ -5886,13 +5886,16 @@ enum ShellChecks {
                 && Privileged.mode2Rule(uid: 0, digest: dA) == nil
                 && Privileged.mode2Rule(uid: 501, digest: dUpper) == nil
                 && Privileged.mode2Rule(uid: 501, digest: "short") == nil
-            // Malformed combining-Unicode inner payload (exact UTF-8 byte count, <64 Characters) returns .unrecognized without trapping
+            // Malformed combining-Unicode inner payload (exact innerByteCount UTF-8 bytes, <64 Characters) returns .unrecognized without trapping
             let combiningPrefix = "#501 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, NOSETENV: sha256:"
             let combiningMid = " \(WakeHelperShared.helperInstallPath) schedule \(WakeHelperShared.epochGlobPattern) 501, sha256:"
             let combiningSuffix = " \(WakeHelperShared.helperInstallPath) cancel \(WakeHelperShared.epochGlobPattern) 501"
-            let combiningPayload = "a" + String(repeating: "\u{0301}", count: 31) + "x" // 64 UTF-8 bytes, 2 Characters
-            let malformedCombining = combiningPrefix + combiningPayload + combiningMid + combiningPayload + combiningSuffix
-            let combiningSafeOK = Privileged.parseRuleState(malformedCombining, uid: 501) == .unrecognized
+            let innerByteCount = 64 + combiningMid.utf8.count + 64
+            let combiningPayload = "a" + String(repeating: "\u{0301}", count: (innerByteCount - 1) / 2) + (innerByteCount % 2 == 0 ? "x" : "")
+            let malformedCombining = combiningPrefix + combiningPayload + combiningSuffix
+            let combiningSafeOK = combiningPayload.utf8.count == innerByteCount
+                && combiningPayload.count < 64
+                && Privileged.parseRuleState(malformedCombining, uid: 501) == .unrecognized
             sCheck("Check 56: Privileged.RuleState parser (Mode 1, Mode 2, mismatched digests, wrong UID, trailing text, uppercase hex, malformed combining Unicode)",
                    ruleParseOK && combiningSafeOK)
         }
