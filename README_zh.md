@@ -287,7 +287,7 @@ staylid version
 - **154** 项确定性回归检查（`S1`–`S153`，涵盖 v1.3 CLI 冷却缓冲、原子准入/关闭提交边界、无主关闭退避恢复、v1.4/v1.5 插电与可选电池定时唤醒保活/任务接管/自定义电量与温控底线/回滚失败恢复/到期与继承租约撤销、夏令时边界、租约交接、暂停定时过期、单次合盖与开盖屏幕常亮断言生命周期等场景）
 - **25,000** 组固定种子随机轨迹覆盖 **85** 条步进不变量（I1–I85），另有纯函数与历史缺陷属性测试（B1–B63）。B63 含 5,000 组多时区日程及指定时刻差分测试，前 1,000 组另做时长与标签校验。
 - 四层多核 BFS 模型检验（3A–3D，共 **3,528,400 个抽象状态 / 193,963,952 次状态转移**）覆盖纯状态机的多个状态域，详见[验证文档](docs/VERIFICATION.md#1-step-invariants-i1i85)。
-- **61** 项离线壳层与安全集成校验（涵盖原有 53 项校验，以及 v1.5.0 新增的独立 root 唤醒 Helper 构建与链接校验、严格 UTF-8 参数与 `SUDO_UID` 校验、纯 CoreFoundation `CFArray?` 解码与取消后置条件、`RuleState` 与双模式后端路由/退出码映射、逐字节一致安装/卸载脚本 `/bin/sh -n` + `visudo -cf`、离线参数化 `WakeHelperVerifier`、使用向导/升级卡判定，以及可选电池唤醒的令牌/工作队列/无电池保活上限/`STATUS JSON` 字段/严格默认值加载/`StayLidState` 布局校验 Check 54–61）
+- **62** 项离线壳层与安全集成校验（涵盖原有 53 项校验，以及 v1.5.0 新增的独立 root 唤醒 Helper 构建与链接校验、严格 UTF-8 参数与 `SUDO_UID` 校验、纯 CoreFoundation `CFArray?` 解码与取消后置条件、`RuleState` 与双模式后端路由/退出码映射、逐字节一致安装/卸载脚本 `/bin/sh -n` + `visudo -cf`、离线参数化 `WakeHelperVerifier`、使用向导/升级卡判定、可选电池唤醒的令牌/工作队列/无电池保活上限/`STATUS JSON` 字段/严格默认值加载/`StayLidState` 布局校验，以及独立 Apple Silicon 外接屏合盖休眠判定 Check 54–62）
 
 以上均为基于有限抽象的自动化测试，**并非数学意义上的形式化证明**；模型检验覆盖的是纯函数核心而非 macOS 系统框架本身。85 条不变量、四层覆盖边界、真机毕业矩阵以及历史缺陷记录详见（英文）**[docs/VERIFICATION.md](docs/VERIFICATION.md)** 与 **[docs/QUALITY_CHALLENGE.md](docs/QUALITY_CHALLENGE.md)**。
 
@@ -341,7 +341,7 @@ StayLid/
 ├── tests/
 │   └── verify/
 │       ├── main.swift                 # 154 项回归检查、25k 随机序列、B1–B63 属性、I1–I85 与 3A–3D 多核 BFS 检验
-│       └── shell_checks.swift         # 61 项壳层、唤醒 Helper/校验器/脚本/电池唤醒、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
+│       └── shell_checks.swift         # 62 项壳层、唤醒 Helper/校验器/脚本/电池唤醒/合盖判定、CLI 套接字/租约/kqueue/JSON、模糊测试与属性校验
 ├── docs/
 │   ├── AGENTS.md                      # 面向 AI Agent 的命令行租约、冷却缓冲、定时唤醒、JSON 状态、Hook 与 URL 自动化指南
 │   ├── QUALITY_CHALLENGE.md           # 热路径性能基准、结构化精简、历史缺陷属性化与隐式不变量验证报告
