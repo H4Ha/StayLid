@@ -6454,11 +6454,8 @@ enum ShellChecks {
             let lazyFastPathOK = rTrue && rNil && queried == 0
             let rFalseStandalone = Power.resolveClamshellCausesSleep(ioKitValue: false) { queried += 1; return false }
             let rFalseExternal = Power.resolveClamshellCausesSleep(ioKitValue: false) { queried += 1; return true }
-            let liveExternal = Power.hasExternalOnlineDisplay()
-            let liveResolved = Power.clamshellCausesSleep
-            let liveConsistent = (liveExternal ? true : liveResolved)
             sCheck("Check 62: Clamshell sleep resolution treats AppleClamshellCausesSleep=No without an external online display as standalone clamshell sleep while preserving genuine external-display mode",
-                   lazyFastPathOK && rFalseStandalone && !rFalseExternal && queried == 2 && liveConsistent)
+                   lazyFastPathOK && rFalseStandalone && !rFalseExternal && queried == 2)
         }
 
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",

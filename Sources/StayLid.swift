@@ -135,7 +135,7 @@ enum Power {
     static func hasExternalOnlineDisplay() -> Bool {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
-        let cap = max(Int(count) + 4, 16)
+        let cap = min(max(Int(count) + 4, 16), 64)
         var ids = [CGDirectDisplayID](repeating: 0, count: cap)
         var actual: UInt32 = 0
         guard CGGetOnlineDisplayList(UInt32(cap), &ids, &actual) == .success else { return false }
