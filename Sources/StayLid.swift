@@ -7511,7 +7511,7 @@ struct Press: ButtonStyle {
 }
 
 struct Row<T: View>: View {
-    var symbol: String? = nil, tone: Tone? = nil, on = false, title: String, subtitle: String? = nil, badge: String? = nil, titleColor: Color = Pal.primary, subtitleColor: Color = Pal.secondary, divider = true
+    var symbol: String? = nil, tone: Tone? = nil, on = false, title: String, subtitle: String? = nil, badge: String? = nil, titleColor: Color = Pal.primary, subtitleColor: Color = Pal.secondary, subtitleLineLimit: Int? = 2, divider = true
     @ViewBuilder var trailing: () -> T
     var body: some View {
         VStack(spacing: 0) {
@@ -7523,7 +7523,7 @@ struct Row<T: View>: View {
                 }.frame(width: 24, height: 24).accessibility(hidden: true).padding(.trailing, 10)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.system(size: 13, weight: titleColor == Pal.danger ? .medium : .regular)).foregroundColor(titleColor).lineLimit(1)
-                    if let sub = subtitle { Text(sub).font(.system(size: 11).monospacedDigit()).foregroundColor(subtitleColor).lineLimit(2).fixedSize(horizontal: false, vertical: true) }
+                    if let sub = subtitle { Text(sub).font(.system(size: 11).monospacedDigit()).foregroundColor(subtitleColor).lineLimit(subtitleLineLimit).fixedSize(horizontal: false, vertical: true) }
                     if let b = badge {
                         Text(b).font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(Pal.battery.ink).lineLimit(1)
                             .padding(.horizontal, 6).frame(height: 16).background(Capsule().fill(Pal.battery.fill.opacity(0.18)))
@@ -7552,14 +7552,14 @@ struct SwitchPill: View {
 }
 
 struct RowSwitch: ToggleStyle {
-    let symbol: String, title: String; var tone: Tone? = nil, subtitle: String? = nil, badge: String? = nil, busy = false, divider = true
-    func makeBody(configuration: Configuration) -> some View { Inner(cfg: configuration, symbol: symbol, title: title, tone: tone, subtitle: subtitle, badge: badge, busy: busy, divider: divider) }
+    let symbol: String, title: String; var tone: Tone? = nil, subtitle: String? = nil, badge: String? = nil, subtitleLineLimit: Int? = 2, busy = false, divider = true
+    func makeBody(configuration: Configuration) -> some View { Inner(cfg: configuration, symbol: symbol, title: title, tone: tone, subtitle: subtitle, badge: badge, subtitleLineLimit: subtitleLineLimit, busy: busy, divider: divider) }
     private struct Inner: View {
-        let cfg: Configuration; let symbol, title: String; let tone: Tone?; let subtitle, badge: String?; let busy, divider: Bool
+        let cfg: Configuration; let symbol, title: String; let tone: Tone?; let subtitle, badge: String?; let subtitleLineLimit: Int?; let busy, divider: Bool
         @State private var hover = false; @State private var pressed = false; @Environment(\.isEnabled) private var enabled
         var body: some View {
             Button(action: { cfg.isOn.toggle() }) {
-                Row(symbol: symbol, tone: tone, on: cfg.isOn, title: title, subtitle: subtitle, badge: badge, divider: divider) {
+                Row(symbol: symbol, tone: tone, on: cfg.isOn, title: title, subtitle: subtitle, badge: badge, subtitleLineLimit: subtitleLineLimit, divider: divider) {
                     SwitchPill(isOn: cfg.isOn, pressed: pressed, activeColor: Pal.accent, trackW: 34, trackH: 20, knobW: 16, knobPressedW: 19, busy: busy)
                 }
             }.buttonStyle(Press(kind: .plain, radius: 0, hoverBind: $hover, pressBind: $pressed)).accessibility(value: Text(cfg.isOn ? L("On", "开") : L("Off", "关")))
@@ -8284,218 +8284,202 @@ struct SettingsPage: View {
                     .measureSettingsTabHeight(.power)
                     .transition(.opacity)
                 case .automation:
-                Card {
-                    VStack(spacing: 0) {
-                        Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.layoutAnim) { store.updateSchedule(next) } }))
-                            .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Auto on/off on a daily window", "按固定时间段自动开启与关闭"), divider: !s.schedule.enabled))
-                            .zIndex(1)
-                            .help(L("Automatically turn StayLid on and off on a daily, weekday, weekend, or custom weekly schedule.", "按每天、工作日、周末或自定义星期几的固定时间段自动开启与关闭 StayLid。"))
-                        if s.schedule.enabled {
-                            VStack(spacing: 8) {
-                                HStack(spacing: 8) {
-                                    scheduleStepper(L("Start", "开始"), minute: s.schedule.startMinute, decA11y: L("Earlier start", "提前开始"), incA11y: L("Later start", "推后开始")) { $0.startMinute = $1 }
-                                    Spacer(minLength: 4)
-                                    scheduleStepper(L("End", "结束"), minute: s.schedule.endMinute, decA11y: L("Earlier end", "提前结束"), incA11y: L("Later end", "推后结束")) { $0.endMinute = $1 }
-                                }.padding(.top, 2).padding(.horizontal, 12)
-                                Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
-                                    var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
-                                }.padding(.horizontal, 12)
-                                HStack(spacing: 4) {
-                                    ForEach(dayButtons, id: \.0) { bit, lbl, a11y in
-                                        let on = (s.schedule.clampedMask & (1 << bit)) != 0
-                                        Button(action: {
-                                            let toggled = s.schedule.clampedMask ^ (1 << bit)
-                                            guard toggled != 0 else { return }
-                                            var n = s.schedule; n.weekdayMask = toggled; store.updateSchedule(n)
-                                        }) {
-                                            Text(lbl).font(.system(size: 11, weight: on ? .semibold : .medium))
-                                                .foregroundColor(on ? .white : Pal.secondary)
-                                                .frame(maxWidth: .infinity).frame(height: 24)
-                                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Pal.cta : Pal.control))
-                                                .contentShape(Rectangle())
-                                        }.buttonStyle(PlainButtonStyle()).animation(Motion.knobSpring, value: on)
-                                            .disabled(s.schedule.clampedMask == (1 << bit))
-                                            .accessibility(label: Text(a11y)).accessibility(addTraits: on ? .isSelected : [])
-                                    }
-                                }.padding(.horizontal, 12)
-                                Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
-                                    .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: true))
-                            }.transition(Motion.drawerSlide)
+                VStack(spacing: 10) {
+                    Card(title: L("Daily Schedule", "每日定时日程")) {
+                        VStack(spacing: 0) {
+                            Toggle(L("Daily Schedule", "每日定时日程"), isOn: Binding(get: { s.schedule.enabled }, set: { var next = s.schedule; next.enabled = $0; withAnimation(Motion.layoutAnim) { store.updateSchedule(next) } }))
+                                .toggleStyle(RowSwitch(symbol: "calendar.badge.clock", title: L("Daily Schedule", "每日定时日程"), tone: Pal.awake, subtitle: s.schedule.enabled ? "\(fmtMinute(s.schedule.startMinute)) – \(fmtMinute(s.schedule.endMinute))" : L("Auto on/off on a daily window", "按固定时间段自动开启与关闭"), divider: false))
+                                .zIndex(1)
+                                .help(L("Automatically turn StayLid on and off on a daily, weekday, weekend, or custom weekly schedule.", "按每天、工作日、周末或自定义星期几的固定时间段自动开启与关闭 StayLid。"))
+                            if s.schedule.enabled {
+                                VStack(spacing: 8) {
+                                    Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
+                                    HStack(spacing: 8) {
+                                        scheduleStepper(L("Start", "开始"), minute: s.schedule.startMinute, decA11y: L("Earlier start", "提前开始"), incA11y: L("Later start", "推后开始")) { $0.startMinute = $1 }
+                                        Spacer(minLength: 4)
+                                        scheduleStepper(L("End", "结束"), minute: s.schedule.endMinute, decA11y: L("Earlier end", "提前结束"), incA11y: L("Later end", "推后结束")) { $0.endMinute = $1 }
+                                    }.padding(.top, 2).padding(.horizontal, 12)
+                                    Segmented(items: dayPresets, selection: dayPresets.contains(where: { $0.0 == s.schedule.clampedMask }) ? s.schedule.clampedMask : nil, height: 24) { mask in
+                                        var n = s.schedule; n.weekdayMask = mask; store.updateSchedule(n)
+                                    }.padding(.horizontal, 12)
+                                    HStack(spacing: 4) {
+                                        ForEach(dayButtons, id: \.0) { bit, lbl, a11y in
+                                            let on = (s.schedule.clampedMask & (1 << bit)) != 0
+                                            Button(action: {
+                                                let toggled = s.schedule.clampedMask ^ (1 << bit)
+                                                guard toggled != 0 else { return }
+                                                var n = s.schedule; n.weekdayMask = toggled; store.updateSchedule(n)
+                                            }) {
+                                                Text(lbl).font(.system(size: 11, weight: on ? .semibold : .medium))
+                                                    .foregroundColor(on ? .white : Pal.secondary)
+                                                    .frame(maxWidth: .infinity).frame(height: 24)
+                                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Pal.cta : Pal.control))
+                                                    .contentShape(Rectangle())
+                                            }.buttonStyle(PlainButtonStyle()).animation(Motion.knobSpring, value: on)
+                                                .disabled(s.schedule.clampedMask == (1 << bit))
+                                                .accessibility(label: Text(a11y)).accessibility(addTraits: on ? .isSelected : [])
+                                        }
+                                    }.padding(.horizontal, 12)
+                                    Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(get: { s.schedule.acOnly }, set: { var n = s.schedule; n.acOnly = $0; store.updateSchedule(n) }))
+                                        .toggleStyle(RowSwitch(symbol: "bolt.fill", title: L("Only While Plugged In", "仅插电时生效"), divider: false))
+                                }.transition(Motion.drawerSlide)
+                            }
                         }
-                    }
-                    VStack(spacing: 0) {
-                        let cliState = store.cliInstallState
-                        let isInstalledCLI = cliState.isInstalled
-                        let isManagedCLI = cliState.isManaged
-                        let isUserLocalCLI = cliState.path == CLIInstaller.userLocalPath
-                        let cliDisplayPath = cliState.path.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
-                        Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: cliDisplayPath ?? L("Terminal: staylid run -- <cmd>", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
-                            if cliState.isExternal {
-                                Text(L("Installed", "已安装"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(Pal.awake.ink)
-                                    .padding(.horizontal, 9).frame(height: 22)
-                                    .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
-                                    .help(L("Detected an existing staylid CLI at \(cliDisplayPath ?? ""). Manage it where it was installed (for example, Homebrew).", "检测到已安装的 staylid 命令行（\(cliDisplayPath ?? "")），请通过原安装方式（如 Homebrew 或手动路径）管理。"))
-                            } else {
-                                Button(action: { if isManagedCLI { withAnimation(Motion.layoutAnim) { store.uninstallCLI() } } else { store.installCLI() } }) {
-                                    Text(isManagedCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
-                                }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.cliStateLoaded || store.cliBusy)
-                            }
-                        }.zIndex(1).help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
-                        if isInstalledCLI {
-                            let lingerPresets = [(0, L("Off", "关")), (30, "30s"), (60, "60s"), (120, "2m")]
-                            VStack(alignment: .leading, spacing: 5) {
-                                CopyPill(display: "staylid run -- <cmd>", payload: "staylid run -- ", copyHelp: L("Copy 'staylid run -- '", "复制命令前缀"), a11y: L("Copy CLI command prefix", "复制命令行前缀"))
-                                    .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
-                                CopyPill(display: L("AI Agent Prompt", "AI Agent 提示词"), payload: CLIInstaller.agentPrompt, copyHelp: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), a11y: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), monospaced: false)
-                                    .padding(.leading, 44).padding(.trailing, 12)
-                                HStack(spacing: 8) {
-                                    Text(L("CLI Cooldown", "命令行缓冲")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
-                                    Spacer(minLength: 4)
-                                    Segmented(items: lingerPresets, selection: lingerPresets.contains(where: { $0.0 == store.cliDefaultLingerSeconds }) ? store.cliDefaultLingerSeconds : nil, height: 22) {
-                                        store.cliDefaultLingerSeconds = $0
-                                    }.frame(width: 164)
-                                }.padding(.leading, 44).padding(.trailing, 12).padding(.top, 2)
-                                    .help(L("Brief grace period after a clean CLI lease exits so back-to-back commands stay awake without toggling sleep.", "命令行租约正常结束后短暂保持唤醒，避免连续命令间隙意外休眠。"))
-                                if isUserLocalCLI {
-                                    Text(#"export PATH="$HOME/.local/bin:$PATH""#)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(Pal.secondary)
-                                        .padding(.leading, 44).padding(.trailing, 12)
-                                }
-                                Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
-                            }.transition(Motion.drawerSlide)
-                        }
-                    }
-                    VStack(spacing: 0) {
-                        let helperStatus = store.wakeHelperStatus
-                        let helperVerified: Bool = { if case .verified = helperStatus { return true }; return false }()
-                        let helperInstalledDigest: String? = { if case .verified(let d) = helperStatus { return d }; return nil }()
-                        let ruleMode2Digest: String? = { if case .pmsetPlusWake(let d) = store.ruleState { return d }; return nil }()
-                        let ruleMode2On = ruleMode2Digest != nil
-                        let ruleDigestOutdated = ruleMode2Digest != nil && helperInstalledDigest != nil && ruleMode2Digest != helperInstalledDigest
-                        let helperSub: String = {
-                            switch helperStatus {
-                            case .verified:
-                                if ruleDigestOutdated {
-                                    return L("Needs a quick update for this version", "需要更新以匹配当前版本")
-                                }
-                                if s.allowScheduledWakeOnBattery && !s.isAcOnly {
-                                    let floor = max(s.batteryThreshold, s.scheduledWakeMinBattery)
-                                    return L("Ready (AC, or battery above \(floor)%)", "已就绪（插电或电量高于 \(floor)% 时保活）")
-                                }
-                                return L("Ready (keeps awake on AC by default)", "已就绪（默认仅在插电时唤醒后保活）")
-                            case .missing: return L("Not installed yet — needed for scheduled wakes", "尚未安装（定时唤醒需要）")
-                            case .outdated: return L("Update available for this version", "有适用于当前版本的更新")
-                            case .unsafePermissions: return L("Needs reinstall to restore permissions", "权限异常，需要重新安装")
-                            case .unavailableInBuild: return L("Not included in this dev build", "开发构建未内置此组件")
-                            }
-                        }()
-                        let showMode2Row = helperStatus != .unavailableInBuild || ruleMode2On
-                        Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Scheduled Wake", "定时唤醒组件"), subtitle: helperSub, divider: true) {
-                            if helperVerified && !ruleDigestOutdated {
-                                Text(L("Ready", "已就绪"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(Pal.awake.ink)
-                                    .padding(.horizontal, 9).frame(height: 22)
-                                    .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
-                            } else if helperStatus != .unavailableInBuild {
-                                let btnLabel: String = {
-                                    switch helperStatus {
-                                    case .missing: return L("Install", "安装")
-                                    case .outdated, .verified: return L("Update", "更新")
-                                    case .unsafePermissions: return L("Reinstall", "重装")
-                                    case .unavailableInBuild: return L("Install", "安装")
+                    }.padding(.horizontal, 12).atomicMotion()
+
+                    Card(title: L("Scheduled Wake", "定时唤醒")) {
+                        VStack(spacing: 0) {
+                            let helperStatus = store.wakeHelperStatus
+                            let helperVerified: Bool = { if case .verified = helperStatus { return true }; return false }()
+                            let helperInstalledDigest: String? = { if case .verified(let d) = helperStatus { return d }; return nil }()
+                            let ruleMode2Digest: String? = { if case .pmsetPlusWake(let d) = store.ruleState { return d }; return nil }()
+                            let ruleMode2On = ruleMode2Digest != nil
+                            let ruleDigestOutdated = ruleMode2Digest != nil && helperInstalledDigest != nil && ruleMode2Digest != helperInstalledDigest
+                            let helperSub: String = {
+                                switch helperStatus {
+                                case .verified:
+                                    if ruleDigestOutdated {
+                                        return L("Needs a quick update for this version", "需要更新以匹配当前版本")
                                     }
-                                }()
-                                Button(action: { _ = store.installOrUpdateWakeHelper(passwordlessWake: nil) }) {
-                                    Text(btnLabel).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
-                                }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.canRunPrivilegedOp)
+                                    if s.allowScheduledWakeOnBattery && !s.isAcOnly {
+                                        let floor = max(s.batteryThreshold, s.scheduledWakeMinBattery)
+                                        return L("Ready (AC, or battery above \(floor)%)", "已就绪（插电或电量高于 \(floor)% 时保活）")
+                                    }
+                                    return L("Ready (keeps awake on AC by default)", "已就绪（默认仅在插电时唤醒后保活）")
+                                case .missing: return L("Not installed yet — needed for scheduled wakes", "尚未安装（定时唤醒需要）")
+                                case .outdated: return L("Update available for this version", "有适用于当前版本的更新")
+                                case .unsafePermissions: return L("Needs reinstall to restore permissions", "权限异常，需要重新安装")
+                                case .unavailableInBuild: return L("Not included in this dev build", "开发构建未内置此组件")
+                                }
+                            }()
+                            let showMode2Row = helperStatus != .unavailableInBuild || ruleMode2On
+                            let showBatteryLimits = s.allowScheduledWakeOnBattery && !s.isAcOnly
+                            Row(symbol: "alarm", tone: Pal.awake, on: helperVerified, title: L("Wake Component", "定时唤醒组件"), subtitle: helperSub, divider: true) {
+                                if helperVerified && !ruleDigestOutdated {
+                                    Text(L("Ready", "已就绪"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Pal.awake.ink)
+                                        .padding(.horizontal, 9).frame(height: 22)
+                                        .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
+                                } else if helperStatus != .unavailableInBuild {
+                                    let btnLabel: String = {
+                                        switch helperStatus {
+                                        case .missing: return L("Install", "安装")
+                                        case .outdated, .verified: return L("Update", "更新")
+                                        case .unsafePermissions: return L("Reinstall", "重装")
+                                        case .unavailableInBuild: return L("Install", "安装")
+                                        }
+                                    }()
+                                    Button(action: { _ = store.installOrUpdateWakeHelper(passwordlessWake: nil) }) {
+                                        Text(btnLabel).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                                    }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.canRunPrivilegedOp)
+                                }
+                            }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
+                            if showMode2Row {
+                                Toggle(L("Skip Password for Wakes", "预约定时唤醒免输密码"), isOn: Binding(
+                                    get: { ruleMode2On },
+                                    set: { nextVal in store.setPasswordlessWake(nextVal) }
+                                ))
+                                    .toggleStyle(RowSwitch(
+                                        symbol: "cpu",
+                                        title: L("Skip Password for Wakes", "预约定时唤醒免输密码"),
+                                        tone: Pal.awake,
+                                        subtitle: ruleMode2On
+                                            ? L("Any app under this account can schedule or cancel wake or power-on (2m–30d, up to 8)", "当前账户下任何程序均可免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）")
+                                            : L("Off: asks for your admin password each time a wake is scheduled", "关闭时：每次预约定时唤醒都会请你输入密码确认"),
+                                        subtitleLineLimit: nil,
+                                        busy: store.privilegedOpInProgress,
+                                        divider: true
+                                    ))
+                                    .disabled(!store.canRunPrivilegedOp || helperStatus == .unavailableInBuild)
+                                    .help(L("When enabled, your sudoers file pins the Wake Helper by SHA-256 so any program running under this account can schedule and cancel StayLid wake-or-power-on events (+2m to +30d, max 8 active) without a password prompt. Off keeps your sudoers rule limited to pmset disablesleep 0/1.", "开启后，免密规则按 SHA-256 绑定唤醒 Helper，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约或取消 StayLid 唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。关闭则保持免密规则仅限 pmset disablesleep 0/1。"))
                             }
-                        }.zIndex(1).help(L("Root-owned helper at \(WakeHelperShared.helperInstallPath) for hardware wake-or-power-on events (+2m to +30d, up to 8 active per account).", "位于 \(WakeHelperShared.helperInstallPath) 的归 root 所有的助手，用于定时唤醒或开机事件（提前 2 分钟至 30 天，单账户最多 8 条活跃预约）。"))
-                        if showMode2Row {
-                            Toggle(L("Skip Password for Wakes", "预约定时唤醒免输密码"), isOn: Binding(
-                                get: { ruleMode2On },
-                                set: { nextVal in store.setPasswordlessWake(nextVal) }
+                            Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
+                                get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
+                                set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
                             ))
                                 .toggleStyle(RowSwitch(
-                                    symbol: "cpu",
-                                    title: L("Skip Password for Wakes", "预约定时唤醒免输密码"),
+                                    symbol: "bolt.fill",
+                                    title: L("Only While Plugged In", "仅插电时生效"),
                                     tone: Pal.awake,
-                                    subtitle: ruleMode2On
-                                        ? L("Any app under this account can schedule or cancel wake or power-on (2m–30d, up to 8)", "当前账户下任何程序均可免密预约或取消唤醒或开机（2 分钟至 30 天，最多 8 条）")
-                                        : L("Off: asks for your admin password each time a wake is scheduled", "关闭时：每次预约定时唤醒都会请你输入密码确认"),
-                                    busy: store.privilegedOpInProgress,
-                                    divider: true
-                                ))
-                                .disabled(!store.canRunPrivilegedOp || helperStatus == .unavailableInBuild)
-                                .help(L("When enabled, your sudoers file pins the Wake Helper by SHA-256 so any program running under this account can schedule and cancel StayLid wake-or-power-on events (+2m to +30d, max 8 active) without a password prompt. Off keeps your sudoers rule limited to pmset disablesleep 0/1.", "开启后，免密规则按 SHA-256 绑定唤醒 Helper，当前账户下运行的任何程序（不仅限 StayLid）均可免密预约或取消 StayLid 唤醒或开机事件（+2 分钟至 30 天，最多 8 条）。关闭则保持免密规则仅限 pmset disablesleep 0/1。"))
-                        }
-                        Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
-                            get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
-                            set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
-                        ))
-                            .toggleStyle(RowSwitch(
-                                symbol: "bolt.fill",
-                                title: L("Only While Plugged In", "仅插电时生效"),
-                                tone: Pal.awake,
-                                subtitle: WakePowerCopy.subtitle(for: s),
-                                divider: true
-                            ))
-                            .disabled(s.isAcOnly)
-                            .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2On))
-                        if s.allowScheduledWakeOnBattery && !s.isAcOnly {
-                            Row(
-                                symbol: "battery.25",
-                                tone: Pal.battery,
-                                on: true,
-                                title: L("Stop on Battery At", "电池供电停止电量"),
-                                subtitle: WakePowerCopy.batteryCutoffSubtitle(for: s),
-                                divider: true
-                            ) {
-                                Segmented(
-                                    items: StayLidState.scheduledWakeMinBatteryChoices.map { ($0, "\($0)%") },
-                                    selection: s.scheduledWakeMinBattery,
-                                    height: 24
-                                ) { store.setScheduledWakeMinBattery($0) }
-                                .frame(width: 158)
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                Row(
-                                    symbol: "thermometer",
-                                    tone: s.scheduledWakeStopOnSeriousThermal ? Pal.awake : Pal.battery,
-                                    on: true,
-                                    title: L("Stop on Battery When", "电池供电停止温度"),
-                                    subtitle: WakePowerCopy.thermalCutoffSubtitle(for: s),
+                                    subtitle: WakePowerCopy.subtitle(for: s),
+                                    subtitleLineLimit: nil,
                                     divider: false
-                                ) { EmptyView() }
-                                Segmented(
-                                    items: [
-                                        (true, L("Hot (recommended)", "高温即停（推荐）")),
-                                        (false, L("Critical only", "严重过热才停"))
-                                    ],
-                                    selection: s.scheduledWakeStopOnSeriousThermal,
-                                    height: 24
-                                ) { store.setScheduledWakeStopOnSeriousThermal($0) }
-                                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
-                                Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
+                                ))
+                                .disabled(s.isAcOnly)
+                                .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2On))
+                            if showBatteryLimits {
+                                WakeBatteryLimitsWell(
+                                    state: s,
+                                    onSelectBattery: { store.setScheduledWakeMinBattery($0) },
+                                    onSelectThermal: { store.setScheduledWakeStopOnSeriousThermal($0) }
+                                )
+                                .transition(Motion.drawerSlide)
                             }
                         }
-                    }
-                    VStack(spacing: 0) {
-                        Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.layoutAnim) { store.urlAutomationEnabled = v } }))
-                            .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
-                            .zIndex(1)
-                            .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
-                        if store.urlAutomationEnabled {
-                            CopyPill(display: "staylid://on?minutes=60", payload: "staylid://on?minutes=60", copyHelp: L("Copy Example URL", "复制示例链接"), a11y: L("Copy example URL", "复制示例链接"))
-                                .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).transition(Motion.drawerSlide)
+                        .animation(Motion.layoutAnim, value: s.allowScheduledWakeOnBattery && !s.isAcOnly)
+                    }.padding(.horizontal, 12).atomicMotion()
+
+                    Card(title: L("CLI & URL Automation", "命令行与 URL 自动化")) {
+                        VStack(spacing: 0) {
+                            let cliState = store.cliInstallState
+                            let isInstalledCLI = cliState.isInstalled
+                            let isManagedCLI = cliState.isManaged
+                            let isUserLocalCLI = cliState.path == CLIInstaller.userLocalPath
+                            let cliDisplayPath = cliState.path.map { $0.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
+                            Row(symbol: "terminal", tone: Pal.awake, on: isInstalledCLI, title: L("staylid CLI", "staylid 命令行"), subtitle: cliDisplayPath ?? L("Terminal: staylid run -- <cmd>", "终端运行 staylid run -- <命令>"), divider: !isInstalledCLI) {
+                                if cliState.isExternal {
+                                    Text(L("Installed", "已安装"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Pal.awake.ink)
+                                        .padding(.horizontal, 9).frame(height: 22)
+                                        .background(Capsule().fill(Pal.awake.ink.opacity(0.14)))
+                                        .help(L("Detected an existing staylid CLI at \(cliDisplayPath ?? ""). Manage it where it was installed (for example, Homebrew).", "检测到已安装的 staylid 命令行（\(cliDisplayPath ?? "")），请通过原安装方式（如 Homebrew 或手动路径）管理。"))
+                                } else {
+                                    Button(action: { if isManagedCLI { withAnimation(Motion.layoutAnim) { store.uninstallCLI() } } else { store.installCLI() } }) {
+                                        Text(isManagedCLI ? L("Remove", "移除") : L("Install", "安装")).font(.system(size: 11.5, weight: .medium)).padding(.horizontal, 10).frame(height: 22)
+                                    }.buttonStyle(Press(kind: .chip, radius: 11)).disabled(!store.cliStateLoaded || store.cliBusy)
+                                }
+                            }.zIndex(1).help(L("Install the staylid CLI to run 'staylid run -- <cmd>', 'staylid watch <pid>', or 'staylid on/off/dim' from Terminal.", "安装 staylid 命令行后，可在终端运行 staylid run -- <命令>、watch 或 on/off/dim。"))
+                            if isInstalledCLI {
+                                let lingerPresets = [(0, L("Off", "关")), (30, "30s"), (60, "60s"), (120, "2m")]
+                                VStack(alignment: .leading, spacing: 5) {
+                                    CopyPill(display: "staylid run -- <cmd>", payload: "staylid run -- ", copyHelp: L("Copy 'staylid run -- '", "复制命令前缀"), a11y: L("Copy CLI command prefix", "复制命令行前缀"))
+                                        .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2)
+                                    CopyPill(display: L("AI Agent Prompt", "AI Agent 提示词"), payload: CLIInstaller.agentPrompt, copyHelp: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), a11y: L("Copy AI Agent prompt", "复制 AI Agent 提示词"), monospaced: false)
+                                        .padding(.leading, 44).padding(.trailing, 12)
+                                    HStack(spacing: 8) {
+                                        Text(L("CLI Cooldown", "命令行缓冲")).font(.system(size: 11.5)).foregroundColor(Pal.secondary)
+                                        Spacer(minLength: 4)
+                                        Segmented(items: lingerPresets, selection: lingerPresets.contains(where: { $0.0 == store.cliDefaultLingerSeconds }) ? store.cliDefaultLingerSeconds : nil, height: 22) {
+                                            store.cliDefaultLingerSeconds = $0
+                                        }.frame(width: 164)
+                                    }.padding(.leading, 44).padding(.trailing, 12).padding(.top, 2)
+                                        .help(L("Brief grace period after a clean CLI lease exits so back-to-back commands stay awake without toggling sleep.", "命令行租约正常结束后短暂保持唤醒，避免连续命令间隙意外休眠。"))
+                                    if isUserLocalCLI {
+                                        Text(#"export PATH="$HOME/.local/bin:$PATH""#)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(Pal.secondary)
+                                            .padding(.leading, 44).padding(.trailing, 12)
+                                    }
+                                    Rectangle().fill(Pal.hairline).frame(height: 1).padding(.leading, 44).padding(.top, 3)
+                                }.transition(Motion.drawerSlide)
+                            }
                         }
-                    }
-                }.padding(.horizontal, 12).padding(.bottom, 10)
-                    .measureSettingsTabHeight(.automation)
-                    .transition(.opacity)
+                        VStack(spacing: 0) {
+                            Toggle(L("URL Automation", "URL 自动化"), isOn: Binding(get: { store.urlAutomationEnabled }, set: { v in withAnimation(Motion.layoutAnim) { store.urlAutomationEnabled = v } }))
+                                .toggleStyle(RowSwitch(symbol: "link", title: L("URL Automation", "URL 自动化"), tone: Pal.awake, divider: false))
+                                .zIndex(1)
+                                .help(L("Lets Shortcuts, scripts, other apps and web links control StayLid with staylid:// links (on, off, toggle, timer, dim, until-open). Safety prompts still appear. Off by default.", "允许快捷指令、脚本、其他应用和网页链接通过 staylid:// 链接（on、off、toggle、timer、dim、until-open）控制 StayLid；安全提示仍会出现。默认关闭。"))
+                            if store.urlAutomationEnabled {
+                                CopyPill(display: "staylid://on?minutes=60", payload: "staylid://on?minutes=60", copyHelp: L("Copy Example URL", "复制示例链接"), a11y: L("Copy example URL", "复制示例链接"))
+                                    .padding(.leading, 44).padding(.trailing, 12).padding(.top, -2).padding(.bottom, 8).transition(Motion.drawerSlide)
+                            }
+                        }
+                    }.padding(.horizontal, 12).padding(.bottom, 10).atomicMotion()
+                }
+                .measureSettingsTabHeight(.automation)
+                .transition(.opacity)
                 case .general:
                 VStack(spacing: 10) {
                     Card {
@@ -8619,6 +8603,107 @@ private enum WakePowerCopy {
             "If you also turn off Only While Plugged In, any program under this account can schedule wakes that may keep the Mac awake on battery within these limits.",
             "如果同时关闭「仅插电时生效」，当前账户下任何程序预约的唤醒都可能在上述条件满足时让 Mac 在电池供电下保持运行。"
         )
+    }
+}
+
+/// Visually indented child container nested directly under Scheduled Wake's "Only While Plugged In" toggle.
+/// Keeps the custom battery and thermal fallback controls unmistakably attached to their parent switch.
+private struct WakeBatteryLimitsWell: View {
+    let state: StayLidState
+    let onSelectBattery: (Int) -> Void
+    let onSelectThermal: (Bool) -> Void
+
+    var body: some View {
+        let floor = WakePowerCopy.effectiveFloor(for: state)
+        let stopOnHot = state.scheduledWakeStopOnSeriousThermal
+        VStack(alignment: .leading, spacing: 9) {
+            Text(L("BATTERY STOP LIMITS", "电池供电停止条件"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(Pal.tertiary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "battery.25")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Pal.battery.ink)
+                        .accessibility(hidden: true)
+                    Text(L("Stop on Battery At", "电量停止阈值"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Pal.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(floor)%")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Pal.battery.ink)
+                        .padding(.horizontal, 6).frame(height: 17)
+                        .background(Capsule().fill(Pal.battery.fill.opacity(0.15)))
+                }
+                Segmented(
+                    items: StayLidState.scheduledWakeMinBatteryChoices.map { ($0, "\($0)%") },
+                    selection: state.scheduledWakeMinBattery,
+                    height: 23,
+                    onSelect: onSelectBattery
+                )
+                .accessibilityElement(children: .contain)
+                .accessibility(label: Text(L("Stop on Battery At", "电量停止阈值")))
+                Text(WakePowerCopy.batteryCutoffSubtitle(for: state))
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundColor(Pal.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Rectangle().fill(Pal.hairline).frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "thermometer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(stopOnHot ? Pal.awake.ink : Pal.battery.ink)
+                        .accessibility(hidden: true)
+                    Text(L("Stop on Battery When", "温度停止阈值"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Pal.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(stopOnHot ? L("Hot", "高温即停") : L("Critical", "严重过热"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(stopOnHot ? Pal.awake.ink : Pal.battery.ink)
+                        .padding(.horizontal, 6).frame(height: 17)
+                        .background(Capsule().fill((stopOnHot ? Pal.awake.fill : Pal.battery.fill).opacity(0.15)))
+                }
+                Segmented(
+                    items: [
+                        (true, L("Hot (recommended)", "高温即停（推荐）")),
+                        (false, L("Critical only", "严重过热才停"))
+                    ],
+                    selection: stopOnHot,
+                    height: 23,
+                    onSelect: onSelectThermal
+                )
+                .accessibilityElement(children: .contain)
+                .accessibility(label: Text(L("Stop on Battery When", "温度停止阈值")))
+                Text(WakePowerCopy.thermalCutoffSubtitle(for: state))
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Pal.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Pal.control.opacity(0.50)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Pal.hairline, lineWidth: 0.75))
+        .padding(.leading, 33)
+        .padding(.trailing, 10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(Pal.battery.fill.opacity(0.55))
+                .frame(width: 2)
+                .padding(.vertical, 3)
+                .padding(.leading, 21),
+            alignment: .leading
+        )
+        .padding(.top, 2)
+        .padding(.bottom, 10)
     }
 }
 
@@ -9212,6 +9297,8 @@ struct OnboardingView: View {
                         height: 22
                     ) { store.setLanguage($0) }
                     .frame(width: 84)
+                    .accessibilityElement(children: .contain)
+                    .accessibility(label: Text(L("Language", "语言")))
                 }
             }
             .padding(.top, 14)
@@ -9328,14 +9415,16 @@ struct OnboardingView: View {
                 }
                 .padding(.horizontal, 13).padding(.vertical, 9)
 
-                Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 52)
-
-                // Core Row 3: Passwordless wake switch (B11.1–B11.3: follows RuleState until operated, default OFF on fresh install)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 11) {
-                        coreGlyph("key", accent: false)
+                // Core Row 3: Passwordless wake switch nested under Wake Helper (B11.1–B11.3: follows RuleState until operated, default OFF on fresh install)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(pickHelper ? Pal.secondary : Pal.tertiary)
+                            .frame(width: 16, height: 16)
+                            .accessibility(hidden: true)
                         Text(L("Skip the password when booking wakes", "预约唤醒时免输密码"))
-                            .font(.system(size: 12.5, weight: .medium)).foregroundColor(Pal.primary)
+                            .font(.system(size: 12, weight: .medium)).foregroundColor(Pal.primary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button(action: { passwordlessWakeChoice = !passwordlessWake }) {
@@ -9349,11 +9438,24 @@ struct OnboardingView: View {
                     Text(passwordlessWake
                          ? L("On: any app under this account can schedule or cancel wake or power-on without a password (2m–30d, up to 8).", "开启后：当前账户下任何程序都能不输密码预约或取消唤醒、开机（2 分钟至 30 天，最多 8 条）。")
                          : L("Off: asks for your admin password each time a wake is scheduled.", "关闭时：每次预约唤醒都要你输入密码确认。"))
-                        .font(.system(size: 11)).foregroundColor(Pal.secondary)
+                        .font(.system(size: 10.5)).foregroundColor(Pal.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 39)
+                        .padding(.leading, 24)
                 }
-                .padding(.horizontal, 13).padding(.vertical, 9)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Pal.control.opacity(0.45)))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Pal.hairline, lineWidth: 0.75))
+                .opacity(pickHelper ? 1 : 0.55)
+                .padding(.leading, 40).padding(.trailing, 13)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Pal.awake.fill.opacity(pickHelper ? 0.45 : 0.16))
+                        .frame(width: 2)
+                        .padding(.vertical, 3)
+                        .padding(.leading, 26),
+                    alignment: .leading
+                )
+                .padding(.top, 1).padding(.bottom, 10)
             }
             .padding(.top, 14)
 
@@ -9656,109 +9758,103 @@ struct OnboardingView: View {
             Text(L("Safe defaults are already set. Adjust anything you like.", "都已设成稳妥的默认值，看一眼就好。"))
                 .font(.system(size: 12.5)).foregroundColor(Pal.secondary).padding(.top, 5)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                Card(pad: 0) {
-                    VStack(spacing: 0) {
-                        Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Pause on low battery", "电量低时暂停"), subtitle: battSub, divider: false) {
-                            Segmented(
-                                items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
-                                selection: battSelection,
-                                height: 24
-                            ) { store.dispatch(.setBatteryThreshold($0)) }
-                            .frame(width: 158)
+            ScrollViewReader { scrollProxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Card(title: L("General Protection", "日常电量与隐私"), pad: 0) {
+                            VStack(spacing: 0) {
+                                Row(symbol: s.isAcOnly ? "bolt.fill" : "battery.25", tone: Pal.battery, on: th > 0, title: L("Pause on low battery", "电量低时暂停"), subtitle: battSub, divider: false) {
+                                    Segmented(
+                                        items: [(0, L("Off", "关")), (20, "20%"), (StayLidState.acOnlyThreshold, L("AC Only", "仅插电"))],
+                                        selection: battSelection,
+                                        height: 24
+                                    ) { store.dispatch(.setBatteryThreshold($0)) }
+                                    .frame(width: 158)
+                                }
+                                Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
+                            }
+
+                            VStack(spacing: 0) {
+                                Toggle(L("Keep display on while open", "开盖时屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { store.dispatch(.setKeepDisplayAwakeWhileOpen($0)) }))
+                                    .toggleStyle(RowSwitch(
+                                        symbol: "sun.max",
+                                        title: L("Keep display on while open", "开盖时屏幕常亮"),
+                                        tone: Pal.awake,
+                                        subtitle: s.keepDisplayAwakeWhileOpen
+                                            ? L("Display stays on while open; dims when closed", "开盖不自动熄屏，合盖后正常熄屏")
+                                            : L("Off: display sleeps as usual while work keeps running", "关闭：屏幕照常熄灭，后台照跑"),
+                                        divider: false
+                                    ))
+                                if !s.keepDisplayAwakeWhileOpen {
+                                    SettingsCalloutLink(
+                                        icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
+                                        tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
+                                        height: 22, radius: 6,
+                                        helpText: L("Open macOS Lock Screen settings.", "打开 macOS「系统设置 → 锁定屏幕」。"),
+                                        a11yLabel: L("Open Lock Screen settings", "打开锁定屏幕设置"),
+                                        action: { store.openLockScreenSettings() }
+                                    )
+                                    .padding(.leading, 44).padding(.trailing, 12).padding(.top, -3).padding(.bottom, 6)
+                                }
+                                if ScreenLocker.available {
+                                    Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
+                                }
+                            }
+
+                            if ScreenLocker.available {
+                                Toggle(L("Lock when the lid closes", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
+                                    .toggleStyle(RowSwitch(
+                                        symbol: "lock",
+                                        title: L("Lock when the lid closes", "合盖立即锁屏"),
+                                        tone: Pal.awake,
+                                        subtitle: L("Background work keeps running", "合上就锁，后台任务不受影响"),
+                                        divider: false
+                                    ))
+                            }
                         }
-                        Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
-                    }
 
-                    VStack(spacing: 0) {
-                        Toggle(L("Keep display on while open", "开盖时屏幕常亮"), isOn: Binding(get: { s.keepDisplayAwakeWhileOpen }, set: { store.dispatch(.setKeepDisplayAwakeWhileOpen($0)) }))
-                            .toggleStyle(RowSwitch(
-                                symbol: "sun.max",
-                                title: L("Keep display on while open", "开盖时屏幕常亮"),
-                                tone: Pal.awake,
-                                subtitle: s.keepDisplayAwakeWhileOpen
-                                    ? L("Display stays on while open; dims when closed", "开盖不自动熄屏，合盖后正常熄屏")
-                                    : L("Off: display sleeps as usual while work keeps running", "关闭：屏幕照常熄灭，后台照跑"),
-                                divider: false
-                            ))
-                        if !s.keepDisplayAwakeWhileOpen {
-                            SettingsCalloutLink(
-                                icon: nil, text: L("Adjust idle display timer", "调整系统闲置息屏时间"), actionLabel: L("Lock Screen", "锁定屏幕"),
-                                tint: Pal.secondary, fill: Pal.control.opacity(0.65), hoverFill: Pal.control, border: nil, hoverBorder: nil,
-                                height: 22, radius: 6,
-                                helpText: L("Open macOS Lock Screen settings.", "打开 macOS「系统设置 → 锁定屏幕」。"),
-                                a11yLabel: L("Open Lock Screen settings", "打开锁定屏幕设置"),
-                                action: { store.openLockScreenSettings() }
-                            )
-                            .padding(.leading, 44).padding(.trailing, 12).padding(.top, -3).padding(.bottom, 6)
+                        Card(title: L("Scheduled Wake", "定时唤醒"), pad: 0) {
+                            VStack(spacing: 0) {
+                                Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
+                                    get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
+                                    set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
+                                ))
+                                    .toggleStyle(RowSwitch(
+                                        symbol: "bolt.fill",
+                                        title: L("Only While Plugged In", "仅插电时生效"),
+                                        tone: Pal.awake,
+                                        subtitle: WakePowerCopy.subtitle(for: s),
+                                        subtitleLineLimit: nil,
+                                        divider: false
+                                    ))
+                                    .disabled(s.isAcOnly)
+                                    .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2OnNow))
+
+                                if s.allowScheduledWakeOnBattery && !s.isAcOnly {
+                                    WakeBatteryLimitsWell(
+                                        state: s,
+                                        onSelectBattery: { store.setScheduledWakeMinBattery($0) },
+                                        onSelectThermal: { store.setScheduledWakeStopOnSeriousThermal($0) }
+                                    )
+                                    .id("wakeBatteryLimits")
+                                    .transition(Motion.drawerSlide)
+                                }
+                            }
+                            .animation(Motion.layoutAnim, value: s.allowScheduledWakeOnBattery && !s.isAcOnly)
                         }
-                        Rectangle().fill(Pal.hairline).frame(height: 0.5).padding(.leading, 44)
                     }
-
-                    if ScreenLocker.available {
-                        Toggle(L("Lock when the lid closes", "合盖立即锁屏"), isOn: Binding(get: { s.lockOnLidClose }, set: { store.dispatch(.setLockOnLidClose($0)) }))
-                            .toggleStyle(RowSwitch(
-                                symbol: "lock",
-                                title: L("Lock when the lid closes", "合盖立即锁屏"),
-                                tone: Pal.awake,
-                                subtitle: L("Background work keeps running", "合上就锁，后台任务不受影响"),
-                                divider: true
-                            ))
-                    }
-
-                    Toggle(L("Only While Plugged In", "仅插电时生效"), isOn: Binding(
-                        get: { !s.allowScheduledWakeOnBattery || s.isAcOnly },
-                        set: { store.setScheduledWakeOnlyWhilePluggedIn($0) }
-                    ))
-                        .toggleStyle(RowSwitch(
-                            symbol: "bolt.fill",
-                            title: L("Only While Plugged In", "仅插电时生效"),
-                            tone: Pal.awake,
-                            subtitle: WakePowerCopy.subtitle(for: s),
-                            divider: s.allowScheduledWakeOnBattery && !s.isAcOnly
-                        ))
-                        .disabled(s.isAcOnly)
-                        .help(WakePowerCopy.helpText(for: s, passwordlessWakeOn: ruleMode2OnNow))
-
-                    if s.allowScheduledWakeOnBattery && !s.isAcOnly {
-                        Row(
-                            symbol: "battery.25",
-                            tone: Pal.battery,
-                            on: true,
-                            title: L("Stop on Battery At", "电池供电停止电量"),
-                            subtitle: WakePowerCopy.batteryCutoffSubtitle(for: s),
-                            divider: true
-                        ) {
-                            Segmented(
-                                items: StayLidState.scheduledWakeMinBatteryChoices.map { ($0, "\($0)%") },
-                                selection: s.scheduledWakeMinBattery,
-                                height: 24
-                            ) { store.setScheduledWakeMinBattery($0) }
-                            .frame(width: 158)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Row(
-                                symbol: "thermometer",
-                                tone: s.scheduledWakeStopOnSeriousThermal ? Pal.awake : Pal.battery,
-                                on: true,
-                                title: L("Stop on Battery When", "电池供电停止温度"),
-                                subtitle: WakePowerCopy.thermalCutoffSubtitle(for: s),
-                                divider: false
-                            ) { EmptyView() }
-                            Segmented(
-                                items: [
-                                    (true, L("Hot (recommended)", "高温即停（推荐）")),
-                                    (false, L("Critical only", "严重过热才停"))
-                                ],
-                                selection: s.scheduledWakeStopOnSeriousThermal,
-                                height: 24
-                            ) { store.setScheduledWakeStopOnSeriousThermal($0) }
-                            .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
+                    .padding(.bottom, 4)
+                }
+                .onChange(of: s.allowScheduledWakeOnBattery) { allowed in
+                    guard allowed && !s.isAcOnly else { return }
+                    DispatchQueue.main.async {
+                        withAnimation(Motion.layoutAnim) {
+                            scrollProxy.scrollTo("wakeBatteryLimits", anchor: .bottom)
                         }
                     }
                 }
             }
-            .padding(.top, 14)
+            .padding(.top, 10)
 
             Spacer(minLength: 8)
 
