@@ -6446,6 +6446,21 @@ enum ShellChecks {
                    tokensOK && workQueueOK && coordCapOK && overlapOK && wiringOK && statusJSONOK && defaultsOK && layoutOK)
         }
 
+        // Check 62: Apple Silicon / macOS 27 AppleClamshellCausesSleep=No standalone-MacBook fallback via CGGetOnlineDisplayList
+        do {
+            var queried = 0
+            let rTrue = Power.resolveClamshellCausesSleep(ioKitValue: true) { queried += 1; return true }
+            let rNil = Power.resolveClamshellCausesSleep(ioKitValue: nil) { queried += 1; return true }
+            let lazyFastPathOK = rTrue && rNil && queried == 0
+            let rFalseStandalone = Power.resolveClamshellCausesSleep(ioKitValue: false) { queried += 1; return false }
+            let rFalseExternal = Power.resolveClamshellCausesSleep(ioKitValue: false) { queried += 1; return true }
+            let liveExternal = Power.hasExternalOnlineDisplay()
+            let liveResolved = Power.clamshellCausesSleep
+            let liveConsistent = (liveExternal ? true : liveResolved)
+            sCheck("Check 62: Clamshell sleep resolution treats AppleClamshellCausesSleep=No without an external online display as standalone clamshell sleep while preserving genuine external-display mode",
+                   lazyFastPathOK && rFalseStandalone && !rFalseExternal && queried == 2 && liveConsistent)
+        }
+
         print(String(format: "4. Shell & Security Integration Checks: %d/%d passed (IOKit %.4fms vs pmset %.2fms -> %.0fx faster; sudoers cache %.0fns vs disk %.0fns -> %.0fx faster)",
                      shellPass, shellPass + shellFail.count, ioPerCallMs, pmPerCallMs, pmPerCallMs / max(0.0001, ioPerCallMs), cachedNs, diskNs, sudoCacheSpeedup))
         for f in shellFail { print("   ❌ FAIL: \(f)") }

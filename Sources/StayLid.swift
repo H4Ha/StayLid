@@ -132,7 +132,24 @@ enum Power {
         return (v as? Bool) ?? (v as? NSNumber)?.boolValue
     }
     static var lidClosed: Bool? { boolProp(kClamshell) }
-    static var clamshellCausesSleep: Bool { boolProp(kClamshellCausesSleep) ?? true }
+    static func hasExternalOnlineDisplay() -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        let cap = max(Int(count) + 4, 16)
+        var ids = [CGDirectDisplayID](repeating: 0, count: cap)
+        var actual: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(cap), &ids, &actual) == .success else { return false }
+        let limit = min(Int(actual), ids.count)
+        for i in 0..<limit where CGDisplayIsBuiltin(ids[i]) == 0 { return true }
+        return false
+    }
+    static func resolveClamshellCausesSleep(ioKitValue: Bool?, hasExternalDisplay: () -> Bool) -> Bool {
+        guard ioKitValue == false else { return true }
+        return !hasExternalDisplay()
+    }
+    static var clamshellCausesSleep: Bool {
+        resolveClamshellCausesSleep(ioKitValue: boolProp(kClamshellCausesSleep), hasExternalDisplay: hasExternalOnlineDisplay)
+    }
     static var sleepDisabledFast: Bool? { boolProp(kSleepDisabled) }
     static var sleepDisabledReading: Bool? {
         if let v = sleepDisabledFast { return v }
