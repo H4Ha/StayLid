@@ -322,7 +322,7 @@ StayLid/
 │   ├── WakeHelperShared.swift         # Foundation-free shared wake helper constants, parsers, CFArray decoder & exit codes
 │   ├── StayLidWakeHelper.swift        # Standalone non-setuid root wake helper (CoreFoundation + IOKit only)
 │   ├── WakeHelperDigestDefault.swift  # Checked-in nil digest default (replaced by build-time pinned digest in build.sh)
-│   └── StayLid.swift                  # Non-activating Control-Center UI, Setup Guide, CLI, IOKit & DisplayServices shell
+│   └── Shell/                         # Non-activating Control-Center UI, Setup Guide, CLI, IOKit & DisplayServices shell (17 parts, joined via ORDER)
 ├── Resources/
 │   ├── AppIcon.png                    # 1024x1024 macOS app icon source
 │   ├── dmg-background.tiff            # HiDPI (1x + 2x) DMG installer background

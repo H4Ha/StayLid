@@ -72,6 +72,8 @@ enum WakeHelperBuild {
 EOF
 
 # 3. Compile Universal App Binary with pinned helper digest (arm64 + x86_64, minOS 11.0, zero warnings)
+SHELL_UNIT="$TMP_DIR/unit/StayLid.swift"
+"$PROJECT_DIR/scripts/shell-unit.sh" "$SHELL_UNIT"
 for ARCH in arm64 x86_64; do
     echo "📝 Compiling $APP_NAME ($ARCH)..."
     swiftc -O -swift-version 5 $WARNINGS_FLAG \
@@ -80,7 +82,7 @@ for ARCH in arm64 x86_64; do
         "$PROJECT_DIR/Sources/StayLidCore.swift" \
         "$PROJECT_DIR/Sources/WakeHelperShared.swift" \
         "$TMP_DIR/WakeHelperDigest.swift" \
-        "$PROJECT_DIR/Sources/StayLid.swift" \
+        "$SHELL_UNIT" \
         -framework Cocoa -framework SwiftUI -framework Carbon -framework IOKit -framework ServiceManagement -framework UserNotifications
 done
 lipo -create "$TMP_DIR/${APP_NAME}_arm64" "$TMP_DIR/${APP_NAME}_x86_64" -output "$APP_DIR/Contents/MacOS/$APP_NAME"

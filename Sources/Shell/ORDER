@@ -1,0 +1,17 @@
+Prelude.swift
+PowerPrivileged.swift
+WatchdogBacklight.swift
+CLIProtocol.swift
+ProcessWatchers.swift
+CLIServer.swift
+CLIClient.swift
+SystemWatchers.swift
+ScheduledWakeBackend.swift
+ScheduledWakeCoordinator.swift
+AppSupport.swift
+AppStore.swift
+PanelPrimitives.swift
+Pages.swift
+WakePowerUI.swift
+Onboarding.swift
+AppDelegate.swift

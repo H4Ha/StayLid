@@ -322,7 +322,7 @@ StayLid/
 │   ├── WakeHelperShared.swift         # 零 Foundation 共享唤醒 Helper 常量、严格解析器、CFArray 解码与退出码表
 │   ├── StayLidWakeHelper.swift        # 独立非 setuid root 唤醒 Helper（仅链接 CoreFoundation + IOKit）
 │   ├── WakeHelperDigestDefault.swift  # 仓库默认 nil 摘要占位（由 build.sh 替换为构建期锁定摘要）
-│   └── StayLid.swift                  # 非激活控制中心界面、使用向导、CLI、IOKit 与 DisplayServices 壳层
+│   └── Shell/                         # 非激活控制中心界面、使用向导、CLI、IOKit 与 DisplayServices 壳层（17 个部分，按 ORDER 合并编译）
 ├── Resources/
 │   ├── AppIcon.png                    # 1024x1024 macOS 应用图标源文件
 │   ├── dmg-background.tiff            # HiDPI (1x + 2x) 拖拽安装指引背景
