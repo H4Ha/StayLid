@@ -26,13 +26,13 @@ This helper runs as root from `/Library/PrivilegedHelperTools/io.github.h4ha.sta
 
 **The app must:**
 
-- Verify the directory chain, owner, mode `0555` and live SHA-256 before every call, without caching. `sudo` hashes and then executes by path, so the digest pin is sound only while those directories are root-owned and not writable by others.
+- Verify the directory chain, owner, mode `0555` and live SHA-256 before every call, without caching. `sudo` hashes and then executes by path, so the digest pin is sound only while those directories are root-owned and not writable by group or others.
 - Keep Mode 1 the default: an administrator prompt per call, and a sudoers rule limited to `pmset -a disablesleep 0` and `1`. Mode 2 (passwordless) needs explicit opt-in, because any program in that account can then schedule or cancel wakes. It pins the digest, path, epoch pattern and UID, and fails closed without falling back to a prompt.
 - Keep `expectedSHA256` as `nil` in `Sources/WakeHelperDigestDefault.swift`. `scripts/build.sh` pins the real digest, then signs the app without `--deep`, which would re-sign the helper and break the pin.
 
 Changing the helper's bytes makes installed copies outdated, and users then need an administrator prompt to update.
 
-**Guarded by:** the static and binary checks in `scripts/test.sh`, Shell Checks 28 (limits) and 54–60 (parsing, UID binding, rules, modes, scripts, verification), and the digest, linkage and symbol checks in `scripts/build.sh`. None of these run the helper as root. The live root checks in `docs/VERIFICATION.md` §4.2 need the owner's explicit approval. §4.3 lists those not yet run; do not report them as passed.
+**Guarded by:** the offline Wake Helper checks in `scripts/test.sh` and `scripts/build.sh` (most are described in `docs/VERIFICATION.md` §3; the scripts are the full list). None of these run the helper as root or test the 20-second timeout. The live root checks in `docs/VERIFICATION.md` §4.2 need the owner's explicit approval. §4.3 lists which ones are partial or not yet run; do not report them as passed.
 
 ## Safety limits
 
