@@ -7,7 +7,7 @@ This file is for agents changing StayLid itself. `docs/AGENTS.md` is a different
 ## Architecture boundaries
 
 - **`Sources/StayLidCore.swift` is the pure reducer.** Every state decision and transition belongs here. It does no IO and imports only `Foundation`. The app and the offline verifier compile this same file, so logic placed elsewhere ships without model checking.
-- **`Sources/StayLid.swift` is the macOS shell.** It owns the UI and all system integration. Route state transitions through `StayLidCore`.
+- **`Sources/Shell/*.swift` is the macOS shell** (ordered by `Sources/Shell/ORDER` and joined by `scripts/shell-unit.sh` into one compilation unit before compiling). It owns the UI and all system integration. Route state transitions through `StayLidCore`. Three rules follow from one file kept in parts: (1) file-scope `private` is shared by every part; (2) each part holds only whole top-level declarations (enforced by `./scripts/test.sh` Layer 0c); (3) the joined file is always named `StayLid.swift` (enforced by `scripts/shell-unit.sh`), because private symbol names depend on it.
 - **The root Wake Helper is a separate binary** (`Sources/StayLidWakeHelper.swift` and `Sources/WakeHelperShared.swift`) with its own limits below.
 - **Packaging:** ship a Universal Binary (`arm64` + `x86_64`) for macOS 11.0 or later, with no external Swift packages, so that it builds with the Xcode Command Line Tools `swiftc` alone.
 - **Warnings are errors** in `scripts/build.sh` and `scripts/test.sh`. People building from source on a newer toolchain may set `STAYLID_ALLOW_WARNINGS=1` for `scripts/build.sh`. CI and releases never set it.
@@ -44,8 +44,8 @@ Changing the helper's bytes makes installed copies outdated, and users then need
 ## Versions and translations
 
 - A version bump updates `CFBundleShortVersionString` and `CFBundleVersion` in `Resources/Info.plist`, plus the badge and DMG filenames in `README.md` and `README_zh.md`. `./scripts/test.sh` checks the READMEs against `CFBundleShortVersionString`.
-- It also updates the current-version literals in `Sources/StayLid.swift` and `tests/verify/main.swift`, and the sample JSON in `docs/AGENTS.md`. Nothing checks these, so search for the old version. Leave labels that record when something was introduced.
-- UI strings are `L("English", "中文")` pairs in `Sources/StayLid.swift`. The two `Resources/*.lproj/InfoPlist.strings` files hold bundle metadata and must keep matching keys.
+- It also updates the current-version literals in `Sources/Shell/Prelude.swift`, `Sources/Shell/AppSupport.swift`, `Sources/Shell/Pages.swift` and `tests/verify/main.swift`, and the sample JSON in `docs/AGENTS.md`. Nothing checks these, so search for the old version. Leave labels that record when something was introduced.
+- UI strings are `L("English", "中文")` pairs in `Sources/Shell/*.swift`. The two `Resources/*.lproj/InfoPlist.strings` files hold bundle metadata and must keep matching keys.
 
 ## Verification
 
