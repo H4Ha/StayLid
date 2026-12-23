@@ -30,3 +30,7 @@ while IFS= read -r NAME; do
     printf '#sourceLocation(file: "Sources/Shell/%s", line: 1)\n' "$NAME" >> "$OUT"
     cat "$SHELL_DIR/$NAME" >> "$OUT"
 done < "$SHELL_DIR/ORDER"
+if [ -n "${NAME:-}" ]; then
+    echo "Sources/Shell/ORDER must end with a newline" >&2
+    exit 1
+fi

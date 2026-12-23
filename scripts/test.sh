@@ -90,17 +90,17 @@ known_swift = {"Sources/StayLidCore.swift", "Sources/StayLidWakeHelper.swift", "
                "Sources/WakeHelperShared.swift", "tests/verify/main.swift", "tests/verify/shell_checks.swift"}
 known_swift |= {f"Sources/Shell/{n}" for n in order}
 found_swift = {p.relative_to(root).as_posix()
-               for top in root.iterdir() if top.name != "build" and not top.name.startswith(".")
+               for top in root.iterdir() if top.is_file() or (top.name != "build" and not top.name.startswith("."))
                for p in ([top] if top.is_file() else top.rglob("*")) if p.name.endswith(".swift")}
 if found_swift != known_swift:
     sys.exit(f"Swift files that are unregistered (not in Sources/Shell/ORDER or the fixed list) or missing: {sorted(found_swift ^ known_swift)}")
 parts = {}
 for n in order:
-    parts[n] = (shell_dir / n).read_text(encoding="utf-8")
+    parts[n] = (shell_dir / n).read_bytes().decode("utf-8")
     if not parts[n].endswith("\n") or "#sourceLocation" in parts[n]:
         sys.exit(f"Sources/Shell/{n} must end with a newline and must not contain #sourceLocation")
 app_src = "".join(f'#sourceLocation(file: "Sources/Shell/{n}", line: 1)\n{parts[n]}' for n in order)
-if Path(sys.argv[2]).read_text(encoding="utf-8") != app_src:
+if Path(sys.argv[2]).read_bytes() != app_src.encode("utf-8"):
     sys.exit("scripts/shell-unit.sh output differs from the parts listed in Sources/Shell/ORDER")
 store_src = parts.get("AppStore.swift", "")
 
