@@ -3,7 +3,7 @@
 #  StayLid — Read-Only Resource & Hot-Path Microbenchmark
 #
 #  1. Production hot-path microbenchmarks (--micro or default):
-#     Compiles StayLidCore.swift + StayLid.swift (-O) in a temp
+#     Compiles StayLidCore.swift + the shell parts before AppStore (-O) in a temp
 #     directory and measures ISO-8601 formatting/parsing, JSON
 #     status encoding, duration parsing, wire KV parsing, and
 #     scratch-reusing libproc PID listing.
@@ -36,7 +36,8 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "micro" ]; then
     echo "--- Production Hot-Path Microbenchmarks (-O, zero host mutations) ---"
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
-    awk '/^\/\/ MARK: - AppStore$/{exit} {print}' "$ROOT/Sources/StayLid.swift" > "$TMP_DIR/shell_lib.swift"
+    "$ROOT/scripts/shell-unit.sh" "$TMP_DIR/unit/StayLid.swift"
+    awk '/^\/\/ MARK: - AppStore$/{exit} {print}' "$TMP_DIR/unit/StayLid.swift" > "$TMP_DIR/shell_lib.swift"
     cat > "$TMP_DIR/main.swift" <<'EOF'
 import Foundation
 

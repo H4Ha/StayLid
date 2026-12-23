@@ -21,7 +21,10 @@ trap 'rm -rf "$WORK"' EXIT
 /usr/bin/plutil -lint "$PROJECT_DIR/Resources/en.lproj/InfoPlist.strings" >/dev/null
 /usr/bin/plutil -lint "$PROJECT_DIR/Resources/zh-Hans.lproj/InfoPlist.strings" >/dev/null
 
-python3 - "$PROJECT_DIR" <<'EOF'
+SHELL_UNIT="$WORK/unit/StayLid.swift"
+"$PROJECT_DIR/scripts/shell-unit.sh" "$SHELL_UNIT"
+
+python3 - "$PROJECT_DIR" "$SHELL_UNIT" <<'EOF'
 import json, re, subprocess, sys
 from pathlib import Path
 
@@ -73,29 +76,59 @@ digest_default_src = (root / "Sources/WakeHelperDigestDefault.swift").read_text(
 if not re.search(r"static\s+let\s+expectedSHA256\s*:\s*String\?\s*=\s*nil\b", digest_default_src):
     sys.exit("Sources/WakeHelperDigestDefault.swift must declare `static let expectedSHA256: String? = nil`")
 
-app_src = (root / "Sources/StayLid.swift").read_text(encoding="utf-8")
-bat_wake_dispatches = re.findall(r"\.setAllowScheduledWakeOnBattery\s*\(", app_src)
-if len(bat_wake_dispatches) != 1:
-    sys.exit(f"Sources/StayLid.swift must dispatch .setAllowScheduledWakeOnBattery(...) in exactly 1 place; found {len(bat_wake_dispatches)}")
+# MARKED EDIT (2026-12-23, shell split): the shell is Sources/Shell/*.swift, joined by scripts/shell-unit.sh.
+# Every count below is unchanged and runs over the joined unit, so it covers every shell part at once.
+shell_dir = root / "Sources/Shell"
+order_text = (shell_dir / "ORDER").read_text(encoding="utf-8")
+order = order_text.split("\n")[:-1]
+if not order or not order_text.endswith("\n") or len(set(order)) != len(order) \
+        or any(not re.fullmatch(r"[A-Z][A-Za-z0-9]*\.swift", n) for n in order):
+    sys.exit("Sources/Shell/ORDER must list every shell part once, one Name.swift per line, ending with a newline")
+if order[-1] != "AppDelegate.swift":
+    sys.exit("Sources/Shell/ORDER must end with AppDelegate.swift (the only part left out of the shell test library)")
+known_swift = {"Sources/StayLidCore.swift", "Sources/StayLidWakeHelper.swift", "Sources/WakeHelperDigestDefault.swift",
+               "Sources/WakeHelperShared.swift", "tests/verify/main.swift", "tests/verify/shell_checks.swift"}
+known_swift |= {f"Sources/Shell/{n}" for n in order}
+found_swift = {p.relative_to(root).as_posix()
+               for top in root.iterdir() if top.name != "build" and not top.name.startswith(".")
+               for p in ([top] if top.is_file() else top.rglob("*")) if p.name.endswith(".swift")}
+if found_swift != known_swift:
+    sys.exit(f"Swift files that are unregistered (not in Sources/Shell/ORDER or the fixed list) or missing: {sorted(found_swift ^ known_swift)}")
+parts = {}
+for n in order:
+    parts[n] = (shell_dir / n).read_text(encoding="utf-8")
+    if not parts[n].endswith("\n") or "#sourceLocation" in parts[n]:
+        sys.exit(f"Sources/Shell/{n} must end with a newline and must not contain #sourceLocation")
+app_src = "".join(f'#sourceLocation(file: "Sources/Shell/{n}", line: 1)\n{parts[n]}' for n in order)
+if Path(sys.argv[2]).read_text(encoding="utf-8") != app_src:
+    sys.exit("scripts/shell-unit.sh output differs from the parts listed in Sources/Shell/ORDER")
+store_src = parts.get("AppStore.swift", "")
+
+bat_wake_rx = r"\.setAllowScheduledWakeOnBattery\s*\("
+bat_wake_dispatches = re.findall(bat_wake_rx, app_src)
+if len(bat_wake_dispatches) != 1 or len(re.findall(bat_wake_rx, store_src)) != 1:
+    sys.exit(f"Sources/Shell/*.swift must dispatch .setAllowScheduledWakeOnBattery(...) in exactly 1 place, in AppStore.swift; found {len(bat_wake_dispatches)}")
 setter_refs = re.findall(r"\bsetScheduledWakeOnlyWhilePluggedIn\s*\(", app_src)
 setter_ui_calls = re.findall(r"set:\s*\{\s*store\.setScheduledWakeOnlyWhilePluggedIn\(\$0\)\s*\}", app_src)
 if len(setter_refs) != 3 or len(setter_ui_calls) != 2:
-    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeOnlyWhilePluggedIn exactly 3 times (1 definition + 2 switch bindings); found {len(setter_refs)} refs / {len(setter_ui_calls)} switch bindings")
-min_bat_dispatches = re.findall(r"(?<!\w)\.setScheduledWakeMinBattery\s*\(", app_src)
-if len(min_bat_dispatches) != 1:
-    sys.exit(f"Sources/StayLid.swift must dispatch .setScheduledWakeMinBattery(...) in exactly 1 place; found {len(min_bat_dispatches)}")
+    sys.exit(f"Sources/Shell/*.swift must reference setScheduledWakeOnlyWhilePluggedIn exactly 3 times (1 definition + 2 switch bindings); found {len(setter_refs)} refs / {len(setter_ui_calls)} switch bindings")
+min_bat_rx = r"(?<!\w)\.setScheduledWakeMinBattery\s*\("
+min_bat_dispatches = re.findall(min_bat_rx, app_src)
+if len(min_bat_dispatches) != 1 or len(re.findall(min_bat_rx, store_src)) != 1:
+    sys.exit(f"Sources/Shell/*.swift must dispatch .setScheduledWakeMinBattery(...) in exactly 1 place, in AppStore.swift; found {len(min_bat_dispatches)}")
 min_bat_refs = re.findall(r"\bsetScheduledWakeMinBattery\s*\(", app_src)
 min_bat_ui_calls = re.findall(r"store\.setScheduledWakeMinBattery\(\$0\)", app_src)
 if len(min_bat_refs) != 4 or len(min_bat_ui_calls) != 2:
-    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeMinBattery exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(min_bat_refs)} refs / {len(min_bat_ui_calls)} UI bindings")
-therm_cut_dispatches = re.findall(r"(?<!\w)\.setScheduledWakeStopOnSeriousThermal\s*\(", app_src)
-if len(therm_cut_dispatches) != 1:
-    sys.exit(f"Sources/StayLid.swift must dispatch .setScheduledWakeStopOnSeriousThermal(...) in exactly 1 place; found {len(therm_cut_dispatches)}")
+    sys.exit(f"Sources/Shell/*.swift must reference setScheduledWakeMinBattery exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(min_bat_refs)} refs / {len(min_bat_ui_calls)} UI bindings")
+therm_cut_rx = r"(?<!\w)\.setScheduledWakeStopOnSeriousThermal\s*\("
+therm_cut_dispatches = re.findall(therm_cut_rx, app_src)
+if len(therm_cut_dispatches) != 1 or len(re.findall(therm_cut_rx, store_src)) != 1:
+    sys.exit(f"Sources/Shell/*.swift must dispatch .setScheduledWakeStopOnSeriousThermal(...) in exactly 1 place, in AppStore.swift; found {len(therm_cut_dispatches)}")
 therm_cut_refs = re.findall(r"\bsetScheduledWakeStopOnSeriousThermal\s*\(", app_src)
 therm_cut_ui_calls = re.findall(r"store\.setScheduledWakeStopOnSeriousThermal\(\$0\)", app_src)
 if len(therm_cut_refs) != 4 or len(therm_cut_ui_calls) != 2:
-    sys.exit(f"Sources/StayLid.swift must reference setScheduledWakeStopOnSeriousThermal exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(therm_cut_refs)} refs / {len(therm_cut_ui_calls)} UI bindings")
-for src_file in (root / "Sources").glob("*.swift"):
+    sys.exit(f"Sources/Shell/*.swift must reference setScheduledWakeStopOnSeriousThermal exactly 4 times (1 enum dispatch + 1 definition + 2 UI bindings); found {len(therm_cut_refs)} refs / {len(therm_cut_ui_calls)} UI bindings")
+for src_file in sorted((root / "Sources").rglob("*.swift")):
     txt = src_file.read_text(encoding="utf-8")
     for forbidden in ("maxBatteryHoldSeconds", "effectiveHoldSeconds", "clampActiveHoldForBatteryIfNeeded"):
         if forbidden in txt:
@@ -137,6 +170,12 @@ else
     echo "0b. Wake Helper Stakes (no Foundation/AppKit, no exec/spawn/dlopen; unprivileged exit 77 skipped because running as root): PASS"
 fi
 
+# Layer 0c: every shell part must hold only whole top-level declarations (parse only, no type check)
+SHELL_PARTS=()
+while IFS= read -r PART; do SHELL_PARTS+=("$PROJECT_DIR/Sources/Shell/$PART"); done < "$PROJECT_DIR/Sources/Shell/ORDER"
+swiftc -parse -parse-as-library "${SHELL_PARTS[@]}"
+echo "0c. Shell Parts (${#SHELL_PARTS[@]} files, each parses on its own): PASS"
+
 # Compile core & shell verification binaries in parallel (zero warnings enforced)
 swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors -o "$WORK/verify-core" \
     "$PROJECT_DIR/Sources/StayLidCore.swift" \
@@ -144,10 +183,15 @@ swiftc -O -whole-module-optimization -swift-version 5 -warnings-as-errors -o "$W
 PID_CORE=$!
 
 # Prepare isolated shell library (strip @main AppDelegate, swap UserDefaults.standard -> MemDefaults)
-python3 - "$PROJECT_DIR/Sources/StayLid.swift" "$WORK/shell_lib.swift" <<'EOF'
+python3 - "$SHELL_UNIT" "$WORK/shell_lib.swift" <<'EOF'
 import sys
 s = open(sys.argv[1], encoding="utf-8").read()
-s = s[:s.index("// MARK: - AppDelegate")]
+# MARKED EDIT (2026-12-23, shell split): the part left out must be exactly AppDelegate.swift, the last part.
+marker = "// MARK: - AppDelegate"
+last_part = '#sourceLocation(file: "Sources/Shell/AppDelegate.swift", line: 1)\n'
+if s.count(marker) != 1 or s.count(last_part) != 1 or s.index(marker) != s.index(last_part) + len(last_part):
+    sys.exit("`// MARK: - AppDelegate` must appear once, as the first line of Sources/Shell/AppDelegate.swift")
+s = s[:s.index(marker)]
 s = s.replace("UserDefaults.standard", "ShellMemDefaults.d")
 prefix = """
 final class _MemDefaults: UserDefaults {
@@ -184,7 +228,7 @@ else
     RESULT=1
 fi
 if [ "$SHELL_COMPILE" -eq 0 ]; then
-    STAYLID_SRC="$PROJECT_DIR/Sources/StayLid.swift" "$WORK/verify-shell" || RESULT=1
+    STAYLID_ROOT="$PROJECT_DIR" STAYLID_SRC="$SHELL_UNIT" "$WORK/verify-shell" || RESULT=1
 else
     echo "Shell verifier compilation failed (status $SHELL_COMPILE)" >&2
     RESULT=1

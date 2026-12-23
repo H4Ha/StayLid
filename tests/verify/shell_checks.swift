@@ -425,8 +425,8 @@ enum ShellChecks {
         }
 
         // 14. Homebrew Cask template fails closed (placeholders, no :no_check) and links staylid binary
-        if let srcPath = ProcessInfo.processInfo.environment["STAYLID_SRC"] {
-            let repoRoot = ((srcPath as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        // MARKED EDIT (2026-12-23, shell split): STAYLID_SRC is now the joined shell unit in a temp directory, so the repo root comes from STAYLID_ROOT. The check itself is unchanged.
+        if let repoRoot = ProcessInfo.processInfo.environment["STAYLID_ROOT"] {
             let caskPath = repoRoot + "/packaging/homebrew/staylid.rb.in"
             let cask = (try? String(contentsOfFile: caskPath, encoding: .utf8)) ?? ""
             sCheck("Homebrew Cask template fails closed with placeholders and links staylid binary",
